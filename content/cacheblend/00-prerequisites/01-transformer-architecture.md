@@ -1,467 +1,92 @@
 ---
 title: "Transformer 架构详解"
+description: "从两层因果自注意力找出新增文档影响历史 KV 的位置，并用 PyTorch 验证单向依赖。"
 weight: 1
 ---
 
-把两段文档连到同一条提示里，第二段的 token 就能看到第一段。这个依赖来自每层的因果自注意力，也是 CacheBlend 需要重新计算一部分位置的原因。
+如果把商品说明 R 放在手册 M 前面，手册中的同一个词会得到不同的表示。要找出变化从哪里来，只需看相邻两层。为了隔离原因，先假设没有位置编码，手册中每个词的初始向量都不变。
 
----
+## 从第一层的读取追到第二层的键
 
+设 R 只有一个位置，M 有两个位置 M₁、M₂。解码器用因果自注意力让每个位置读取自己和前面的输入。单独处理 M 时，M₁ 只能读自己。插入 R 后，M₁ 可以同时读 R 和自己。
 
-## 1. Transformer 架构概述
+{{< stateboard >}}
+title: "同样的输入向量，第二层为什么不能照搬"
+rows: ["阶段", "只读手册", "先读 R"]
+steps:
+  - title: "进入第 1 层"
+    detail: "M₁ 的初始向量相同。先关闭位置编码对比上下文本身的影响。"
+    cells: [["M₁ 输入", "可见位置", "下一层输入"], ["1", "·", "·"], ["1", "·", "·"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "第 1 层读历史"
+    detail: "R 的标量是 3，M₁ 为 1。第一次只用 1，第二次对 3 和 1 加权。"
+    cells: [["M₁ 输入", "可见位置", "下一层输入"], ["1", "M₁", "·"], ["1", "R、M₁", "·"]]
+    focus: [[1, 1], [2, 1]]
+  - title: "进入第 2 层"
+    detail: "只保留注意力与恒等投影的极简模型中，M₁ 的输出由 1 变为约 2.7616。下一层的 K、V 输入已经不同。"
+    cells: [["M₁ 输入", "可见位置", "下一层输入"], ["1", "M₁", "1"], ["1", "R、M₁", "2.7616"]]
+    focus: [[1, 2], [2, 2]]
+{{< /stateboard >}}
 
-Transformer 的一层先让各位置读取可见的上下文，再对每个位置做前馈变换。对 CacheBlend 来说，两段文字能否共用旧 KV，首先取决于哪些 token 的上文发生了变化。
+2.7616 的计算见[手册的 CPU 算例](../01-introduction/02-problem-definition.md)。真实 Transformer 还包含归一化、残差和前馈网络，不能把上面的数字当成真实模型输出。
 
-### 1.1 哪些位置可以一起算
+## 一个解码层到底做了哪些事
 
-| 操作 | 同一层的位置依赖 |
-|------|-----------------|
-| RNN 处理一条序列 | 第 $t$ 步需要前一步的隐状态，时间步按顺序推进。 |
-| Transformer 处理已给定的提示词 | 输入位置已经齐备，可以并行计算各行的查询。因果 mask 决定一行能读到哪些键。 |
-| 自回归解码 | 下一次输入取决于这一轮采样出的 token。不同请求可以合批，同一请求仍逐轮生成。 |
-
-### 1.2 整体架构
-
-```mermaid
-graph TB
-    subgraph "Transformer 整体架构"
-        Input["输入序列"] --> Embed["Embedding Layer"]
-        Embed --> PE["+ Position Encoding"]
-        PE --> Blocks["N × Transformer Blocks"]
-        Blocks --> LMHead["Language Model Head"]
-        LMHead --> Output["输出概率分布"]
-    end
-```
-
----
-
-## 2. Encoder-Decoder vs Decoder-Only
-
-### 2.1 两种主流架构
+以先归一化的解码器为例。只画 M₁ 这个位置，其他位置的键和值从注意力分支进入。残差把原来的表示保留到加法处。
 
 ```mermaid
-graph LR
-    subgraph "Encoder-Decoder (T5, BART)"
-        E1["Encoder"] --> Cross["Cross-Attention"]
-        Cross --> D1["Decoder"]
-    end
-
-    subgraph "Decoder-Only (GPT, LLaMA)"
-        D2["Decoder with Causal Mask"]
-    end
+flowchart TB
+    X["本层输入 x"] --> N["归一化后投影 Q、K、V"]
+    N --> A["因果自注意力"]
+    R["上文 R 的 K、V"] -->|"仅新输入有这条边"| A
+    A --> M["相加得到 h"]
+    X -->|"残差 x"| M
+    M --> F["归一化和逐位置前馈"]
+    M -->|"残差 h"| Y["相加后传给下一层"]
+    F --> Y
 ```
 
-### 2.2 架构对比
+前馈网络在每个位置上分别变换特征。它可以改变 M₁ 的表示，却不直接去别的位置取词。图中让 R 影响 M₁ 的入口是注意力。这也是[选择性重算](../02-theory/01-core-concepts.md)要补回的上下文依赖。
 
-| 架构 | 代表模型 | 适用场景 | 特点 |
-|------|---------|---------|------|
-| **Encoder-Decoder** | T5, BART, mT5 | 翻译、摘要 | 双向编码 + 自回归解码 |
-| **Decoder-Only** | GPT, LLaMA, Mistral | 文本生成、对话 | 仅自回归解码 |
-| **Encoder-Only** | BERT, RoBERTa | 分类、NER | 双向编码 |
+### 用 PyTorch 验证一次跨位置影响
 
-### 2.3 为什么 LLM 选择 Decoder-Only？
-
-1. **统一的生成范式**: 所有任务都可以转化为文本生成
-2. **训练简单**: 只需要下一个 token 预测任务
-3. **扩展性好**: 容易扩展到更大规模
-4. **KV Cache 友好**: 生成时可以复用之前计算的 KV
-
----
-
-## 3. Decoder Block 详解
-
-### 3.1 Block 结构（Pre-LN 版本）
-
-现代 LLM（如 LLaMA、Mistral）通常使用 Pre-LN（Pre-Layer Normalization）结构：
-
-```mermaid
-graph TB
-    subgraph "Decoder Block (Pre-LN)"
-        Input["Input: x"] --> LN1["RMSNorm"]
-        LN1 --> Attn["Self-Attention"]
-        Attn --> Add1["x + Attention(LN(x))"]
-        Input --> Add1
-        Add1 --> LN2["RMSNorm"]
-        LN2 --> FFN["Feed-Forward Network"]
-        FFN --> Add2["x + FFN(LN(x))"]
-        Add1 --> Add2
-        Add2 --> Output["Output"]
-    end
-```
-
-### 3.2 PyTorch 实现示例
+下面用内置层，输入维度 4、两个头，每个头处理两个分量。保持网络参数相同，只改提示中的前一个位置。布尔掩码为真的格子在这个接口中表示禁止读取。
 
 ```python
-class DecoderBlock(nn.Module):
-    def __init__(self, hidden_size, num_heads, intermediate_size):
-        super().__init__()
-        self.input_layernorm = RMSNorm(hidden_size)
-        self.self_attn = SelfAttention(hidden_size, num_heads)
-        self.post_attention_layernorm = RMSNorm(hidden_size)
-        self.mlp = MLP(hidden_size, intermediate_size)
+import torch
 
-    def forward(self, hidden_states, attention_mask=None, position_ids=None):
-        # Self-Attention with residual
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(hidden_states, attention_mask, position_ids)
-        hidden_states = residual + hidden_states
-
-        # FFN with residual
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = residual + hidden_states
-
-        return hidden_states
+torch.manual_seed(7)
+layer = torch.nn.TransformerEncoderLayer(
+    d_model=4, nhead=2, dim_feedforward=8, dropout=0.0,
+    batch_first=True, norm_first=True
+).eval()
+x = torch.randn(1, 3, 4)
+causal = torch.ones(3, 3, dtype=torch.bool).triu(1)
+with torch.no_grad():
+    reference = layer(x, src_mask=causal)
+    changed = x.clone()
+    changed[:, 1, 0] += 2
+    result = layer(changed, src_mask=causal)
+torch.testing.assert_close(reference[:, 0], result[:, 0])
+assert not torch.allclose(reference[:, 2], result[:, 2])
 ```
 
----
+这里借用一个带掩码的自注意力层来隔离依赖。位置 0 看不见改动的 1，所以输出不变。位置 2 能读到它，本例输出随之改变。完整模型还需要嵌入层、多层变换、输出头与采样。
 
-## 4. Multi-Head Attention
+## 一个查询头对应几份缓存
 
-### 4.1 单头注意力回顾
+固定 8 个查询头，按 KV 共享方式分组。下表只比较相同层数、序列长度、头维度和数据类型下的 K、V 有效载荷。
 
-单头注意力的计算公式：
+| 结构 | 查询头怎样使用键和值 | 独立的 KV 头数 | 相对容量 |
+|---|---|---:|---:|
+| MHA，多头注意力 | 各头独立 | 8 | 1 |
+| GQA，分组查询 | 前四个查询头共用一组，后四个共用另一组 | 2 | 1/4 |
+| MQA，多查询 | 八个查询头共用同一组 | 1 | 1/8 |
 
-$$
-\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right) V
-$$
+每个头可产生不同的输出。把各头结果在特征维上拼接，再由输出投影回到残差所需的宽度。后续筛选如果压缩了行数，残差也要按相同下标取行，详见[层间数据传递](../04-implementation/04-llama-model.md)。
 
-其中：
-- $Q$: Query 矩阵，形状 $[seq\_len, d_k]$
-- $K$: Key 矩阵，形状 $[seq\_len, d_k]$
-- $V$: Value 矩阵，形状 $[seq\_len, d_v]$
-- $d_k$: Key 的维度（用于缩放）
+## 加回位置信息
 
-### 4.2 多头注意力
+有些结构把位置向量加到词向量上。本文跟踪的 LLaMA 原型将旋转位置编码（RoPE）用在每层的 Q、K 上。固定两份未旋转向量时，一起平移它们不会改变旋转引入的相对角度。若上文已经让隐藏状态发生变化，单靠旋转无法把它们变回去。
 
-多头注意力将输入投影到多个子空间，每个子空间独立计算注意力：
-
-$$
-\text{MultiHead}(Q, K, V) = \text{Concat}(\text{head}_1, ..., \text{head}_h) W^O
-$$
-
-其中：
-$$
-\text{head}_i = \text{Attention}(Q W_i^Q, K W_i^K, V W_i^V)
-$$
-
-```mermaid
-graph TB
-    subgraph "Multi-Head Attention"
-        Input["Input: X"] --> Q["Q = X @ W_Q"]
-        Input --> K["K = X @ W_K"]
-        Input --> V["V = X @ W_V"]
-
-        Q --> Split1["Split into h heads"]
-        K --> Split2["Split into h heads"]
-        V --> Split3["Split into h heads"]
-
-        Split1 --> H1["Head 1"]
-        Split2 --> H1
-        Split3 --> H1
-
-        Split1 --> H2["Head 2"]
-        Split2 --> H2
-        Split3 --> H2
-
-        Split1 --> Hn["Head h"]
-        Split2 --> Hn
-        Split3 --> Hn
-
-        H1 --> Concat["Concat"]
-        H2 --> Concat
-        Hn --> Concat
-
-        Concat --> Proj["Output Projection"]
-        Proj --> Output["Output"]
-    end
-```
-
-### 4.3 PyTorch 实现
-
-```python
-class MultiHeadAttention(nn.Module):
-    def __init__(self, hidden_size, num_heads):
-        super().__init__()
-        self.num_heads = num_heads
-        self.head_dim = hidden_size // num_heads
-
-        self.q_proj = nn.Linear(hidden_size, hidden_size)
-        self.k_proj = nn.Linear(hidden_size, hidden_size)
-        self.v_proj = nn.Linear(hidden_size, hidden_size)
-        self.o_proj = nn.Linear(hidden_size, hidden_size)
-
-    def forward(self, hidden_states, attention_mask=None):
-        batch_size, seq_len, _ = hidden_states.shape
-
-        # 投影
-        q = self.q_proj(hidden_states)
-        k = self.k_proj(hidden_states)
-        v = self.v_proj(hidden_states)
-
-        # 重塑为多头形式: [batch, seq, num_heads, head_dim]
-        q = q.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-        v = v.view(batch_size, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
-
-        # 计算注意力分数
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-
-        # 应用因果掩码（可选）
-        if attention_mask is not None:
-            scores = scores + attention_mask
-
-        # Softmax + 加权求和
-        attn_weights = F.softmax(scores, dim=-1)
-        output = torch.matmul(attn_weights, v)
-
-        # 重塑并投影
-        output = output.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
-        output = self.o_proj(output)
-
-        return output
-```
-
-### 4.4 Grouped Query Attention (GQA)
-
-现代 LLM（如 LLaMA 2/3、Mistral）使用 GQA 来减少 KV Cache 的内存占用：
-
-```mermaid
-graph TB
-    subgraph "注意力变体对比"
-        subgraph "MHA"
-            MHA_Q["Q: 32 heads"]
-            MHA_K["K: 32 heads"]
-            MHA_V["V: 32 heads"]
-        end
-
-        subgraph "GQA"
-            GQA_Q["Q: 32 heads"]
-            GQA_K["K: 8 groups"]
-            GQA_V["V: 8 groups"]
-        end
-
-        subgraph "MQA"
-            MQA_Q["Q: 32 heads"]
-            MQA_K["K: 1 head"]
-            MQA_V["V: 1 head"]
-        end
-    end
-```
-
-| 变体 | Query Heads | KV Heads | KV Cache 大小 |
-|------|------------|----------|--------------|
-| MHA | 32 | 32 | 100% |
-| GQA | 32 | 8 | 25% |
-| MQA | 32 | 1 | 3.125% |
-
----
-
-## 5. Feed-Forward Network
-
-### 5.1 标准 FFN
-
-```python
-class MLP(nn.Module):
-    def __init__(self, hidden_size, intermediate_size):
-        super().__init__()
-        self.gate_proj = nn.Linear(hidden_size, intermediate_size)
-        self.up_proj = nn.Linear(hidden_size, intermediate_size)
-        self.down_proj = nn.Linear(intermediate_size, hidden_size)
-        self.act_fn = nn.SiLU()  # SwiGLU activation
-
-    def forward(self, x):
-        # SwiGLU: down(act(gate(x)) * up(x))
-        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
-```
-
-### 5.2 FFN 的作用
-
-```mermaid
-graph LR
-    subgraph "FFN 功能"
-        A["特征变换"] --> B["非线性映射"]
-        B --> C["知识存储"]
-        C --> D["维度转换"]
-    end
-```
-
-- **中间维度**: 通常是 hidden_size 的 4 倍（如 4096 → 16384）
-- **激活函数**: 现代 LLM 常用 SwiGLU 而非 ReLU/GELU
-
----
-
-## 6. Layer Normalization
-
-### 6.1 Pre-LN vs Post-LN
-
-```mermaid
-graph TB
-    subgraph "Post-LN (原始)"
-        P1["x"] --> P2["Attention"]
-        P2 --> P3["Add"]
-        P1 --> P3
-        P3 --> P4["LayerNorm"]
-    end
-
-    subgraph "Pre-LN (现代)"
-        Q1["x"] --> Q2["LayerNorm"]
-        Q2 --> Q3["Attention"]
-        Q3 --> Q4["Add"]
-        Q1 --> Q4
-    end
-```
-
-**Pre-LN 的优势**:
-- 训练更稳定
-- 不需要 warmup
-- 梯度流动更顺畅
-
-### 6.2 RMSNorm vs LayerNorm
-
-LLaMA 使用 RMSNorm（Root Mean Square Layer Normalization）：
-
-```python
-class RMSNorm(nn.Module):
-    def __init__(self, hidden_size, eps=1e-6):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_size))
-        self.eps = eps
-
-    def forward(self, x):
-        # RMSNorm: x / sqrt(mean(x^2) + eps) * weight
-        rms = torch.sqrt(torch.mean(x ** 2, dim=-1, keepdim=True) + self.eps)
-        return x / rms * self.weight
-```
-
-**RMSNorm vs LayerNorm**:
-- RMSNorm 不需要计算均值，更简单
-- 性能差异不大，但计算更快
-
----
-
-## 7. Residual Connection
-
-### 7.1 残差连接的重要性
-
-```mermaid
-graph LR
-    subgraph "残差连接"
-        X["x"] --> F["F(x)"]
-        F --> Add["+"]
-        X --> Add
-        Add --> Out["x + F(x)"]
-    end
-```
-
-**作用**:
-1. **缓解梯度消失**: 梯度可以直接通过 skip connection 传递
-2. **训练深层网络**: 允许训练 100+ 层的网络
-3. **特征保留**: 保留原始输入信息
-
-### 7.2 在 Transformer 中的应用
-
-```python
-# 注意力层的残差
-hidden_states = residual + self.self_attn(self.input_layernorm(hidden_states))
-
-# FFN 层的残差
-hidden_states = residual + self.mlp(self.post_attention_layernorm(hidden_states))
-```
-
----
-
-## 8. Position Encoding
-
-### 8.1 为什么需要位置编码？
-
-Transformer 的注意力机制是位置无关的（permutation invariant），需要额外注入位置信息。
-
-### 8.2 位置编码的演进
-
-```mermaid
-graph TB
-    subgraph "位置编码演进"
-        A["绝对位置编码<br>(Sinusoidal)"] --> B["可学习位置编码<br>(Learned)"]
-        B --> C["相对位置编码<br>(T5 Style)"]
-        C --> D["RoPE<br>(Rotary)"]
-        D --> E["ALiBi<br>(Attention Linear Bias)"]
-    end
-```
-
-### 8.3 RoPE（Rotary Position Embedding）
-
-RoPE 是目前最流行的位置编码方式（LLaMA、Mistral 等使用）：
-
-**核心思想**: 通过旋转变换将位置信息编码到 Q 和 K 中
-
-$$
-f_q(x_m, m) = R_m \cdot x_m
-$$
-
-其中 $R_m$ 是旋转矩阵：
-
-$$
-R_\theta = \begin{pmatrix}
-\cos\theta & -\sin\theta \\
-\sin\theta & \cos\theta
-\end{pmatrix}
-$$
-
-**RoPE 的关键性质**:
-
-$$
-\langle R_m q, R_n k \rangle = \langle q, R_{n-m} k \rangle
-$$
-
-注意力分数只依赖于**相对位置** $(n-m)$，这是 CacheBlend 能够复用 KV Cache 的理论基础。
-
-```python
-def apply_rotary_pos_emb(q, k, cos, sin, position_ids):
-    # 获取对应位置的 cos 和 sin
-    cos = cos[position_ids].unsqueeze(1)  # [bs, 1, seq_len, dim]
-    sin = sin[position_ids].unsqueeze(1)
-
-    # 应用旋转
-    q_embed = (q * cos) + (rotate_half(q) * sin)
-    k_embed = (k * cos) + (rotate_half(k) * sin)
-
-    return q_embed, k_embed
-
-def rotate_half(x):
-    """将向量的前后半部分交换并取负"""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-```
-
-### 8.4 位置编码对比
-
-| 方法 | 外推能力 | 计算开销 | 是否可复用 KV |
-|------|---------|---------|--------------|
-| Sinusoidal | 差 | 低 | 否 |
-| Learned | 无 | 低 | 否 |
-| RoPE | 中等 | 中等 | 是（通过旋转恢复） |
-| ALiBi | 好 | 低 | 否 |
-
----
-
-## 总结
-
-1. **Decoder-Only 架构**: 现代 LLM 的主流选择
-2. **Multi-Head Attention**: 并行计算多个注意力子空间
-3. **FFN**: 非线性特征变换
-4. **Layer Normalization**: 训练稳定性
-5. **Residual Connection**: 梯度流动
-6. **RoPE**: 相对位置编码，CacheBlend 的理论基础
-
-理解这些组件是深入学习 CacheBlend 的前提。
-
----
-
-## 下一步
-
-- [注意力机制深度解析](./02-attention-mechanism.md)
-- [LLM 推理流程](./03-llm-inference.md)
+下一步先[手算一行注意力](./02-attention-mechanism.md)，再看[原始 K 与已旋转 K 的区别](../05-algorithms/01-rope-recovery.md)。

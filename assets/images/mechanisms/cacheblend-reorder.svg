@@ -1,60 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 452 250" role="img" aria-labelledby="cacheblend-reorder-title">
-  <title id="cacheblend-reorder-title">文档的位置改变以后</title>
-  <desc>R 是一段新材料，M 是两条请求里完全相同的手册。</desc>
-  <defs><marker id="cacheblend-reorder-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 Z" class="arrowhead"/></marker></defs>
-  <text x="15" y="28" class="diagram-title" text-anchor="start">文档的位置改变以后</text>
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 408 303" role="img" aria-labelledby="cacheblend-reorder-title">
+  <title id="cacheblend-reorder-title">换序后，手册第一个位置变了吗</title>
+  <desc>用下文的标量推导区分同一份文本与不同上下文。</desc>
+  <text x="14" y="28" class="diagram-title" text-anchor="start">换序后，手册第一个位置变了吗</text>
+  <text x="14" y="59" class="note" text-anchor="start">手册 M 的两个输入值为 1 和 2。</text>
+  <text x="14" y="99" class="subhead" text-anchor="start">旧输入</text>
+  <rect x="164" y="76" width="98" height="34" rx="4" class="stored"/>
+  <text x="213.0" y="98.0" class="label" text-anchor="middle">M₁ = 1</text>
+  <rect x="278" y="76" width="98" height="34" rx="4" class="stored"/>
+  <text x="327.0" y="98.0" class="label" text-anchor="middle">M₂ = 2</text>
+  <text x="14" y="166" class="subhead" text-anchor="start">新输入</text>
   <g data-frame="0">
-    <title>只改末尾的问题</title>
-    <desc>普通前缀缓存就能复用手册中仍在缓存的完整匹配块。</desc>
-    <text x="16" y="82" class="label" text-anchor="start">已有缓存</text>
-    <rect x="111" y="58" width="157" height="41" rx="5" class="stored"/>
-    <text x="189.5" y="83.5" class="label" text-anchor="middle">手册 M</text>
-    <rect x="278" y="58" width="144" height="41" rx="5" class="idle"/>
-    <text x="350.0" y="83.5" class="label" text-anchor="middle">旧问题</text>
-    <text x="16" y="169" class="label" text-anchor="start">新请求</text>
-    <rect x="111" y="144" width="157" height="41" rx="5" class="stored"/>
-    <text x="189.5" y="169.5" class="label" text-anchor="middle">手册 M</text>
-    <rect x="278" y="144" width="144" height="41" rx="5" class="fresh"/>
-    <text x="350.0" y="169.5" class="label" text-anchor="middle">新问题</text>
-    <text x="16" y="226" class="note" text-anchor="start">手册仍位于序列开头</text>
+    <title>单独处理 M</title>
+    <desc>没有新上文时，手册的第一个位置只能读到自己。下方数值是一层简化注意力的输出。</desc>
+    <rect x="164" y="144" width="98" height="34" rx="4" class="stored"/>
+    <text x="213.0" y="166.0" class="label" text-anchor="middle">M₁ = 1</text>
+    <rect x="278" y="144" width="98" height="34" rx="4" class="stored"/>
+    <text x="327.0" y="166.0" class="label" text-anchor="middle">M₂ = 2</text>
+    <text x="14" y="246" class="subhead" text-anchor="start">M₁ 的输出</text>
+    <rect x="145" y="224" width="105" height="34" rx="4" class="stored"/>
+    <text x="197.5" y="246.0" class="label" text-anchor="middle">旧 1.0000</text>
+    <rect x="266" y="224" width="124" height="34" rx="4" class="stored"/>
+    <text x="328.0" y="246.0" class="label" text-anchor="middle">新 1.0000</text>
+    <text x="14" y="287" class="note" text-anchor="start">旧上文没有变化。</text>
   </g>
   <g data-frame="1" display="none">
-    <title>把新材料插到开头</title>
-    <desc>现在序列从 R 开始。M 的文字没变，但它前面的上下文变了。</desc>
-    <text x="16" y="82" class="label" text-anchor="start">已有缓存</text>
-    <rect x="111" y="58" width="157" height="41" rx="5" class="stored"/>
-    <text x="189.5" y="83.5" class="label" text-anchor="middle">手册 M</text>
-    <rect x="278" y="58" width="144" height="41" rx="5" class="idle"/>
-    <text x="350.0" y="83.5" class="label" text-anchor="middle">旧问题</text>
-    <text x="16" y="169" class="label" text-anchor="start">新请求</text>
-    <rect x="109" y="144" width="82" height="41" rx="5" class="fresh"/>
-    <text x="150.0" y="169.5" class="label" text-anchor="middle">材料 R</text>
-    <rect x="197" y="144" width="137" height="41" rx="5" class="idle"/>
-    <text x="265.5" y="169.5" class="label" text-anchor="middle">手册 M</text>
-    <rect x="340" y="144" width="88" height="41" rx="5" class="idle"/>
-    <text x="384.0" y="169.5" class="label" text-anchor="middle">问题</text>
-
-    <text x="16" y="232" class="note" text-anchor="start">此前算出的 M 没有看到 R</text>
+    <title>插入值为 3 的 R</title>
+    <desc>现在 M₁ 可读 R 与自身。R 在这里是前一个位置，手册的两个输入值都没有变化。</desc>
+    <rect x="164" y="144" width="98" height="34" rx="4" class="fresh"/>
+    <text x="213.0" y="166.0" class="number" text-anchor="middle">M₁ = 1</text>
+    <rect x="278" y="144" width="98" height="34" rx="4" class="stored"/>
+    <text x="327.0" y="166.0" class="label" text-anchor="middle">M₂ = 2</text>
+    <rect x="79" y="144" width="78" height="34" rx="4" class="fresh"/>
+    <text x="118.0" y="166.0" class="number" text-anchor="middle">R = 3</text>
+    <path d="M213 179 V201 H118 V180 m-5 7 l5 -7 l5 7" class="edge"/>
+    <text x="266" y="206" class="note" text-anchor="middle">M₁ 还读到了 R</text>
+    <text x="14" y="246" class="subhead" text-anchor="start">M₁ 的输出</text>
+    <rect x="145" y="224" width="105" height="34" rx="4" class="stored"/>
+    <text x="197.5" y="246.0" class="label" text-anchor="middle">旧 1.0000</text>
+    <rect x="266" y="224" width="124" height="34" rx="4" class="fresh"/>
+    <text x="328.0" y="246.0" class="number" text-anchor="middle">待重算</text>
+    <text x="14" y="287" class="note" text-anchor="start">新加入的 R 改变了可见范围。</text>
   </g>
   <g data-frame="2" display="none">
-    <title>复用并选择性重算</title>
-    <desc>CacheBlend 取回 M 已有的 KV，并重算选中的 token，补入新上下文的影响。</desc>
-    <text x="16" y="82" class="label" text-anchor="start">已有缓存</text>
-    <rect x="111" y="58" width="157" height="41" rx="5" class="stored"/>
-    <text x="189.5" y="83.5" class="label" text-anchor="middle">手册 M</text>
-    <rect x="278" y="58" width="144" height="41" rx="5" class="idle"/>
-    <text x="350.0" y="83.5" class="label" text-anchor="middle">旧问题</text>
-    <text x="16" y="169" class="label" text-anchor="start">新请求</text>
-    <rect x="109" y="144" width="82" height="41" rx="5" class="fresh"/>
-    <text x="150.0" y="169.5" class="label" text-anchor="middle">材料 R</text>
-    <rect x="197" y="144" width="137" height="41" rx="5" class="stored"/>
-    <text x="265.5" y="169.5" class="label" text-anchor="middle">手册 M</text>
-    <rect x="340" y="144" width="88" height="41" rx="5" class="idle"/>
-    <text x="384.0" y="169.5" class="label" text-anchor="middle">问题</text>
-    <rect x="212" y="191" width="13" height="13" class="fresh"/>
-    <rect x="254" y="191" width="13" height="13" class="fresh"/>
-    <rect x="301" y="191" width="13" height="13" class="fresh"/>
-    <text x="16" y="232" class="note" text-anchor="start">标记表示需要重算的 token，位置为示意</text>
+    <title>比较第一个位置</title>
+    <desc>M₁ 的注意力分数为 3、1。指数归一化之后对 3、1 加权，得到约 2.7616。这次计算没有使用位置编码。</desc>
+    <rect x="164" y="144" width="98" height="34" rx="4" class="fresh"/>
+    <text x="213.0" y="166.0" class="number" text-anchor="middle">M₁ = 1</text>
+    <rect x="278" y="144" width="98" height="34" rx="4" class="stored"/>
+    <text x="327.0" y="166.0" class="label" text-anchor="middle">M₂ = 2</text>
+    <rect x="79" y="144" width="78" height="34" rx="4" class="fresh"/>
+    <text x="118.0" y="166.0" class="number" text-anchor="middle">R = 3</text>
+    <path d="M213 179 V201 H118 V180 m-5 7 l5 -7 l5 7" class="edge"/>
+    <text x="266" y="206" class="note" text-anchor="middle">M₁ 还读到了 R</text>
+    <text x="14" y="246" class="subhead" text-anchor="start">M₁ 的输出</text>
+    <rect x="145" y="224" width="105" height="34" rx="4" class="stored"/>
+    <text x="197.5" y="246.0" class="label" text-anchor="middle">旧 1.0000</text>
+    <rect x="266" y="224" width="124" height="34" rx="4" class="fresh"/>
+    <text x="328.0" y="246.0" class="number" text-anchor="middle">新 2.7616</text>
+    <text x="14" y="287" class="note" text-anchor="start">下一层的输入已经发生变化。</text>
   </g>
 </svg>

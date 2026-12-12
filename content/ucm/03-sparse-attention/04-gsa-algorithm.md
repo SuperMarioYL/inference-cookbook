@@ -1,279 +1,17 @@
 ---
 title: "GSA 算法详解"
+description: "用四个历史位置解释 gather 与 scatter，再在统一时间轴对比按需加载、及时预取与延迟预取。"
 weight: 4
 ---
 
+**阅读范围**　[UCM v0.9.1 的工厂](https://github.com/ModelEngine-Group/unified-cache-management/blob/c871308c0fed022dc8f5e840705777e5fcf0482d/ucm/sparse/factory.py#L48-L54)保留了普通 GSA 的注释注册行。本节用这份实现解释集合选择与预取，运行设备侧版本请看 [GSAOnDevice](./05-gsa-on-device.md)，两者的配置不能互换。
 
-> **前置要求**: [UcmSparseBase 接口](./02-base-interface.md)
+## 选中的索引是什么
 
----
+假设历史按 K0、K1、K2、K3 排列，检索选中 1 和 3。先看收集（gather）这一步。这里不要求真实内核把数据物理复制成一份新张量。
 
-## 概述
-
-GSA（Gather-Scatter Attention）按选中的位置收集 KV 块。预取是否来得及，取决于块何时选出、数据放在哪里，以及计算端何时要用到它们。
-
----
-
-v0.9.1 保留了 [GSA 实现](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/sparse/gsa/gsa.py)，但 [Sparse 工厂](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/sparse/factory.py) 中 `GSA` 的注册处于注释状态。以下用这份源码解释检索与预取。按本版特性表复现实验时，应选择表中列出的设备路径 [GSAOnDevice](./05-gsa-on-device.md)。
-
-## 1. 算法原理
-
-### 1.1 核心思想
-
-```mermaid
-graph TB
-    subgraph gsa_idea["GSA 核心思想"]
-        Prefetch["预取引擎<br/>Prefetch Engine"]
-        Predict["预测相关 Blocks"]
-        Load["提前加载到 GPU"]
-        Compute["零等待注意力计算"]
-
-        Prefetch --> Predict
-        Predict --> Load
-        Load --> Compute
-    end
-```
-
-GSA 的核心创新在于**预测性预取**：在模型执行前，预测哪些 KV Block 将被使用，提前加载到 GPU 内存。
-
-### 1.2 与 ESA 的区别
-
-| 维度 | ESA | GSA |
-|------|-----|-----|
-| 检索时机 | 运行时动态检索 | 预取引擎提前预测 |
-| 延迟特性 | 检索引入延迟 | 零等待（预取完成时） |
-| 内存使用 | 按需加载 | 预取缓冲区 |
-| 适用场景 | 通用场景 | 对延迟敏感的场景 |
-### 1.3 算法流程
-{{< trace >}}
-title: "GSA 怎样把候选预取到 worker"
-actors: ["调度侧", "预取队列", "存储", "worker"]
-steps:
-  - from: 0
-    to: 1
-    label: "提交计划"
-    detail: "调度侧根据本步请求和历史状态构造待预取的块。"
-  - from: 1
-    to: 2
-    label: "取回候选"
-    detail: "预取任务把所需的数据从存储取回。"
-  - from: 2
-    to: 3
-    label: "供数"
-    detail: "worker 按准备好的块表和完成状态取得数据。"
-  - from: 3
-    to: 3
-    label: "执行本层"
-    detail: "本层根据实际可用的候选执行注意力，后续步骤继续更新状态。"
-{{< /trace >}}
-
----
-
-## 2. 核心组件
-
-### 2.1 GSA 类结构
-
-[v0.9.1 实现](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/sparse/gsa/gsa.py)
-
-```python
-class GSA(UcmSparseBase):
-    """Gather-Scatter Attention 实现"""
-
-    def __init__(self, role: UcmSparseRole, config: dict):
-        super().__init__(role, config)
-        # 算法参数
-        self.sparse_ratio = config.get('sparse_ratio', 0.3)
-        self.local_window_sz = config.get('local_window_sz', 2)
-        self.init_window_sz = config.get('init_window_sz', 1)
-        self.min_blocks = config.get('min_blocks', 4)
-        # 请求状态管理
-        self._request_stats: Dict[str, GSAReqStat] = {}
-
-        # Worker 侧组件
-        if role == UcmSparseRole.WORKER:
-            self.prefetch_engine = PrefetchEngine(config)
-            self.sparse_attention_kernel = GSASparseKernel(config)
-```
-
-### 2.2 请求状态
-
-[v0.9.1 实现](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/sparse/gsa/gsa.py)
-
-```python
-@dataclass
-class GSAReqStat:
-    """GSA 请求状态追踪"""
-    request_id: str
-    index_in_batch: int
-    # Token 计数
-    num_scheduled_tokens: int
-    num_computed_tokens: int
-    # Block 信息
-    vllm_block_ids: List[int]      # vLLM 分配的 Block ID
-    ucm_block_hashes: List[str]    # UCM 内容哈希
-    # 选择结果
-    selected_blocks: List[int]     # 选中的 Block 索引
-
-    # 预取状态
-    prefetch_task: Optional[Task] = None
-    prefetch_ready: bool = False
-```
----
-## 3. Prefetch Engine
-
-### 3.1 架构设计
-
-[v0.9.1 实现](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/sparse/gsa/prefetch/prefetch_engine.py)
-
-```mermaid
-graph TB
-    subgraph prefetch_engine["Prefetch Engine 架构"]
-        subgraph input["输入"]
-            Plans["预取计划队列"]
-        end
-
-        subgraph core["核心组件"]
-            Scheduler["优先级调度器"]
-            Workers["Worker 池"]
-            Cache["预取缓存"]
-        end
-
-        subgraph output["输出"]
-            GPU["GPU 内存"]
-            Notify["完成通知"]
-        end
-
-        Plans --> Scheduler
-        Scheduler --> Workers
-        Workers --> Cache
-        Cache --> GPU
-        Workers --> Notify
-    end
-```
-
-### 3.2 实现
-
-```python
-class PrefetchEngine:
-    """GSA 预取引擎"""
-
-    def __init__(self, config: dict):
-        self.num_workers = config.get('prefetch_workers', 4)
-        self.max_pending = config.get('max_pending_prefetch', 64)
-
-        # 线程池
-        self.executor = ThreadPoolExecutor(max_workers=self.num_workers)
-
-        # 任务队列（优先级队列）
-        self.task_queue = PriorityQueue()
-
-        # 状态追踪
-        self.pending_tasks: Dict[str, PrefetchTask] = {}
-        self.completed_tasks: Dict[str, torch.Tensor] = {}
-
-        # 启动调度线程
-        self.scheduler_thread = Thread(target=self._scheduler_loop)
-        self.scheduler_thread.start()
-
-    def submit_prefetch(
-        self,
-        request_id: str,
-        block_hashes: List[str],
-        priority: int = 0
-    ) -> PrefetchHandle:
-        """提交预取任务"""
-        task = PrefetchTask(
-            request_id=request_id,
-            block_hashes=block_hashes,
-            priority=priority,
-            submit_time=time.time()
-        )
-
-        self.task_queue.put((priority, task))
-        self.pending_tasks[request_id] = task
-
-        return PrefetchHandle(request_id, self)
-
-    def wait_for_completion(
-        self,
-        request_id: str,
-        timeout: float = None
-    ) -> bool:
-        """等待预取完成"""
-        task = self.pending_tasks.get(request_id)
-        if task is None:
-            return True  # 已完成
-
-        return task.event.wait(timeout)
-
-    def get_prefetched_kv(self, request_id: str) -> Optional[torch.Tensor]:
-        """获取预取的 KV"""
-        return self.completed_tasks.get(request_id)
-
-    def _scheduler_loop(self):
-        """调度循环"""
-        while not self.shutdown:
-            try:
-                priority, task = self.task_queue.get(timeout=0.1)
-                self.executor.submit(self._do_prefetch, task)
-            except Empty:
-                continue
-
-    def _do_prefetch(self, task: PrefetchTask):
-        """执行预取"""
-        try:
-            # 从 Store 加载
-            kv_data = self._load_blocks(task.block_hashes)
-
-            # 保存到完成列表
-            self.completed_tasks[task.request_id] = kv_data
-
-            # 通知完成
-            task.event.set()
-
-        except Exception as e:
-            task.error = e
-            task.event.set()
-```
-
-### 3.3 优先级策略
-
-```python
-class PrefetchPriority:
-    """预取优先级策略"""
-
-    URGENT = 0      # 即将执行的请求
-    HIGH = 1        # 下一批次的请求
-    NORMAL = 2      # 普通请求
-    LOW = 3         # 投机性预取
-
-    @staticmethod
-    def compute_priority(
-        request: Request,
-        current_step: int,
-        queue_position: int
-    ) -> int:
-        """计算请求的预取优先级"""
-        # 即将执行
-        if queue_position == 0:
-            return PrefetchPriority.URGENT
-
-        # 下一批次
-        if queue_position <= 4:
-            return PrefetchPriority.HIGH
-
-        # 普通请求
-        if queue_position <= 16:
-            return PrefetchPriority.NORMAL
-
-        return PrefetchPriority.LOW
-```
-
----
-## 4. 稀疏注意力计算
-### 4.1 Gather-Scatter 模式
 {{< stateboard >}}
-title: "按索引收集不连续的历史数据"
+title: "收集 K1、K3 后原块表还保留什么"
 rows: ["原位置", "候选索引", "紧凑数据"]
 steps:
   - title: "原始布局"
@@ -291,7 +29,7 @@ steps:
       - ["·", "·", "·", "·"]
     focus: [[1, 0], [1, 1]]
   - title: "收集候选"
-    detail: "按选择次序得到 K1、K3，相关注意力计算使用这个较小集合。"
+    detail: "下排第 0 格指向上排的 K1，第 1 格指向 K3。这里只收集候选，原块表不变。"
     cells:
       - ["K0", "K1", "K2", "K3"]
       - ["1", "3", "·", "·"]
@@ -299,226 +37,67 @@ steps:
     focus: [[2, 0], [2, 1]]
 {{< /stateboard >}}
 
-### 4.2 Kernel 实现
+如果只给注意力传入一张更短的索引表，原始 K0 至 K3 仍在原位。要描述反向分发（scatter），还必须指出更新值和写入目标。下面用列表分开演示两种操作，后半段故意改动值，便于检查写回方向。
 
 ```python
-class GSASparseKernel:
-    """GSA 稀疏注意力 Kernel"""
-
-    def __init__(self, config: dict):
-        self.head_dim = config.get('head_dim', 128)
-        self.num_heads = config.get('num_heads', 32)
-        self.block_size = config.get('block_size', 16)
-    def forward(
-        self,
-        query: torch.Tensor,           # [batch, heads, seq, dim]
-        key_cache: torch.Tensor,       # [batch, blocks, block_size, heads, dim]
-        value_cache: torch.Tensor,     # [batch, blocks, block_size, heads, dim]
-        selected_indices: torch.Tensor, # [batch, num_selected]
-        attention_mask: torch.Tensor   # [batch, seq, total_kv_len]
-    ) -> torch.Tensor:
-        """执行稀疏注意力"""
-        batch_size = query.shape[0]
-        num_selected = selected_indices.shape[1]
-        # Gather: 收集选中的 KV
-        selected_k = self._gather_kv(key_cache, selected_indices)
-        selected_v = self._gather_kv(value_cache, selected_indices)
-        # Compute: 稀疏注意力
-        # selected_k: [batch, num_selected * block_size, heads, dim]
-        scores = torch.einsum('bshd,bkhd->bshk', query, selected_k)
-        scores = scores / math.sqrt(self.head_dim)
-
-        # 应用 mask
-        sparse_mask = self._build_sparse_mask(
-            selected_indices, attention_mask
-        )
-        scores = scores.masked_fill(~sparse_mask, float('-inf'))
-
-        # Softmax
-        attn_weights = F.softmax(scores, dim=-1)
-        # 加权求和
-        output = torch.einsum('bshk,bkhd->bshd', attn_weights, selected_v)
-
-        return output
-
-    def _gather_kv(
-        self,
-        kv_cache: torch.Tensor,
-        indices: torch.Tensor
-    ) -> torch.Tensor:
-        """收集选中的 KV"""
-        batch_size = kv_cache.shape[0]
-        num_selected = indices.shape[1]
-        # 使用 index_select 收集
-        gathered = []
-        for b in range(batch_size):
-            selected = kv_cache[b, indices[b]]  # [num_selected, block_size, heads, dim]
-            gathered.append(selected)
-        return torch.stack(gathered)  # [batch, num_selected, block_size, heads, dim]
+values = [10, 20, 30, 40]
+indices = [1, 3]
+selected = [values[i] for i in indices]
+assert selected == [20, 40]
+assert values == [10, 20, 30, 40]
+for index, replacement in zip(indices, [21, 41]):
+    values[index] = replacement
+assert values == [10, 21, 30, 41]
 ```
 
----
+## 数据早一拍还是晚一拍
 
-## 5. Scheduler 侧流程
+设当前步 t 用 A，下一步 t+1 在时刻 4 需要 B。若等到需要时才提交一段耗时 3 格的读取，要等到时刻 7。下图把同一次读取的开始时间分别挪到 0 和 2，其他条件不变。
 
-### 5.1 构建稀疏元数据
+{{< timeline >}}
+title: "提前读 B 能省掉几格等待"
+unit: "时隙"
+ticks: [0, 2, 3, 4, 5, 7]
+tracks:
+  - name: "当前步"
+    bars: [[0, 4, "算 A"]]
+  - name: "按需"
+    bars: [[4, 7, "读 B"]]
+  - name: "早提交"
+    bars: [[0, 3, "读 B"]]
+  - name: "晚提交"
+    bars: [[2, 5, "读 B"]]
+steps:
+  - at: 0
+    title: "当前工作集是 A"
+    detail: "假设已有 B 的预测结果和独立的目标缓冲区，可以立即提交。"
+  - at: 3
+    title: "早提交的 B 已可读"
+    detail: "A 还要一格才算完。B 的读取已经结束。"
+  - at: 4
+    title: "需要下一步数据"
+    detail: "按需路径刚开始。早提交无需等待，晚提交还要等一格。"
+  - at: 5
+    title: "晚提交的数据到达"
+    detail: "晚提交省了两格等待，仍留下最后一格。"
+  - at: 7
+    title: "按需加载结束"
+    detail: "三个读取条是互斥的三次演示，不能把它们相加成一次传输量。"
+{{< /timeline >}}
 
-```python
-class GSA(UcmSparseBase):
-    def build_sparse_meta(
-        self,
-        requests: List[Request],
-        scheduler_output: SchedulerOutput
-    ) -> SparseMeta:
-        """构建稀疏元数据（Scheduler 侧）"""
-        meta = SparseMeta()
-        for req in requests:
-            # 获取或创建请求状态
-            stat = self._get_or_create_stat(req)
-            # 更新 Token 计数
-            stat.num_scheduled_tokens = req.num_scheduled_tokens
-            stat.num_computed_tokens = req.num_computed_tokens
-            # 生成 Block 哈希
-            stat.ucm_block_hashes = self._generate_block_hashes(req)
+若下一步改用 C，预取的 B 就占用了带宽却没有缩短等待。观察预取效果，至少配对记录提交时刻、完成时刻、第一次实际消费，以及预取后没有用到的块数。
 
-            # 执行 Block 选择
-            selected = self._select_blocks(stat)
-            stat.selected_blocks = selected
+## 在保留的源码里查哪几个对象
 
-            # 添加到元数据
-            meta.add_request(
-                request_id=req.request_id,
-                selected_blocks=selected,
-                block_hashes=stat.ucm_block_hashes
-            )
-            # 提交预取（如果需要）
-            if self._should_prefetch(stat):
-                self._submit_prefetch(stat)
-        return meta
-    def _select_blocks(self, stat: GSAReqStat) -> List[int]:
-        """选择要计算的 Blocks"""
-        total_blocks = len(stat.ucm_block_hashes)
-        # 计算需要选择的数量
-        k = max(
-            self.min_blocks,
-            int(total_blocks * self.sparse_ratio)
-        )
-        k = min(k, total_blocks)
-
-        # 始终包含的 Blocks
-        sink_blocks = list(range(self.init_window_sz))
-        local_blocks = list(range(
-            max(0, total_blocks - self.local_window_sz),
-            total_blocks
-        ))
-        # 计算剩余需要选择的数量
-        required_blocks = set(sink_blocks + local_blocks)
-        k_remaining = k - len(required_blocks)
-        if k_remaining > 0:
-            # 使用评分选择额外的 Blocks
-            scores = self._compute_block_scores(stat)
-            # 排除已选择的
-            for idx in required_blocks:
-                scores[idx] = float('-inf')
-            # Top-K 选择
-            _, top_indices = torch.topk(scores, k_remaining)
-            selected = top_indices.tolist()
-        else:
-            selected = []
-        return sorted(set(sink_blocks + selected + local_blocks))
-```
-
-### 5.2 Block 评分
-
-```python
-def _compute_block_scores(self, stat: GSAReqStat) -> torch.Tensor:
-    """计算 Block 评分"""
-    num_blocks = len(stat.ucm_block_hashes)
-    scores = torch.zeros(num_blocks)
-
-    # 基于历史访问模式
-    if stat.request_id in self._access_history:
-        history = self._access_history[stat.request_id]
-        for idx, count in history.items():
-            if idx < num_blocks:
-                scores[idx] += count * 0.5
-    # 基于位置（最近的 Block 更重要）
-    position_weight = torch.linspace(0.1, 1.0, num_blocks)
-    scores += position_weight
-    return scores
-```
-
----
-
-## 6. Worker 侧流程
-
-### 6.1 注意力计算钩子
-
-```python
-class GSA(UcmSparseBase):
-    def attention_begin(
-        self,
-        layer_idx: int,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        metadata: AttentionMetadata
-    ) -> Tuple[torch.Tensor, ...]:
-        """注意力计算前处理（Worker 侧）"""
-        # 等待预取完成
-        for request_id in self._active_requests:
-            stat = self._request_stats.get(request_id)
-            if stat and stat.prefetch_task:
-                self.prefetch_engine.wait_for_completion(request_id)
-
-        # 获取选中的 Block 索引
-        selected_indices = self._get_selected_indices(metadata)
-        # 存储供 Kernel 使用
-        self._current_selected_indices = selected_indices
-
-        return query, key, value
-
-    def attention_finished(
-        self,
-        layer_idx: int,
-        output: torch.Tensor
-    ) -> torch.Tensor:
-        """注意力计算后处理"""
-        # 清理当前状态
-        self._current_selected_indices = None
-        return output
-```
-
----
-
-## 7. 预取在关键路径上的作用
-
-假设执行第 t 步时，旧候选已经就绪，另一个任务正为后续步预取。应记录前台 attention 等待旧候选多久、后台预取何时结束、下一步用到了多少已经加载的数据。减少的等待与额外读入的字节可能有所抵消；实际效果由候选准确性、带宽与重叠决定。
-
-以下时序解释代码保留的机制。v0.9.1 默认工厂未注册普通 GSA，使用该实现要先核对对应历史引擎环境。当前支持矩阵列出的部署入口是 [GSAOnDevice](./05-gsa-on-device.md)。[预取实现](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/sparse/gsa/prefetch/prefetch_engine.py)
-
-### 8.2 延迟对比
-```mermaid
-graph LR
-    subgraph standard["标准注意力"]
-        ST1["加载 KV"] --> ST2["计算注意力"]
-        ST2 --> ST3["输出"]
-    end
-
-    subgraph gsa["GSA"]
-        GSA1["预取 KV<br/>（异步）"]
-        GSA2["计算注意力"]
-        GSA3["输出"]
-        GSA1 -.-> |"并行"| GSA2
-        GSA2 --> GSA3
-    end
-```
-
-## 8. 在固定源码中检索调用链
+| 要查的事 | 入口 | 要对齐的标识 |
+|---|---|---|
+| 请求跨步保存了什么 | `GSAReqStat` 与 `build_sparse_meta` | 请求号、本步调度范围 |
+| 准备与消费数据 | [注意力前后钩子](https://github.com/ModelEngine-Group/unified-cache-management/blob/c871308c0fed022dc8f5e840705777e5fcf0482d/ucm/sparse/gsa/gsa.py#L627-L745) | 当前层、候选表、模型实际输入 |
+| 是谁在后台取数据 | [预取实现](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/sparse/gsa/prefetch/prefetch_engine.py) | 请求与预取任务、结果可用时刻 |
 
 ```bash
 rg -n 'class (GSAReqStat|TopkCal|GSA)|def (attention_begin|attention_finished|build_sparse_meta)' ucm/sparse/gsa/gsa.py
 rg -n 'deal_async_prefetch' ucm/sparse/gsa/prefetch/prefetch_engine.py
 ```
 
-用完整注意力作为输出质量基线，再比较相同 token、相同并发的延迟。上文数据结构和流程片段用于解释数据依赖；实际类型与接口以 [GSA 固定版本文件](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/sparse/gsa/gsa.py)为准。
+命令从 UCM v0.9.1 仓库根目录执行。表里的两步时间例只说明依赖关系。某个请求是否真的走到预取分支，还需要核对模型和平台入口。

@@ -1,5 +1,6 @@
 ---
 title: "基础用法"
+description: "用 3、1、2 三条短序列核对累计偏移、变长注意力与恢复后的原始位置。"
 weight: 1
 ---
 
@@ -22,36 +23,7 @@ weight: 1
 
 ## 2. 核心 API 概览
 
-Flash Attention 提供 7 个核心函数和若干高级模块：
-
-```mermaid
-graph TD
-    subgraph func_api["函数式 API"]
-        F1["flash_attn_func<br/>标准 Q/K/V 分离"]
-        F2["flash_attn_qkvpacked_func<br/>QKV 打包输入"]
-        F3["flash_attn_kvpacked_func<br/>Q 分离 + KV 打包"]
-    end
-
-    subgraph varlen_api["变长序列 API"]
-        V1["flash_attn_varlen_func"]
-        V2["flash_attn_varlen_qkvpacked_func"]
-        V3["flash_attn_varlen_kvpacked_func"]
-    end
-
-    subgraph infer_api["推理 API"]
-        I1["flash_attn_with_kvcache<br/>KV Cache 推理"]
-    end
-
-    subgraph module_api["模块级 API"]
-        M1["MHA<br/>完整多头注意力模块"]
-        M2["FlashSelfAttention"]
-        M3["FlashCrossAttention"]
-    end
-
-    F1 --> V1
-    F2 --> V2
-    F3 --> V3
-```
+先看三个量。Q、K、V 是否已合成一个张量？批内序列是否等长？是否需要把新 K、V 写入旧缓存？前两个决定输入布局，最后一个决定是否应使用缓存接口。
 
 ### 2.1 API 选择指南
 
@@ -169,7 +141,7 @@ out = flash_attn_func(q, k, v, dropout_p=0.0)
 
 ### 4.1 标准因果遮蔽
 
-语言模型的自回归生成需要因果遮蔽，确保位置 $i$ 只能看到位置 $\le i$ 的 token：
+当 Q、K 等长时，第 i 个查询只能看到从 0 到 i 的键。不同长度的规则见下一节。
 
 ```python
 out = flash_attn_func(q, k, v, causal=True)
@@ -187,7 +159,7 @@ Q:
 [1]  1   1   1   1   1     ← Q[1] 看到所有 K
 ```
 
-这种设计支持 Prefix-Filling 场景：前缀部分（K 比 Q 多的部分）对所有 Q 位置可见。
+第一行可见 4 项，第二行可见 5 项。换一个长度组合，可以按[右下对齐图](/flashattention/06-advanced-features/01-causal-and-masking/)逐行核对。
 
 ### 4.3 等效的 window_size 写法
 
@@ -208,7 +180,7 @@ out2 = flash_attn_func(q, k, v, window_size=(-1, 0))
 滑动窗口限制注意力范围到附近的 token，降低长序列的计算复杂度：
 
 ```python
-# 因果 + 左侧 256 token 窗口
+# 左边最多 256 项，加当前位置共 257 项
 out = flash_attn_func(q, k, v, window_size=(256, 0))
 
 # 双向 128 token 窗口
@@ -229,12 +201,7 @@ out = flash_attn_func(q, k, v, window_size=(-1, -1))
 
 ### 5.3 Attention Sink
 
-配合 `sink_token_length` 保留序列开头的 token（Attention Sink），适用于流式推理：
-
-```python
-# 滑动窗口 + Attention Sink（前 4 个 token 始终可见）
-# 注意：此功能在 flash_attn_with_kvcache 中通过参数控制
-```
+若要保留序列开头的若干真实位置，需先确认所用实现有对应接口。本篇 FA2 的 `flash_attn_func` 和 `flash_attn_with_kvcache` 都不接收 `sink_token_length`。Hopper 内部掩码与 FA4 的可学习 sink 也有不同语义，见[术语表](/flashattention/08-appendix/01-glossary/)。
 
 ---
 
@@ -300,72 +267,54 @@ out = flash_attn_func(q, k, v, causal=True, pack_gqa=True)
 
 稠密接口用 [B,S,H,d] 表示一批输入。长度不同时，变长接口用连续 token 行与前缀和描述各条序列。
 
-例中三条序列长度为 3、1、2；合并后用四个偏移定位各条序列的起止位置。
+例中三条序列长度为 3、1、2，累计偏移为 [0,3,4,6]。拼接后的第 3 行只属于中间那条序列。下标从 0 开始。
 
 {{< mechanism "fa-unpad-pack" >}}
 
 ### 7.2 基础用法
 
 ```python
+import torch
 from flash_attn import flash_attn_varlen_func
 
-# 三个序列，长度分别为 100, 200, 150
-seqlens = [100, 200, 150]
-total = sum(seqlens)  # 450
-
-# 拼接后的张量
-q = torch.randn(total, num_heads, head_dim, device='cuda', dtype=torch.bfloat16)
-k = torch.randn(total, num_heads, head_dim, device='cuda', dtype=torch.bfloat16)
-v = torch.randn(total, num_heads, head_dim, device='cuda', dtype=torch.bfloat16)
-
-# 累积序列长度（int32）
-cu_seqlens_q = torch.tensor([0, 100, 300, 450], dtype=torch.int32, device='cuda')
-cu_seqlens_k = cu_seqlens_q  # 自注意力时 Q/K 相同
-
-out = flash_attn_varlen_func(
-    q, k, v,
-    cu_seqlens_q, cu_seqlens_k,
-    max_seqlen_q=200,  # batch 中最长的序列长度
-    max_seqlen_k=200,
-    causal=True
-)
-# out.shape: (450, num_heads, head_dim)
+lengths = [3, 1, 2]
+cu = torch.tensor([0, 3, 4, 6], dtype=torch.int32, device="cuda")
+q, k, v = [torch.randn(sum(lengths), 2, 64, device="cuda", dtype=torch.float16)
+           for _ in range(3)]
+out = flash_attn_varlen_func(q, k, v, cu, cu, max(lengths), max(lengths), causal=True)
+assert out.shape == (6, 2, 64)
+torch.testing.assert_close(out[3], v[3])
 ```
+
+第二条序列只有一个位置，softmax 权重必为 1，因此可以直接用该行的 V 检查是否跨过了序列边界。
 
 ### 7.3 使用 unpad_input 工具
 
-Flash Attention 提供了 `unpad_input` / `pad_input` 工具函数：
+从原批次出发时，除了累计长度，还需要记录每一行在原张量中的位置，才能将结果放回对应槽。接着运行以下代码。
 
 ```python
 from flash_attn.bert_padding import unpad_input, pad_input
 
-# 从 padded 张量转换
-# x: (batch_size, max_seqlen, hidden_dim)
-# attention_mask: (batch_size, max_seqlen), bool, True 表示有效
-x_unpad, indices, cu_seqlens, max_seqlen, _ = unpad_input(x, attention_mask)
-# x_unpad: (total_valid_tokens, hidden_dim)
-
-# ... 执行变长注意力 ...
-
-# 转回 padded 格式
-x_padded = pad_input(x_unpad, indices, batch_size, max_seqlen)
+valid = torch.tensor([[1, 1, 1], [1, 0, 0], [1, 1, 0]], device="cuda", dtype=torch.bool)
+x = torch.arange(9, device="cuda").reshape(3, 3, 1).float()
+flat, idx, offsets, max_len, _ = unpad_input(x, valid)
+assert offsets.tolist() == cu.tolist() and max_len == 3
+assert flat.flatten().tolist() == [0, 1, 2, 3, 6, 7]
+padded = pad_input(out, idx, 3, 3)
+torch.testing.assert_close(padded[1, 0], out[3])
 ```
 
 ### 7.4 变长交叉注意力
 
 Q 和 K/V 可以有不同的序列长度：
 
-```python
-# Encoder-Decoder 交叉注意力
-cu_seqlens_q = torch.tensor([0, 10, 25, 40], dtype=torch.int32, device='cuda')  # 解码器
-cu_seqlens_k = torch.tensor([0, 100, 300, 450], dtype=torch.int32, device='cuda')  # 编码器
+以下另取 Q 的三条长度为 1、1、2，K、V 保持上例的 3、1、2。最后一个累计偏移必须分别等于 Q 和 K 的实际行数。
 
-out = flash_attn_varlen_func(
-    q, k, v,
-    cu_seqlens_q, cu_seqlens_k,
-    max_seqlen_q=15,
-    max_seqlen_k=200
-)
+```python
+q_cross = torch.randn(4, 2, 64, device="cuda", dtype=k.dtype)
+cu_q = torch.tensor([0, 1, 2, 4], dtype=torch.int32, device="cuda")
+cross = flash_attn_varlen_func(q_cross, k, v, cu_q, cu, 2, 3)
+assert cross.shape == q_cross.shape
 ```
 
 ---

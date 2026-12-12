@@ -1,5 +1,6 @@
 ---
 title: "Module Hooks 系统"
+description: "实测前置和后置 hook 如何将模块结果从 4 改为 16，并验证移除句柄与回调顺序。"
 weight: 2
 ---
 
@@ -183,33 +184,44 @@ def _call_impl(self, *args, **kwargs):
 
 ### 5.2 完整执行流程
 
+实例只注册两个本地 hook。直接调用 forward 会绕过模块调用入口，适合在这里观察差异。
+
+```python
+from torch import nn
+
+class Twice(nn.Module):
+    def forward(self, x):
+        return 2 * x
+
+m = Twice()
+pre = m.register_forward_pre_hook(lambda module, args: (args[0] + 1,))
+post = m.register_forward_hook(lambda module, args, out: out + 10)
+try:
+    assert m(2) == 16
+    assert m.forward(2) == 4
+finally:
+    pre.remove()
+    post.remove()
+assert m(2) == 4
+```
+
 {{< trace >}}
 title: "一次模块调用中谁能替换数值"
 actors: ["调用者", "前置 hook", "forward", "后置 hook"]
 steps:
-  - from: 0
-    to: 1
-    label: "传入 2"
-    detail: "本例只注册一个本地前置和一个本地后置 hook，通过 module(2) 进入调用包装。"
-  - from: 1
-    to: 2
-    label: "输入加一"
-    detail: "前置 hook 返回替换后的输入 3；模块的 forward 实际接收 3。"
-  - from: 2
-    to: 3
-    label: "乘以两倍"
-    detail: "forward 返回 6，后置 hook 能看到输入和该返回值。"
-  - from: 3
-    to: 0
-    label: "输出加十"
-    detail: "后置 hook 返回 16，调用者最终收到 16。没有返回替换值的 hook 会保留原结果。"
+  - {from: 0, to: 1, label: "输入 2", detail: "模块的调用入口收集需要运行的 hook。"}
+  - {from: 1, to: 2, label: "2 + 1 = 3", detail: "前置回调把输入替换为 3。"}
+  - {from: 2, to: 3, label: "3 × 2 = 6", detail: "模块主体执行乘法。"}
+  - {from: 3, to: 0, label: "6 + 10 = 16", detail: "后置回调替换输出。移除两个句柄后直接得到 4。"}
 {{< /trace >}}
 
 ### 5.3 _call_impl 详细逻辑
 
 `_call_impl` 内部的 `inner()` 函数包含完整的 Hook 执行逻辑：
 
-```python
+以下为函数内部的源码摘录，需要所在的调用上下文。
+
+```text
 def inner():
     nonlocal result, args, kwargs
 
@@ -298,37 +310,15 @@ handle = torch.nn.modules.module.register_module_full_backward_pre_hook(hook)
 
 ```mermaid
 flowchart TD
-    Start["model(input)"] --> WCI["_wrapped_call_impl"]
-    WCI --> CheckCompiled{"_compiled_call_impl<br/>不为 None?"}
-    CheckCompiled -->|"是"| Compiled["调用编译后的实现"]
-    CheckCompiled -->|"否"| CI["_call_impl"]
-
-    CI --> CheckHooks{"存在任何 Hook?"}
-    CheckHooks -->|"否 - 快速路径"| DirectFwd["直接调用 forward()"]
-    DirectFwd --> ReturnResult["返回 result"]
-
-    CheckHooks -->|"是 - 慢速路径"| Inner["进入 inner()"]
-
-    Inner --> GFPH["执行 _global_forward_pre_hooks"]
-    GFPH --> LFPH["执行 self._forward_pre_hooks"]
-    LFPH --> SetupBW["设置 BackwardHook (如需要)"]
-    SetupBW --> ExecFwd["执行 forward()"]
-    ExecFwd --> GFH["执行 _global_forward_hooks"]
-    GFH --> LFH["执行 self._forward_hooks"]
-    LFH --> SetupBWOut["设置 BackwardHook 输出端"]
-    SetupBWOut --> ReturnResult
-
-    Compiled --> ReturnResult
-
-    style Start fill:#4A90D9,color:#fff
-    style DirectFwd fill:#27AE60,color:#fff
-    style ExecFwd fill:#27AE60,color:#fff
-    style GFPH fill:#E67E22,color:#fff
-    style LFPH fill:#F5A623,color:#fff
-    style GFH fill:#E67E22,color:#fff
-    style LFH fill:#F5A623,color:#fff
-    style ReturnResult fill:#9B59B6,color:#fff
+    A["调用模块"] --> G["全局前置"]
+    G --> P["模块前置"]
+    P --> F["forward"]
+    F --> H["全局后置"]
+    H --> L["模块后置"]
+    L --> R["返回结果"]
 ```
+
+在这个普通前向例子中，若全局回调只写日志，则四次回调依序看到原输入 2、待替换的输入 2、原输出 6、待替换的输出 6。保存回调句柄，观察完成后及时移除。
 
 ## 7. 状态字典 Hook
 
@@ -461,7 +451,9 @@ with model.register_forward_hook(my_hook):
 
 `_call_impl` 的第一步检查是否存在任何 Hook。如果没有，直接调用 `forward()` 而跳过所有 Hook 相关逻辑。这保证了在不使用 Hook 的情况下，Hook 系统的性能开销接近零：
 
-```python
+以下为函数内部的源码摘录，需要所在的调用上下文。
+
+```text
 if not (self._backward_hooks or self._backward_pre_hooks
         or self._forward_hooks or self._forward_pre_hooks
         or _global_backward_pre_hooks or _global_backward_hooks
@@ -482,3 +474,5 @@ Hook 系统的设计遵循以下原则：
 3. **可组合性**：同一模块可注册多个 Hook，按注册顺序执行
 4. **可撤销性**：通过 `RemovableHandle.remove()` 移除 Hook
 5. **非侵入性**：Hook 不需要修改模型代码，通过外部注册即可工作
+
+[模块调用源码](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/nn/modules/module.py) 中的 _call_impl 负责前向 hook 的先后安排。

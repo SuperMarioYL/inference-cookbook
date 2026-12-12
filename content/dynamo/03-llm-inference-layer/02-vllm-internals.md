@@ -1,217 +1,67 @@
 ---
 title: "vLLM 技术解析"
 weight: 2
+description: "在 vLLM 0.31.0 V1 中手算块共享比例，跟踪一次抢占改变的引用和已计算位置。"
 ---
 
-## 以当前镜像选定 vLLM 源码
+Dynamo 1.6.2 的 CUDA 13 vLLM 镜像使用 vLLM 0.31.0。以下沿这个版本的 V1 调度器读两个问题。三条请求复用相同的前缀时，到底能少占几块？活动请求还想增长一块却申请不到时，谁需要退出本轮？[镜像依赖](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/container/context.yaml)
 
-Dynamo 1.6.2 的 CUDA 13 vLLM runtime 基于 vLLM 0.31.0。本文的块映射与调度思想可跨版本阅读，但集成测试、采样参数和传输配置要跟随实际镜像。 [镜像依赖版本](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/container/context.yaml)
+## 从一个 token 找到设备槽
 
-## 1. PagedAttention 原理
+设块长 16，位置从 0 起算。逻辑块号等于位置整除 16，块内偏移等于位置对 16 取余。A 的块表为 `[1, 2, 3, 4]`，B 为 `[1, 2, 3, 5]`。位置 34 在两条请求里都落到物理块 3 的偏移 2。位置 50 的偏移同样是 2，A 和 B 却分别读取物理块 4 和 5。
 
-### 1.1 传统方法的问题
+物理块号可以不连续。若空闲的只有 5、9 两块，需要两整块空间的请求可以分别使用它们。分页仍有尾部浪费，例如只用 17 个位置就要分配两块，第二块还有 15 个位置暂未使用。
 
-传统方法为每个请求分配连续的 KV Cache 内存，导致大量内存碎片：
+## 三个请求如何少占六块
 
-```mermaid
-graph TB
-    subgraph traditional["传统 KV Cache 分配"]
-        REQ1["Request 1: [======]"]
-        GAP1["碎片"]
-        REQ2["Request 2: [====]"]
-        GAP2["碎片"]
-        REQ3["Request 3: [========]"]
-    end
-```
+假设 A、B、C 各有 64 个输入位置，前 48 个位置完全相同，后 16 个各不相同。A 的前三个完整块已可复用，B、C 到达时仍驻留。下图的数值都是物理块号，每列代表一个逻辑位置区间。
 
-**问题**：
-- 必须预分配最大长度
-- 请求完成后留下碎片
-- 内存利用率低
-
-### 1.2 PagedAttention 设计
-
-PagedAttention 借鉴操作系统虚拟内存的分页思想：
-
-```mermaid
-graph TB
-    subgraph paged["PagedAttention 架构"]
-        subgraph logical["逻辑视图"]
-            R1["Request 1: Block 0 → Block 1 → Block 2"]
-            R2["Request 2: Block 0 → Block 1"]
-            R3["Request 3: Block 0 → Block 1 → Block 2"]
-        end
-
-        subgraph table["Block Table"]
-            BT["页表<br/>逻辑块 → 物理块"]
-        end
-
-        subgraph physical["物理视图"]
-            GPU["GPU Memory: [2][5][7][9][12][15]...<br/>物理块可任意分配"]
-        end
-    end
-
-    logical --> table --> physical
-```
-
-### 1.3 核心优势
-
-| 优势 | 说明 |
-|------|------|
-| **消除内存碎片** | 块可以在任意位置分配 |
-| **支持共享前缀** | 多个请求可以共享相同的物理块 |
-| **动态增长** | 按需分配新块，无需预留最大长度 |
-| **Copy-on-Write** | 修改时才复制，节省内存 |
-
-### 1.4 块共享示例
-
-```mermaid
-graph TB
-    subgraph sharing["前缀共享"]
-        SYS["System Prompt<br/>物理块 1, 2, 3"]
-        Q1["Query 1<br/>物理块 4"]
-        Q2["Query 2<br/>物理块 5"]
-        Q3["Query 3<br/>物理块 6"]
-
-        SYS --> Q1
-        SYS --> Q2
-        SYS --> Q3
-    end
-```
-
-**内存节省**：共享前缀只存一份，可节省 ~60% 内存。
-
----
-
-## 2. vLLM 调度器设计
-
-### 2.1 三队列架构
-
-vLLM 的调度器管理三个队列：
-
-```mermaid
-graph TB
-    subgraph scheduler["vLLM Scheduler"]
-        WAITING["Waiting Queue<br/>等待队列"]
-        RUNNING["Running Queue<br/>运行队列"]
-        SWAPPED["Swapped Queue<br/>交换队列"]
-    end
-
-    NEW["新请求"] --> WAITING
-    WAITING --> |有空闲 KV 块| RUNNING
-    RUNNING --> |内存不足| SWAPPED
-    SWAPPED --> |内存释放| RUNNING
-    RUNNING --> |完成| DONE["输出"]
-```
-
-### 2.2 队列说明
-
-| 队列 | 说明 |
-|------|------|
-| **Waiting Queue** | 新到达的请求，等待 GPU 资源 |
-| **Running Queue** | 正在执行的请求，占用 GPU 和 KV Cache |
-| **Swapped Queue** | 被抢占的请求，KV Cache 已卸载到 CPU |
-
-### 2.3 调度策略
-
-```mermaid
-sequenceDiagram
-    participant Scheduler
-    participant Running as Running Queue
-    participant Waiting as Waiting Queue
-    participant GPU
-
-    Scheduler->>Running: 检查当前运行请求
-    Scheduler->>Waiting: 检查等待请求
-
-    alt 有空闲 KV 块
-        Scheduler->>Waiting: 调度新请求
-        Waiting->>Running: 移动到运行队列
-    else 内存不足
-        Scheduler->>Running: 选择低优先级请求
-        Running->>Swapped: 抢占 (Swap 或 Recompute)
-    end
-
-    Scheduler->>GPU: 执行一次推理步骤
-```
-
-### 2.4 抢占策略
-
-| 策略 | 说明 | 适用场景 |
-|------|------|----------|
-| **Swap** | KV Cache 卸载到 CPU | 内存带宽充足 |
-| **Recompute** | 丢弃 KV Cache，后续重算 | KV Cache 较小 |
-
----
-
-## 3. Continuous Batching 实现
-
-### 3.1 迭代级调度
-
-vLLM 在每个推理步骤后重新评估调度决策：
-
-{{< trace >}}
-title: 一轮结束后谁可以进入下一批
-actors: ["引擎调度器", "批次", "等待请求"]
+{{< stateboard >}}
+title: "三张块表共享同一段前缀"
+rows: ["位置", "A", "B", "C", "实际占用"]
 steps:
-  - from: 0
-    to: 1
-    label: "选出 A、B"
-    detail: "本地调度器把两个活动请求交给 worker 执行。"
-  - from: 1
-    to: 0
-    label: "A 完成"
-    detail: "这轮结果使 A 达到停止条件，B 还有输出要生成。"
-  - from: 2
-    to: 1
-    label: "纳入 C"
-    detail: "引擎有足够预算和 KV 空间，下一轮选择等待中的 C。"
-  - from: 1
-    to: 0
-    label: "分别更新进度"
-    detail: "B 和 C 的请求状态分别更新，外部路由器不参与引擎的每一轮选批。"
-{{< /trace >}}
+  - title: "独立分配的对照"
+    detail: "如果不共享，每条请求各用四块，三条共用十二块。"
+    cells: [["0–15", "16–31", "32–47", "48–63"], ["1", "2", "3", "4"], ["5", "6", "7", "8"], ["9", "10", "11", "12"], ["12 块", "·", "·", "·"]]
+    focus: [[4, 0]]
+  - title: "B 和 C 命中"
+    detail: "另一次启用复用的分配中，前三列都指向 A 的同三块。先看复用部分，B、C 的尾部尚未分配。"
+    cells: [["0–15", "16–31", "32–47", "48–63"], ["1", "2", "3", "4"], ["1", "2", "3", "·"], ["1", "2", "3", "·"], ["4 块", "·", "·", "·"]]
+    focus: [[2, 0], [2, 1], [2, 2], [3, 0], [3, 1], [3, 2]]
+  - title: "尾部分开"
+    detail: "B 和 C 各申请一个私有块。块 1、2、3 各有三个请求引用，块 4、5、6 各只有一个。"
+    cells: [["0–15", "16–31", "32–47", "48–63"], ["1", "2", "3", "4"], ["1", "2", "3", "5"], ["1", "2", "3", "6"], ["6 块", "·", "·", "·"]]
+    focus: [[2, 3], [3, 3], [4, 0]]
+{{< /stateboard >}}
 
-### 3.2 优势
+共享后占用 3 个公共块和 3 个私有块，节省 `(12 − 6) ÷ 12 = 50%`。这里的分母仅含这三条请求的 KV 块。模型权重不会因此缩小，TTFT 也不能按这个比例换算。
 
-- **低延迟**：请求完成后立即释放资源
-- **高吞吐**：新请求可立即加入
-- **公平调度**：避免长请求阻塞短请求
+## 抢占如何改变下一轮
 
----
+继续假设只有六块可用，三条请求都还在运行。B 需要为下一位置分配新块。若分配失败且调度器选择 C 为可抢占对象，先从运行集合移出 C，再执行 `_preempt_request`。以下只画这次抢占涉及的记录。
 
-## 4. 与 Dynamo 集成
+{{< stateboard >}}
+title: "释放的是引用，重置的是进度"
+rows: ["运行中", "等待队列", "C 的进度", "公共块引用", "C 的私有块"]
+steps:
+  - title: "申请新块失败"
+    detail: "示例中 C 已经算完 64 个位置。共享的前三块仍被 A、B、C 引用。"
+    cells: [["A、B、C"], ["·"], ["64"], ["3"], ["6"]]
+    focus: [[4, 0], [3, 0]]
+  - title: "移出并释放"
+    detail: "引擎归还 C 的块引用。前三块仍被 A、B 保护，块 6 可以重新分配。"
+    cells: [["A、B"], ["·"], ["64"], ["2"], ["可重用"]]
+    focus: [[0, 0], [3, 0], [4, 0]]
+  - title: "把 C 放回等待队列"
+    detail: "置 PREEMPTED，已计算 token 数清零，C 回到 waiting 队首。后续能复用多少要重新查。"
+    cells: [["A、B"], ["C"], ["0"], ["2"], ["可重用"]]
+    focus: [[1, 0], [2, 0]]
+{{< /stateboard >}}
 
-### 4.1 VllmEngine 封装
+`PREEMPTED` 是请求状态。当前路径没有把 C 的 KV 整份搬到 CPU。进度归零也不代表恢复时必定重算 64 个位置，仍可查找未被覆盖的缓存。若 B 随后取得块 6，C 就不能继续使用旧的私有块表。
 
-Dynamo 通过 `VllmEngine` 封装 vLLM：
+在 [scheduler.py 的集合定义](https://github.com/vllm-project/vllm/blob/v0.31.0/vllm/v1/core/sched/scheduler.py#L211-L220)里还可以看到持块等待和暂时跳过的请求。沿[选择可释放对象](https://github.com/vllm-project/vllm/blob/v0.31.0/vllm/v1/core/sched/scheduler.py#L759-L813)与[抢占函数](https://github.com/vllm-project/vllm/blob/v0.31.0/vllm/v1/core/sched/scheduler.py#L1538-L1580)核对上图。读异步调度时还要留意旧输出如何失效，以免把前一轮的结果又算到重置后的进度里。
 
-```rust
-pub struct VllmEngine {
-    cancel_token: CancellationToken,
-    worker: worker::VllmWorker,
-}
+## 谁负责下一轮
 
-impl AsyncEngine for VllmEngine {
-    async fn generate(&self, request: SingleIn<BackendInput>)
-        -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error>
-    {
-        // 调用 vLLM Worker 处理请求
-    }
-}
-```
-
-### 4.2 集成优势
-
-| 特性 | 说明 |
-|------|------|
-| **统一接口** | 通过 AsyncEngine Trait 统一访问 |
-| **取消支持** | 支持请求取消 |
-| **流式输出** | 支持 Token 级流式响应 |
-| **指标集成** | 集成 KV 指标发布 |
-
----
-
-## 下一篇
-
-继续阅读 [03-多引擎抽象层](03-multi-engine-abstraction.md)，了解 Dynamo 如何支持多种推理引擎。
+如果 A 正常结束且预算允许，调度器可以在下一轮接纳等待者，同时继续 B 的解码。这就是连续批处理。Dynamo 不必为 B 的每个 token 重新选择 worker。跨实例比较重叠量时，再看[路由器掌握的估计](/dynamo/04-kv-cache-system/03-kv-aware-router/)与引擎实际命中之间的差别。

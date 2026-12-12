@@ -1,42 +1,26 @@
 ---
 title: "CUDA 内存管理教程"
+description: "同一设备与流上记录 CUDA 分配量和保留量，解释删除张量与归还显存的区别。"
 weight: 11
 ---
 
-> 难度：入门~中级 | 前置知识：了解 Tensor 基本操作、设备概念
+删除最后一个张量引用之后，显存监控可能仍显示有占用。先用两套数字区分原因。
 
 ## 1. 为什么需要 CUDA 内存管理
 
-在深度学习训练中，GPU 内存（显存）是最宝贵的资源之一。与 CPU 内存不同，GPU 显存容量有限（通常 8GB-80GB），且分配/释放操作开销较大。PyTorch 的 CUDA 内存管理系统通过**缓存分配器**（CachingAllocator）和**流同步机制**，在性能和内存利用率之间取得平衡。
-
-观察显存时，把张量占用的字节与分配器保留的字节分开记录。删除张量后，这两个数可能有不同变化。
+`memory_allocated()` 跟踪张量当前占用的字节，`memory_reserved()` 跟踪缓存分配器管理的总量。后者包括可以留给下一次请求的空间。两者都与整进程的设备占用有区别。
 
 ## 2. 核心概念
 
 ### 2.1 设备内存 vs 主机内存
 
-PyTorch 中的 Tensor 可以存在于两类内存中：
-
 ```mermaid
-graph TD
-    subgraph host["主机侧 - CPU"]
-        CPU_MEM["CPU 内存 - RAM"]
-        CPU_TENSOR["torch.device('cpu')"]
-        CPU_MEM --> CPU_TENSOR
-    end
-
-    subgraph device["设备侧 - GPU"]
-        GPU_MEM["GPU 显存 - VRAM"]
-        GPU_TENSOR["torch.device('cuda:0')"]
-        GPU_MEM --> GPU_TENSOR
-    end
-
-    CPU_TENSOR -->|"tensor.to('cuda')"| GPU_TENSOR
-    GPU_TENSOR -->|"tensor.to('cpu')"| CPU_TENSOR
-
-    style host fill:#e8f4fd,stroke:#2196F3
-    style device fill:#fff3e0,stroke:#FF9800
+flowchart TD
+    A["x_cpu · 主机张量"] -->|"复制到 CUDA"| B["x_gpu · 设备张量"]
+    B -->|"复制回 CPU"| C["y_cpu · 新主机张量"]
 ```
+
+`torch.device` 表示目标设备。上图跨设备复制后，两侧各有自己的存储。
 
 **关键特性对比**：
 
@@ -118,20 +102,24 @@ print(f"已缓存：{torch.cuda.memory_reserved() / 1e6:.2f} MB")
 
 {{< stateboard >}}
 title: "同一设备块怎样被下一次分配复用"
-rows: ["张量 x", "缓存块甲", "张量 y"]
+rows: ["操作", "allocated", "reserved", "缓存块甲"]
 steps:
-  - title: "分配给 x"
-    detail: "取固定设备、相同 stream 的简化例子。x 获得一个满足请求大小的缓存块。"
-    cells: [["引用甲"], ["在用"], ["·"]]
-    focus: [[0, 0], [1, 0]]
-  - title: "释放张量引用"
-    detail: "最后一个引用释放、且之前使用该块的 CUDA 工作已满足复用条件后，块回到可复用池。"
-    cells: [["·"], ["空闲"], ["·"]]
-    focus: [[1, 0]]
-  - title: "y 请求同样大小"
-    detail: "分配器若选中这个空闲块，y 可以得到同一段地址，省去一次新的底层分配。"
-    cells: [["·"], ["在用"], ["引用甲"]]
+  - title: "申请 x"
+    detail: "在默认缓存分配器下，假设开始没有可复用的合适块。"
+    cells: [["分配 x"], ["增加"], ["增加"], ["在用"]]
     focus: [[1, 0], [2, 0]]
+  - title: "释放最后引用"
+    detail: "同一流上的工作满足复用条件后，块可留在分配器中。"
+    cells: [["删除 x"], ["下降"], ["可不变"], ["空闲"]]
+    focus: [[1, 0], [3, 0]]
+  - title: "申请相同尺寸"
+    detail: "若选中同一个块，就不必再向设备申请新空间。"
+    cells: [["分配 y"], ["增加"], ["可不变"], ["在用"]]
+    focus: [[3, 0]]
+  - title: "删除后清空可释放缓存"
+    detail: "只有未被使用且可归还的区域才会交还设备。"
+    cells: [["清缓存"], ["已下降"], ["可能下降"], ["可归还"]]
+    focus: [[2, 0]]
 {{< /stateboard >}}
 
 **关键特性**：
@@ -141,19 +129,28 @@ steps:
 
 ### 3.3 手动释放显存
 
+在单独进程中运行。使用同一个设备和默认流，确保 x 和 y 没有其他引用。同步只为了分清观测时点。
+
 ```python
-# 方法 1 - 删除 Tensor 引用
-x = torch.randn(1000, 1000, device='cuda')
-del x  # 显存进入缓存池，但未归还系统
+import torch
 
-# 方法 2 - 清空缓存池
-torch.cuda.empty_cache()  # 归还所有未使用的缓存显存给系统
+def report(label):
+    torch.cuda.synchronize()
+    print(label, torch.cuda.memory_allocated(), torch.cuda.memory_reserved())
 
-# 方法 3 - 同步删除（确保释放完成）
-torch.cuda.synchronize()
+report("start")
+x = torch.empty(1024, 1024, device="cuda", dtype=torch.float32)
+report("x")
 del x
+report("del x")
+y = torch.empty(1024, 1024, device="cuda", dtype=torch.float32)
+report("y")
+del y
 torch.cuda.empty_cache()
+report("empty_cache")
 ```
+
+张量的逻辑数据量为 4 MiB。保留量的增长可能按更大的块进行。可对照 [CUDA 内存说明](https://docs.pytorch.org/docs/2.15/notes/cuda.html#memory-management)。
 
 **注意**：
 - `torch.cuda.empty_cache()` 只释放**未被占用**的缓存，不会删除仍有引用的 Tensor
@@ -249,115 +246,86 @@ y = x_gpu0 + x_gpu1_on_gpu0  # 在 cuda:0 上计算
 
 ### 6.1 Out of Memory (OOM) 错误
 
+先用尺寸估算请求，没必要真的申请一块可能耗尽整卡的张量。下例不分配设备内存。
+
 ```python
-try:
-    # 分配超过显存容量的 Tensor
-    x = torch.randn(100000, 100000, device='cuda')
-except RuntimeError as e:
-    if "out of memory" in str(e):
-        print("显存不足！")
-        torch.cuda.empty_cache()  # 清空缓存重试
+rows, cols, itemsize = 100_000, 100_000, 4
+requested = rows * cols * itemsize
+print(round(requested / 2**30, 2), "GiB")  # 37.25 GiB
 ```
 
-**解决策略**：
-1. 减小 batch size
-2. 使用梯度检查点（gradient checkpointing）
-3. 使用混合精度训练（AMP）
-4. 清空不必要的缓存
+如果峰值主要来自输入或激活，可先缩小 batch，再比较检查点重算或混合精度。清空缓存无法释放仍被张量使用的内存。
 
 ### 6.2 显存泄漏排查
 
+首次反向会新建梯度，首次优化器更新可能分配动量。先让初始化完成，在相同输入形状和每轮的同一阶段记录占用，避免把一次性的增长误判为泄漏。
+
 ```python
 import torch
 
-# 在训练循环前记录基线
-torch.cuda.reset_peak_memory_stats()
-baseline = torch.cuda.memory_allocated()
-
-for epoch in range(10):
-    # 你的训练代码
-    loss = model(data)
+model = torch.nn.Linear(16, 4).cuda()
+opt = torch.optim.AdamW(model.parameters())
+data = torch.ones(8, 16, device="cuda")
+for step in range(6):
+    opt.zero_grad(set_to_none=True)
+    loss = model(data).square().mean()
     loss.backward()
-    optimizer.step()
-
-    # 检查显存是否持续增长
-    current = torch.cuda.memory_allocated()
-    if current > baseline * 1.5:
-        print(f"警告：显存泄漏！当前 {current/1e9:.2f} GB，基线 {baseline/1e9:.2f} GB")
+    opt.step()
+    del loss
+    print(step, torch.cuda.memory_allocated(), torch.cuda.memory_reserved())
 ```
 
-**常见泄漏原因**：
-- 在训练循环中累积未释放的 Tensor（如历史 loss 列表）
-- 未正确 detach 不需要梯度的中间变量
-- 在 Python 列表中持有 CUDA Tensor 引用
+如果活跃占用持续增加，排查是否有列表保留 GPU 输出或带历史的损失。只需要数值日志时保存 `loss.item()`，注意从设备取标量会引入同步。
 
 ### 6.3 同步与异步操作
 
+主机提交调用之后，GPU 可以继续执行。要测一段设备工作，在同一个流记录开始和结束事件，并在读取时间前等待结束事件。下面只测热态矩阵乘。
+
 ```python
-import time
 import torch
 
-x = torch.randn(1000, 1000, device='cuda')
-
-# CUDA 操作默认是异步的
-start = time.time()
-y = x @ x.T  # 矩阵乘法（异步发起）
-print(f"异步耗时：{time.time() - start:.6f}s")  # 几乎为 0
-
-# 强制同步（等待 GPU 完成）
-start = time.time()
-y = x @ x.T
-torch.cuda.synchronize()  # 阻塞直到 GPU 完成
-print(f"同步耗时：{time.time() - start:.6f}s")  # 真实耗时
+x = torch.randn(512, 512, device="cuda")
+for _ in range(5):
+    y = x @ x.T
+start = torch.cuda.Event(enable_timing=True)
+end = torch.cuda.Event(enable_timing=True)
+start.record()
+for _ in range(20):
+    y = x @ x.T
+end.record()
+end.synchronize()
+print(start.elapsed_time(end) / 20, "ms")
 ```
-
-**关键点**：
-- CUDA 操作默认**异步提交**到 GPU 队列，CPU 立即继续执行
-- 数据传输（`to('cpu')`）、打印 Tensor 值等操作会隐式同步
-- 性能测试时必须使用 `torch.cuda.synchronize()`
 
 ## 7. 实战示例 - 优化数据加载
 
+下面只接收单个固定页内存中的 CPU 张量。生产流负责异步拷贝，当前流消费设备张量。`wait_stream` 决定数据何时可以读取，`record_stream` 告诉缓存分配器该张量还会在另一条流上使用。两者负责不同的问题。[CUDA 流与分配器](https://docs.pytorch.org/docs/2.15/notes/cuda.html#cuda-streams)
+
 ```python
 import torch
-import time
 
-# 示例：将数据批次预加载到 GPU
-class PrefetchLoader:
-    def __init__(self, loader, device):
-        self.loader = loader
-        self.device = device
+def prefetch(batches):
+    copy_stream = torch.cuda.Stream()
+    consumer = torch.cuda.current_stream()
+    current = None
+    for batch in batches:
+        with torch.cuda.stream(copy_stream):
+            upcoming = batch.to("cuda", non_blocking=True)
+        if current is not None:
+            yield current
+        consumer.wait_stream(copy_stream)
+        upcoming.record_stream(consumer)
+        current = upcoming
+    if current is not None:
+        yield current
 
-    def __iter__(self):
-        stream = torch.cuda.Stream()
-        first = True
-
-        for batch in self.loader:
-            with torch.cuda.stream(stream):
-                next_batch = self._to_device(batch)
-
-            if not first:
-                yield current_batch
-            else:
-                first = False
-
-            torch.cuda.current_stream().wait_stream(stream)
-            current_batch = next_batch
-
-        yield current_batch
-
-    def _to_device(self, batch):
-        if isinstance(batch, tuple):
-            return tuple(x.to(self.device, non_blocking=True) for x in batch)
-        return batch.to(self.device, non_blocking=True)
-
-# 使用示例
-# dataloader = DataLoader(dataset, batch_size=32)
-# prefetch_loader = PrefetchLoader(dataloader, device='cuda')
-# for data, target in prefetch_loader:
-#     output = model(data)
-#     loss = criterion(output, target)
+batches = [torch.full((8, 16), i, pin_memory=True) for i in range(3)]
+sums = [x.sum() for x in prefetch(batches)]
+assert torch.stack(sums).tolist() == [0, 128, 256]
+assert list(prefetch([])) == []
 ```
+
+本例保持 CPU 输入有效，且在默认消费流上使用所有输出。拷贝是否被计算覆盖，要从对应 GPU 的时间线判断。
 
 ## 8. 小结
 

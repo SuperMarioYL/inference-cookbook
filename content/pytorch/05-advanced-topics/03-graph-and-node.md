@@ -1,5 +1,6 @@
 ---
 title: "Graph 和 Node 深度解析"
+description: "将 neg 改为 abs，分步查看 FX 的节点次序、输入边、使用者和重新生成的代码。"
 weight: 3
 ---
 
@@ -13,20 +14,7 @@ FX 用 `Node` 表示一次取输入、调用或返回，用 `Graph` 维护执行
 
 FX IR 有别于传统编译器 IR 的一个显著特征：它的节点存储在**双向链表**中，而非数组。这一设计决策使得在图变换过程中的插入和删除操作极其高效。
 
-```mermaid
-flowchart LR
-    subgraph fxsys["FX 变换流程"]
-        A["Python 源代码"] --> B["symbolic_trace()"]
-        B --> C["Graph + Nodes"]
-        C --> D["图变换 Pass"]
-        D --> E["graph.python_code()"]
-        E --> F["变换后的代码"]
-    end
-
-    style A fill:#E8F4FD,stroke:#2196F3
-    style C fill:#FFF3E0,stroke:#FF9800
-    style F fill:#E8F5E9,stroke:#4CAF50
-```
+本例从 `x → neg → output` 开始。插入 `abs` 后，只有显式改接输出边，原来的 `neg` 才能安全删除。第 10 节给出可运行的断言。
 
 **核心源码文件：**
 
@@ -81,27 +69,16 @@ class Graph:
 当图中包含 `placeholder -> call_function -> output` 三个节点时，物理结构如下：
 
 ```mermaid
-flowchart LR
-    ROOT["_root\n(sentinel, op='root')"]
-    N1["Node: x\n(placeholder)"]
-    N2["Node: add\n(call_function)"]
-    N3["Node: output\n(output)"]
-
-    ROOT -->|"_next"| N1
-    N1 -->|"_next"| N2
-    N2 -->|"_next"| N3
-    N3 -->|"_next"| ROOT
-
-    ROOT -.->|"_prev"| N3
-    N3 -.->|"_prev"| N2
-    N2 -.->|"_prev"| N1
-    N1 -.->|"_prev"| ROOT
-
-    style ROOT fill:#FCE4EC,stroke:#E91E63
-    style N1 fill:#E8F4FD,stroke:#2196F3
-    style N2 fill:#FFF3E0,stroke:#FF9800
-    style N3 fill:#E8F5E9,stroke:#4CAF50
+flowchart TD
+    R["哨兵 root"] --> X["x"]
+    X --> N["neg"]
+    N --> A["abs"]
+    A --> O["output"]
+    O --> R
+    X -.->|"同一个 x 也供 abs 读取"| A
 ```
+
+实线只标链表的 next 顺序，反向 prev 省略。虚线举一条跨过相邻节点的数据引用。插入 abs 之后，按迭代顺序相邻的 neg 和 abs 仍然可以互不依赖。
 
 这是一个**环形双向链表**：`_root._next` 指向第一个节点，`_root._prev` 指向最后一个节点。这种设计让"在末尾插入"等价于"在 `_root` 之前插入"，统一了所有插入操作的接口。
 
@@ -136,46 +113,20 @@ class _node_list:
 
 ### 4.1 opcode 总览
 
-```mermaid
-flowchart TB
-    subgraph opcodes["Node 的 6 种 opcode"]
-        PH["placeholder\n函数输入参数"]
-        GA["get_attr\n获取模块属性"]
-        CF["call_function\n调用自由函数"]
-        CM["call_method\n调用对象方法"]
-        CMO["call_module\n调用子模块 forward()"]
-        OUT["output\n函数返回值"]
-    end
+| 本例节点 | op | target |
+| --- | --- | --- |
+| x | placeholder | 形参名 x |
+| neg | call_function | torch.neg |
+| abs | call_function | torch.abs |
+| output | output | output |
 
-    subgraph targets["target 类型"]
-        T1["str - 参数名"]
-        T2["str - 属性路径"]
-        T3["Callable - 函数对象"]
-        T4["str - 方法名"]
-        T5["str - 模块路径"]
-        T6["str - 'output'"]
-    end
-
-    PH --- T1
-    GA --- T2
-    CF --- T3
-    CM --- T4
-    CMO --- T5
-    OUT --- T6
-
-    style PH fill:#E8F4FD,stroke:#2196F3
-    style GA fill:#F3E5F5,stroke:#9C27B0
-    style CF fill:#FFF3E0,stroke:#FF9800
-    style CM fill:#FFF8E1,stroke:#FFC107
-    style CMO fill:#E8F5E9,stroke:#4CAF50
-    style OUT fill:#FCE4EC,stroke:#E91E63
-```
+需要结合模块成员理解全部操作码时，参见 [FX 教程](/pytorch/05-advanced-topics/02-fx-tutorial/)。
 
 ### 4.2 各 opcode 详解
 
 **placeholder** -- 表示函数输入参数：
 
-```python
+```text
 # target = 参数名（str），args = () 或 (default_value,)
 # 对应生成代码中的函数参数
 %x : [num_users=1] = placeholder[target=x]
@@ -183,35 +134,35 @@ flowchart TB
 
 **get_attr** -- 从模块层级结构中获取属性（参数、buffer）：
 
-```python
+```text
 # target = 属性全限定路径（str），args = (), kwargs = {}
 %weight : [num_users=1] = get_attr[target=linear.weight]
 ```
 
 **call_function** -- 调用自由函数（`torch.add`、`operator.add` 等）：
 
-```python
+```text
 # target = Callable（函数对象本身），args/kwargs = 函数参数
 %add : [num_users=1] = call_function[target=torch.add](args = (%x, %y), kwargs = {})
 ```
 
 **call_method** -- 在值上调用方法：
 
-```python
+```text
 # target = 方法名（str），args[0] = self 对象，其余为方法参数
 %relu : [num_users=1] = call_method[target=relu](args = (%add,), kwargs = {})
 ```
 
 **call_module** -- 调用子模块的 `forward()` 方法：
 
-```python
+```text
 # target = 模块全限定名（str），args/kwargs 不含 self
 %linear : [num_users=1] = call_module[target=layers.0](args = (%x,), kwargs = {})
 ```
 
 **output** -- 表示函数的返回值：
 
-```python
+```text
 # target = "output", args[0] = 返回值（Node 或 Node 的 tuple）
 return (%relu,)
 ```
@@ -256,47 +207,11 @@ class Node(_NodeBase):
 ```
 
 ```mermaid
-classDiagram
-    class Node {
-        +str op
-        +Target target
-        +str name
-        +type: Optional[Any]
-        +meta: dict[str, Any]
-        -tuple _args
-        -dict _kwargs
-        -dict _input_nodes
-        +dict users
-        -Node _prev
-        -Node _next
-        +args: property
-        +kwargs: property
-        +all_input_nodes: property
-        +stack_trace: property
-        +replace_all_uses_with(replace_with)
-        +replace_input_with(old, new)
-        +format_node()
-        +prepend(x)
-        +append(x)
-    }
-    class Graph {
-        -Node _root
-        -int _len
-        -Callable _insert
-        +nodes: _node_list
-        +create_node(op, target, args, kwargs)
-        +erase_node(to_erase)
-        +inserting_before(n)
-        +inserting_after(n)
-        +placeholder(name)
-        +call_function(fn, args, kwargs)
-        +call_module(name, args, kwargs)
-        +output(result)
-        +node_copy(node, arg_transform)
-        +lint()
-    }
-    Graph "1" *-- "*" Node : contains
-    Node "*" --> "*" Node : _input_nodes / users
+flowchart TD
+    X["输入 x"] -->|"作为 args"| N["neg"]
+    N -->|"作为 args"| O["output"]
+    O -.->|"登记到 neg.users"| N
+    N -.->|"登记到 x.users"| X
 ```
 
 ### 5.2 关键属性说明
@@ -376,6 +291,8 @@ steps:
     cells: [["无"], ["z"], ["y"]]
     focus: [[0, 0], [1, 0], [2, 0]]
 {{< /stateboard >}}
+
+在已有节点对象上执行 `z.args = (y,)`，随后可验证 `z not in x.users` 且 `z in y.users`。
 
 ### 6.3 all_input_nodes 属性
 
@@ -662,51 +579,27 @@ def lint(self):
 
 ### 10.1 手动构建图并执行变换
 
-以下示例演示了完整的"构建 -> 遍历 -> 修改"工作流：
+对应前面替换使用者的动画。取正数 2，求负和取绝对值的结果不同，很容易区分到底执行了哪一版。
 
 ```python
 import torch
-import torch.fx
-import torch.nn.functional as F
+from torch import fx
 
-# === Step 1: 通过 symbolic_trace 获取图 ===
-class MyModule(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.linear = torch.nn.Linear(10, 20)
-
-    def forward(self, x):
-        x = self.linear(x)
-        x = torch.relu(x)
-        return x
-
-traced = torch.fx.symbolic_trace(MyModule())
+traced = fx.symbolic_trace(lambda x: torch.neg(x))
+x = torch.tensor(2.)
+assert traced(x).item() == -2
 graph = traced.graph
-
-# === Step 2: 遍历节点 ===
-for node in graph.nodes:
-    print(f"op={node.op:16s} name={node.name:12s} target={node.target}")
-# op=placeholder       name=x            target=x
-# op=call_module       name=linear        target=linear
-# op=call_function     name=relu          target=<built-in method relu ...>
-# op=output            name=output        target=output
-
-# === Step 3: 将 relu 替换为 gelu ===
-for node in graph.nodes:
-    if node.op == "call_function" and node.target == torch.relu:
-        with graph.inserting_after(node):
-            new_node = graph.call_function(F.gelu, node.args, node.kwargs)
-        node.replace_all_uses_with(new_node)
-        graph.erase_node(node)
-
-# === Step 4: 验证与查看结果 ===
+old = next(n for n in graph.nodes if n.target is torch.neg)
+with graph.inserting_after(old):
+    new = graph.call_function(torch.abs, old.args)
+assert len(old.users) == 1 and not new.users
+old.replace_all_uses_with(new)
+assert not old.users
+graph.erase_node(old)
 graph.lint()
 traced.recompile()
+assert traced(x).item() == 2
 print(traced.code)
-# def forward(self, x):
-#     linear = self.linear(x)
-#     gelu = torch.nn.functional.gelu(linear)
-#     return gelu
 ```
 
 ### 10.2 分析图中的 Use-Def 关系
@@ -720,7 +613,7 @@ def analyze_graph(graph: torch.fx.Graph):
     for node in graph.nodes:
         inputs = [n.name for n in node.all_input_nodes]
         users = [n.name for n in node.users.keys()]
-        print(f"{node.name:12s} | inputs: {inputs:30s} | users: {users}")
+        print(f"{node.name:12s} | inputs: {str(inputs):30s} | users: {users}")
 
 class Net(torch.nn.Module):
     def forward(self, x, y):

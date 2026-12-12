@@ -1,19 +1,18 @@
 ---
 title: "Flash Attention 代码库架构全景"
+description: "从 Python 导入确定 FA2、FA3 或 FA4 的调用入口，核对源码目录、部署包和内核记录。"
 weight: 2
 ---
 
 先看调用方的 `import`。同一块 Hopper 卡可以走不同软件包，Python 入口决定去哪个目录追踪。同一实现内部再按设备能力、头维度、掩码和输入形状选择具体内核。
 
-```mermaid
-flowchart LR
-    FA2["flash_attn.flash_attn_func"] --> EXT["FA2 CUDA 扩展"]
-    EXT --> C2["csrc/flash_attn"]
-    FA3["flash_attn_3.flash_attn_interface"] --> H["Hopper 自定义算子"]
-    H --> C3["hopper"]
-    FA4["flash_attn.cute.flash_attn_func"] --> DSL["CuTeDSL 接口、编译缓存"]
-    DSL --> C4["片上布局和设备专用内核"]
-```
+| 路径 | 导入 flash_attn_func 的位置 | 第一处实现 | 源码目录 |
+| --- | --- | --- | --- |
+| FA2 | flash_attn | CUDA 扩展 | csrc/flash_attn |
+| FA3 | flash_attn_3.flash_attn_interface | Hopper 注册算子 | hopper |
+| FA4 | flash_attn.cute | CuTeDSL 编译和缓存 | flash_attn/cute |
+
+先打印 `flash_attn_func.__module__`，它可以帮你辨认 Python 入口。若模型经由 PyTorch SDPA 发起调用，另查 profiler 中实际运行的内核，不能仅凭设备名决定代码版本。
 
 ## 对照一次稠密前向
 

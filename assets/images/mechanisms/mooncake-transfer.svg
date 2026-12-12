@@ -1,67 +1,97 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 452 250" role="img" aria-labelledby="mooncake-transfer-title">
-  <title id="mooncake-transfer-title">同一批 KV 块的两条传输路径</title>
-  <desc>上方画预填充与解码之间的交接，下方画将块写入 Store 后供请求读取。</desc>
-  <defs><marker id="mooncake-transfer-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 Z" class="arrowhead"/></marker></defs>
-  <text x="15" y="28" class="diagram-title" text-anchor="start">同一批 KV 块的两条传输路径</text>
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 338" role="img" aria-labelledby="mooncake-transfer-title">
+  <title id="mooncake-transfer-title">同一批 KV，直传还是先发布</title>
+  <desc>上行交接同一请求，下行将缓存副本发布后供下一条请求读取。</desc>
+  <text class="diagram-title" x="14" y="28" text-anchor="start">同一批 KV，直传还是先发布</text>
+  <text class="subhead" x="15" y="60" text-anchor="start">同一请求  ·  transfer ID = T7</text>
+  <rect class="stored" x="13" y="81" width="100" height="36" rx="5"/>
+  <text class="label" x="63" y="105" text-anchor="middle">P 端源块</text>
+  <text class="subhead" x="15" y="178" text-anchor="start">跨请求复用  ·  对象 key = K</text>
+  <rect class="stored" x="13" y="198" width="100" height="36" rx="5"/>
+  <text class="label" x="63" y="222" text-anchor="middle">写入实例</text>
+  <path class="edge" d="M14 148 H426" stroke-dasharray="5 4"/>
   <g data-frame="0">
-    <title>生成完整块</title>
-    <desc>两种场景都从写端的一批已算好的 KV 开始。</desc>
-    <text x="15" y="69" class="subhead" text-anchor="start">P/D 直传</text>
-    <rect x="15" y="79" width="86" height="36" rx="5" class="stored"/>
-    <text x="58.0" y="102.0" class="label" text-anchor="middle">P</text>
-
-    <rect x="355" y="79" width="81" height="36" rx="5" class="idle"/>
-    <text x="395.5" y="102.0" class="label" text-anchor="middle">D</text>
-    <text x="15" y="155" class="subhead" text-anchor="start">经 Store 读取</text>
-    <rect x="15" y="166" width="86" height="36" rx="5" class="stored"/>
-    <text x="58.0" y="189.0" class="label" text-anchor="middle">写端</text>
-
-    <rect x="169" y="166" width="112" height="36" rx="5" class="idle"/>
-    <text x="225.0" y="189.0" class="label" text-anchor="middle">Store</text>
-
-    <rect x="355" y="166" width="81" height="36" rx="5" class="idle"/>
-    <text x="395.5" y="189.0" class="label" text-anchor="middle">读端</text>
+    <title>先关联两端</title>
+    <desc>直传由代理协调一次交接。共享池则先为 K 分配位置，Master 只返回副本描述。</desc>
+    <rect class="idle" x="319" y="81" width="108" height="36" rx="5"/>
+    <text class="label" x="373" y="105" text-anchor="middle">D 预留</text>
+    <path class="edge" d="M115 100 L316 100" stroke-dasharray="5 4"/>
+    <path class="edge" d="M309 95 L316 100 L309 105"/>
+    <text class="note" x="217" y="91" text-anchor="middle">交接描述</text>
+    <rect class="idle" x="169" y="198" width="102" height="36" rx="5"/>
+    <text class="label" x="220" y="222" text-anchor="middle">已分配</text>
+    <rect class="idle" x="326" y="198" width="101" height="36" rx="5"/>
+    <text class="label" x="376" y="222" text-anchor="middle">未查询</text>
+    <text class="note" x="62" y="257" text-anchor="middle">首次请求</text>
+    <text class="note" x="220" y="257" text-anchor="middle">Store 副本</text>
+    <text class="note" x="376" y="257" text-anchor="middle">后续请求</text>
+    <rect class="idle" x="12" y="286" width="415" height="36" rx="5"/>
+    <text class="number" x="219" y="310" text-anchor="middle">目的端暂时都不能消费</text>
   </g>
   <g data-frame="1" display="none">
-    <title>直传与写入</title>
-    <desc>上方直接把块交给 D。下方先写入 Store，读端此时还没有收到 KV。</desc>
-    <text x="15" y="69" class="subhead" text-anchor="start">P/D 直传</text>
-    <rect x="15" y="79" width="86" height="36" rx="5" class="stored"/>
-    <text x="58.0" y="102.0" class="label" text-anchor="middle">P</text>
-    <path d="M 104 97 L 350 97" class="edge" marker-end="url(#mooncake-transfer-arrow)"/>
-    <rect x="355" y="79" width="81" height="36" rx="5" class="stored"/>
-    <text x="395.5" y="102.0" class="label" text-anchor="middle">D</text>
-    <text x="15" y="155" class="subhead" text-anchor="start">经 Store 读取</text>
-    <rect x="15" y="166" width="86" height="36" rx="5" class="stored"/>
-    <text x="58.0" y="189.0" class="label" text-anchor="middle">写端</text>
-    <path d="M 106 184 L 164 184" class="edge" marker-end="url(#mooncake-transfer-arrow)"/>
-    <rect x="169" y="166" width="112" height="36" rx="5" class="stored"/>
-    <text x="225.0" y="189.0" class="label" text-anchor="middle">Store</text>
-
-    <rect x="355" y="166" width="81" height="36" rx="5" class="idle"/>
-    <text x="395.5" y="189.0" class="label" text-anchor="middle">读端</text>
-    <rect x="341" y="92" width="10" height="10" rx="2" class="packet" data-dx="-238" data-dy="0"/>
-    <rect x="156" y="179" width="10" height="10" rx="2" class="packet" data-dx="-53" data-dy="0"/>
+    <title>写入不同的目的地</title>
+    <desc>上方写入 D 的目标槽，下方写入持有者提供的内存。共享副本还在处理中。</desc>
+    <rect class="fresh" x="319" y="81" width="108" height="36" rx="5"/>
+    <text class="label" x="373" y="105" text-anchor="middle">D 写入中</text>
+    <path class="edge" d="M115 100 L316 100"/>
+    <path class="edge" d="M309 95 L316 100 L309 105"/>
+    <circle class="packet" cx="307" cy="100" r="4.5" data-dx="-192" data-dy="0"/>
+    <text class="note" x="217" y="91" text-anchor="middle">KV 直传</text>
+    <rect class="fresh" x="169" y="198" width="102" height="36" rx="5"/>
+    <text class="label" x="220" y="222" text-anchor="middle">写入中</text>
+    <rect class="idle" x="326" y="198" width="101" height="36" rx="5"/>
+    <text class="label" x="376" y="222" text-anchor="middle">未查询</text>
+    <path class="edge" d="M115 216 L166 216"/>
+    <path class="edge" d="M159 211 L166 216 L159 221"/>
+    <circle class="packet" cx="157" cy="216" r="4.5" data-dx="-42" data-dy="0"/>
+    <text class="note" x="62" y="257" text-anchor="middle">首次请求</text>
+    <text class="note" x="220" y="257" text-anchor="middle">Store 副本</text>
+    <text class="note" x="376" y="257" text-anchor="middle">后续请求</text>
+    <rect class="idle" x="12" y="286" width="415" height="36" rx="5"/>
+    <text class="number" x="219" y="310" text-anchor="middle">写入结束还需检查发布或交接结果</text>
   </g>
   <g data-frame="2" display="none">
-    <title>从 Store 加载</title>
-    <desc>读端查询并取回这些块，加载完成后才能使用。Store 也可以服务之后到达的请求。</desc>
-    <text x="15" y="69" class="subhead" text-anchor="start">P/D 直传</text>
-    <rect x="15" y="79" width="86" height="36" rx="5" class="stored"/>
-    <text x="58.0" y="102.0" class="label" text-anchor="middle">P</text>
-    <path d="M 104 97 L 350 97" class="edge" marker-end="url(#mooncake-transfer-arrow)"/>
-    <rect x="355" y="79" width="81" height="36" rx="5" class="stored"/>
-    <text x="395.5" y="102.0" class="label" text-anchor="middle">D</text>
-    <text x="15" y="155" class="subhead" text-anchor="start">经 Store 读取</text>
-    <rect x="15" y="166" width="86" height="36" rx="5" class="stored"/>
-    <text x="58.0" y="189.0" class="label" text-anchor="middle">写端</text>
-    <path d="M 106 184 L 164 184" class="edge" marker-end="url(#mooncake-transfer-arrow)"/>
-    <rect x="169" y="166" width="112" height="36" rx="5" class="stored"/>
-    <text x="225.0" y="189.0" class="label" text-anchor="middle">Store</text>
-    <path d="M 286 184 L 350 184" class="edge" marker-end="url(#mooncake-transfer-arrow)"/>
-    <rect x="355" y="166" width="81" height="36" rx="5" class="stored"/>
-    <text x="395.5" y="189.0" class="label" text-anchor="middle">读端</text>
-    <rect x="343" y="179" width="10" height="10" rx="2" class="packet" data-dx="-62" data-dy="0"/>
+    <title>确认直传，发布副本</title>
+    <desc>上方 D 已确认交接成功。下方写者成功调用 PutEnd 后，另一个请求才能查到这个可读副本。</desc>
+    <rect class="stored" x="319" y="81" width="108" height="36" rx="5"/>
+    <text class="label" x="373" y="105" text-anchor="middle">D 可读</text>
+    <path class="edge" d="M115 100 L316 100"/>
+    <path class="edge" d="M309 95 L316 100 L309 105"/>
+    <text class="note" x="217" y="91" text-anchor="middle">已确认</text>
+    <rect class="stored" x="169" y="198" width="102" height="36" rx="5"/>
+    <text class="label" x="220" y="222" text-anchor="middle">已发布</text>
+    <rect class="fresh" x="326" y="198" width="101" height="36" rx="5"/>
+    <text class="label" x="376" y="222" text-anchor="middle">查到 K</text>
+    <path class="edge" d="M115 216 L166 216"/>
+    <path class="edge" d="M159 211 L166 216 L159 221"/>
+    <path class="edge" d="M273 216 L323 216" stroke-dasharray="5 4"/>
+    <path class="edge" d="M316 211 L323 216 L316 221"/>
+    <text class="note" x="62" y="257" text-anchor="middle">首次请求</text>
+    <text class="note" x="220" y="257" text-anchor="middle">Store 副本</text>
+    <text class="note" x="376" y="257" text-anchor="middle">后续请求</text>
+    <rect class="idle" x="12" y="286" width="415" height="36" rx="5"/>
+    <text class="number" x="219" y="310" text-anchor="middle">D 已可读，下一请求刚取得描述</text>
+  </g>
+  <g data-frame="3" display="none">
+    <title>下一条请求读取</title>
+    <desc>后来的请求使用兼容的对象键，按描述取回 K，回填结束后才能复用。</desc>
+    <rect class="stored" x="319" y="81" width="108" height="36" rx="5"/>
+    <text class="label" x="373" y="105" text-anchor="middle">D 可读</text>
+    <path class="edge" d="M115 100 L316 100"/>
+    <path class="edge" d="M309 95 L316 100 L309 105"/>
+    <text class="note" x="217" y="91" text-anchor="middle">已确认</text>
+    <rect class="stored" x="169" y="198" width="102" height="36" rx="5"/>
+    <text class="label" x="220" y="222" text-anchor="middle">已发布</text>
+    <rect class="stored" x="326" y="198" width="101" height="36" rx="5"/>
+    <text class="label" x="376" y="222" text-anchor="middle">可复用</text>
+    <path class="edge" d="M115 216 L166 216"/>
+    <path class="edge" d="M159 211 L166 216 L159 221"/>
+    <path class="edge" d="M273 216 L323 216"/>
+    <path class="edge" d="M316 211 L323 216 L316 221"/>
+    <circle class="packet" cx="314" cy="216" r="4.5" data-dx="-41" data-dy="0"/>
+    <text class="note" x="62" y="257" text-anchor="middle">首次请求</text>
+    <text class="note" x="220" y="257" text-anchor="middle">Store 副本</text>
+    <text class="note" x="376" y="257" text-anchor="middle">后续请求</text>
+    <rect class="idle" x="12" y="286" width="415" height="36" rx="5"/>
+    <text class="number" x="219" y="310" text-anchor="middle">两条路径的最终持有者不同</text>
   </g>
 </svg>

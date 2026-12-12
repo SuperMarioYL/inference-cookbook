@@ -1,7 +1,11 @@
 ---
 title: "前向传播算法详解"
+description: "追踪一组 Q 和三对 KV，分清异步搬运、消费、释放和末次写回。"
 weight: 3
 ---
+
+固定一个 Q 行块，按消费次序把三对输入叫作 KV0、KV1、KV2。只有两个缓冲槽，第三对会覆盖第一对。要决定能否覆盖，先看计算组是否读完对应的槽。这里的编号表示第几次访问，实际列块可以从右向左处理。
+对照 [FA3 前向内核入口](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/flash_fwd_kernel_sm90.h) 中的工作项分配与两组线程分支。
 
 ## 目录
 
@@ -38,13 +42,12 @@ class FlashAttnFwdSm90 {
 
 ### 1.2 线程组织
 
-```
-Thread Block (MaxThreadsPerBlock)
-├── Warp Group 0 (128 threads) ─── Producer: 数据加载
-├── Warp Group 1 (128 threads) ─── Consumer: MMA 计算
-├── Warp Group 2 (128 threads) ─── Consumer: MMA 计算 (可选)
-└── Warp Group 3 (128 threads) ─── Consumer: MMA 计算 (可选)
-```
+| 示意分组 | 职责 | 需要等待的条件 |
+| --- | --- | --- |
+| 搬运组 WG0 | 为本轮 K、V 安排可用槽 | 目标区域可覆盖 |
+| 计算组 WG1 及适用的后续组 | 读共享区，计算分数和加权和 | 本轮数据已就绪 |
+
+Hopper 的一个 warp group 含 128 个线程，具体数量由实例化的内核决定。
 
 ```cpp
 // hopper/flash_fwd_kernel_sm90.h:74-78
@@ -106,28 +109,13 @@ Hopper 架构引入了 **Warp Specialization**：不同的 Warp Group 执行不�
 
 {{< trace >}}
 title: "Hopper 前向的交接顺序"
-actors: ["搬运组", "共享内存", "计算组", "输出"]
+actors: ["搬运组", "槽 0", "计算组", "槽 1"]
 steps:
-  - from: 0
-    to: 1
-    label: "装入第一块"
-    detail: "搬运组为本轮的 K/V 分配可写 stage，发起异步搬运。"
-  - from: 1
-    to: 2
-    label: "数据就绪"
-    detail: "计算组等到对应 barrier 满足后才读取该 stage。"
-  - from: 2
-    to: 2
-    label: "计算分数与输出"
-    detail: "QK、行内 softmax、PV 更新当前 Q 块的统计量和输出。"
-  - from: 2
-    to: 1
-    label: "归还 stage"
-    detail: "已消费的数据不再被读时，缓冲可交给下一块。"
-  - from: 2
-    to: 3
-    label: "写回 O 和 LSE"
-    detail: "当前 Q 块可见的所有 K/V 都处理完后，完成归一化和输出。"
+  - {from: 0, to: 1, label: "写入 KV0", detail: "此刻槽 0 空闲。"}
+  - {from: 1, to: 2, label: "KV0 就绪", detail: "消费方确认传输完成，开始更新这一组 Q 的行统计。"}
+  - {from: 0, to: 3, label: "预取 KV1", detail: "只要槽 1 空闲，就能与读取槽 0 重叠。"}
+  - {from: 2, to: 1, label: "读完并归还", detail: "槽 0 不再被引用后可供下一次写入。"}
+  - {from: 0, to: 1, label: "写入 KV2", detail: "回到同一槽。所有可见块都消费完后才归一化和写回。"}
 {{< /trace >}}
 
 ### 2.2 分支入口
@@ -192,15 +180,7 @@ mainloop.load_tail(pipeline_k, pipeline_v, pipeline_vt, smem_pipe_write, ...);
 
 ### 3.3 TMA 异步加载
 
-TMA（Tensor Memory Accelerator）是 Hopper 架构的硬件特性，允许在不占用任何 warp 周期的情况下从 HBM 加载数据到共享内存：
-
-```
-传统 cp.async:
-  Warp → 发起 cp.async 指令 → 等待完成 → 继续执行
-
-TMA:
-  线程 0 → 发起 TMA 描述符 → TMA 引擎自动执行 → Warp 继续做其他事
-```
+Hopper 的 TMA 可以按描述符异步搬运一个张量块。发起线程提交请求后，数据并不立刻可读。与逐线程准备 `cp.async` 地址相比，TMA 把多维地址计算的一部分交给硬件。对照[两条加载路径](/flashattention/03-cuda-kernel/05-kernel-sm80/)查看发起与等待。
 
 TMA 加载完成后通过 Pipeline Barrier 通知 Consumer。
 
@@ -322,11 +302,21 @@ GMMA（Grouped Matrix Multiply Accumulate）是 Hopper 的 warpgroup 级矩阵�
 
 流水线的目标是 **重叠数据加载和计算**。当 Consumer 处理第 $j$ 个 K/V 块时，Producer 可以同时预加载第 $j+1$ 个块：
 
-```
-时间 →
-Producer:  [加载 K_0/V_0] [加载 K_1/V_1] [加载 K_2/V_2] ...
-Consumer:  [  等待   ] [计算 K_0/V_0] [计算 K_1/V_1] ...
-```
+{{< timeline >}}
+title: "预取下一对 KV，消费前一对"
+unit: 阶段
+ticks: [0, 1, 2, 3, 4]
+tracks:
+  - name: "搬运"
+    bars: [[0, 1, "KV0"], [1, 2, "KV1"], [2, 3, "KV2"]]
+  - name: "计算"
+    bars: [[1, 2, "KV0"], [2, 3, "KV1"], [3, 4, "KV2"]]
+steps:
+  - {at: 1, title: "填充", detail: "第一对数据就绪后才可计算。"}
+  - {at: 2, title: "交叠", detail: "计算 KV0 的同时预取 KV1，槽 0 在最后一次读完后释放。"}
+  - {at: 3, title: "复用", detail: "KV2 可以写进槽 0，计算组读取槽 1 的 KV1。"}
+  - {at: 4, title: "排空", detail: "加载结束后仍需消费 KV2。条长仅表示逻辑阶段。"}
+{{< /timeline >}}
 
 ### 5.2 流水线阶段数
 
@@ -337,11 +327,13 @@ Consumer:  [  等待   ] [计算 K_0/V_0] [计算 K_1/V_1] ...
 
 阶段数受限于共享内存大小。在 `mainloop_fwd_sm90_tma_gmma_ws.hpp` 中，共享内存按如下方式组织：
 
-```
-smem_k: [kBlockN × kHeadDim × kStages]    // K 的多阶段缓冲
-smem_v: [kBlockN × kHeadDimV × kStages]   // V 的多阶段缓冲（或等效布局）
-smem_q: [kBlockM × kHeadDim]              // Q 只需一份（内层循环不变）
-```
+| 对象 | 一份的元素数 | kStages=2 的简化预算 |
+| --- | --- | --- |
+| Q | kBlockM × kHeadDim | 一份，行块不变 |
+| K | kBlockN × kHeadDim | 两份，轮换槽 0、1 |
+| V | kBlockN × kHeadDimV | 两份，轮换槽 0、1 |
+
+这里只比较元素数。实际字节量还取决于类型、对齐和重用区域。
 
 ### 5.3 Barrier 同步机制
 
@@ -350,10 +342,7 @@ TMA Pipeline 使用两类 barrier：
 1. **Producer Barrier**：Producer 完成 TMA 加载后 signal，Consumer wait 此 barrier 后才能读取共享内存
 2. **Consumer Release**：Consumer 使用完共享内存后 release，Producer 可以在此 stage 写入新数据
 
-```
-Stage 0: Producer signal → Consumer wait → 计算 → Consumer release → Producer 可复用
-Stage 1: Producer signal → Consumer wait → 计算 → Consumer release → Producer 可复用
-```
+例如槽 0 先供 KV0 使用，再供 KV2 使用。两个时点之间需要消费组归还槽 0。槽 1 的写入不以槽 0 的释放为条件。
 
 ---
 
@@ -361,30 +350,15 @@ Stage 1: Producer signal → Consumer wait → 计算 → Consumer release → P
 
 ### 6.1 标准执行顺序的瓶颈
 
-在没有 IntraWGOverlap 的情况下，每个 K 块的处理是严格顺序的：
-
-```
-[QK GEMM] → [Softmax] → [Rescale O] → [PV GEMM] → [下一个 QK GEMM]
-```
+按顺序执行时，先计算 QK、生成本轮权重，再完成 PV 和输出更新，之后才开始下一轮。
 
 `[QK GEMM]` 的结果需要先完成 Softmax 才能开始 `[PV GEMM]`，而 `[PV GEMM]` 完成后才能开始下一个 `[QK GEMM]`。
 
 ### 6.2 IntraWGOverlap 的优化
 
-开启 IntraWGOverlap 后，利用 GMMA 的异步性质，可以将不同阶段的计算重叠：
+异步实现可先发射下一轮 QK，再发射使用已备好权重的上一轮 PV。计算方只需等到本步必要的操作完成，就能处理当前分数。在修改同一累加器前，还需确认对该寄存器的异步写入结束。
 
-```
-K 块 j:    [QK_j GEMM] → [Softmax_j] → [PV_j GEMM 开始]
-                                              ↕ 重叠
-K 块 j+1:                                [QK_{j+1} GEMM] → [Softmax_{j+1}] → ...
-```
-
-具体做法是：
-1. 在 PV GEMM 的 GMMA 指令发出后（异步执行中），立即开始下一个 K 块的 QK GEMM
-2. QK GEMM 的同时，PV GEMM 的硬件 pipeline 在后台完成
-3. 在需要 PV 结果时（下一次 `rescale_o`），等待 PV GMMA 完成
-
-这要求 QK 和 PV 使用不同的累加器寄存器，以避免写后读冲突。
+[前向内核实现](/flashattention/03-cuda-kernel/03-forward-kernel-impl/) 用同一时间轴对照这两种情况。实际顺序取决于内核模板，这里的逻辑依赖不代表精确耗时。
 
 ---
 
@@ -439,80 +413,42 @@ $$
 ### 8.1 单个 Tile 的执行流程
 
 ```mermaid
-graph TB
-    subgraph producer["Producer WG0"]
-        P1["1. TMA Load Q → smem_q"]
-        P2["2. Signal barrier_Q"]
-        P3["3. TMA Load K_0 → smem_k[0]"]
-        P4["4. TMA Load V_0 → smem_v[0]"]
-        P5["5. Signal pipeline_k[0]"]
-        P6["6. TMA Load K_1 → smem_k[1]"]
-        P7["7. TMA Load V_1 → smem_v[1]"]
-        P8["8. Signal pipeline_k[1]"]
-        P9["9. ... 继续加载"]
-        P10["10. load_tail()"]
-
-        P1 --> P2 --> P3 --> P4 --> P5 --> P6 --> P7 --> P8 --> P9 --> P10
-    end
-
-    subgraph consumer["Consumer WG1+"]
-        C1["1. Wait barrier_Q"]
-        C2["2. Wait pipeline_k[0]"]
-        C3["3. GMMA: S = Q @ K_0^T"]
-        C4["4. Softmax: max_get_scale + online_softmax"]
-        C5["5. GMMA: O += P @ V_0"]
-        C6["6. Release pipeline_k[0]"]
-        C7["7. Wait pipeline_k[1]"]
-        C8["8. GMMA: S = Q @ K_1^T"]
-        C9["9. rescale_o(O) + Softmax + GMMA O += P @ V_1"]
-        C10["10. ... 继续计算"]
-        C11["11. finalize() + rescale_o(O)"]
-        C12["12. Epilogue: Store O, LSE"]
-
-        C1 --> C2 --> C3 --> C4 --> C5 --> C6 --> C7 --> C8 --> C9 --> C10 --> C11 --> C12
-    end
-
-    P2 -.->|"barrier_Q"| C1
-    P5 -.->|"pipeline_k[0]"| C2
-    P8 -.->|"pipeline_k[1]"| C7
-    C6 -.->|"release"| P6
+flowchart TD
+    Q["读取当前工作项的 Q"] --> A["取得一对 KV"]
+    A --> C["等待该槽就绪并更新行统计"]
+    C --> R["归还已读完的槽"]
+    R --> D{"还有可见的块？"}
+    D -->|"有"| A
+    D -->|"无"| E["归一化并写 O 和所需统计量"]
 ```
 
 ### 8.2 多 Tile 的持久化执行
 
 持久化内核中，Producer 和 Consumer 都在一个大循环中处理多个 tile：
 
-```
-Producer:                     Consumer:
-┌─ Tile 0 ──────────────┐    ┌─ Tile 0 ──────────────┐
-│ Load Q_0               │    │ Wait Q_0               │
-│ Load K_0[0..n], V_0    │    │ MMA + Softmax          │
-│ load_tail()            │    │ Epilogue: Store O_0     │
-└────────────────────────┘    └────────────────────────┘
-         ↓ get_next_work()             ↓ get_next_work()
-┌─ Tile 1 ──────────────┐    ┌─ Tile 1 ──────────────┐
-│ Load Q_1               │    │ Wait Q_1               │
-│ Load K_1[0..n], V_1    │    │ MMA + Softmax          │
-│ load_tail()            │    │ Epilogue: Store O_1     │
-└────────────────────────┘    └────────────────────────┘
-         ↓ ...                         ↓ ...
-```
+{{< stateboard >}}
+title: "同一个线程块领取两项工作"
+rows: ["工作项", "当前查询", "累计量"]
+steps:
+  - title: "第一项"
+    detail: "按需要读取可见 KV。"
+    cells: [["tile 0"], ["Q0"], ["更新 u₀"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "完成并领取"
+    detail: "已经计算完成的输出交给 epilogue，调度器可提前提供下一任务的信息。"
+    cells: [["交接"], ["Q0"], ["写 O₀"]]
+    focus: [[2, 0]]
+  - title: "第二项"
+    detail: "不能把上次的行统计带入另一组查询。"
+    cells: [["tile 1"], ["Q1"], ["重置 u₁"]]
+    focus: [[1, 0], [2, 0]]
+{{< /stateboard >}}
 
 注意 Consumer 在调用 Epilogue **之前** 就已经通过 `scheduler.get_next_work()` 获取了下一个 tile 的信息。这允许 Producer 在 Consumer 执行 Epilogue 的同时开始加载下一个 tile 的数据。
 
 ### 8.3 性能关键路径
 
-| 阶段 | 时间占比 | 瓶颈 |
-|------|---------|------|
-| TMA 加载 K/V | ~20-30% | 内存带宽 |
-| QK GMMA | ~25-35% | 计算 |
-| Softmax + Rescale | ~5-10% | 非 GEMM 运算 |
-| PV GMMA | ~25-35% | 计算 |
-| Epilogue | ~5-10% | 内存带宽 |
-
-理想情况下，TMA 加载被 GMMA 计算完全隐藏（pipeline 的目标）。实际性能取决于 headdim 和序列长度：
-- 大 headdim（≥128）：计算密集，TMA 易被隐藏
-- 小 headdim（≤64）：内存密集，需要更多 pipeline stage
+在 profiler 中先找等待 K、V 就绪的时间，再检查矩阵乘与行统计是否有重叠，最后看输出写回是否延长本轮执行。各段可能重叠，缺乏对应测量时无法给出固定占比。
 
 ---
 

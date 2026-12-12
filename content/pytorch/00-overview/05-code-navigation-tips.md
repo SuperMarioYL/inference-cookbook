@@ -1,9 +1,10 @@
 ---
 title: "代码导航技巧"
+description: "从 add.Tensor 的声明找到 CPU 注册与执行日志，区分手写代码、生成物和运行时调用。"
 weight: 5
 ---
 
-跟踪一个算子时，从算子名开始搜索。以 `aten::mm` 为例，schema 给出参数约定，分发表给出后端注册位置，再往下才能找到矩阵乘的实现。
+要找 `torch.add(a,b)` 的实现，直接搜 add 会遇到多个重载。先确认两个输入都是 CPU 张量，找到 `aten::add.Tensor`，再查注册信息和一次实际调用。从矩阵乘出发的例子见[派发调试](/pytorch/04-code-walkthrough/02-dispatch-codepath-debug/)。
 
 ---
 
@@ -61,33 +62,13 @@ torchgen 会根据 `native_functions.yaml` 自动生成以下代码：
 - `torch/csrc/autograd/generated/python_torch_functions_*.cpp`：Python 绑定。
 
 ```mermaid
-flowchart LR
-    A["torch.add(a, b)"] --> B["Python Binding"]
-    B --> C["C++ Dispatcher"]
-    C --> D{"Dispatch Key?"}
-    D --> |"CPU"| E["cpu::add_kernel"]
-    D --> |"CUDA"| F["cuda::add_kernel"]
-    D --> |"SparseCPU"| G["add_sparse"]
-    D --> |"AutogradCPU"| H["VariableType::add"]
-    H --> I["记录 grad_fn"]
-    I --> E
-
-    subgraph yaml["native_functions.yaml"]
-        J["func: add.Tensor(...)"]
-        K["dispatch: SparseCPU: add_sparse"]
-        L["structured_delegate: add.out"]
-    end
-
-    subgraph gen["torchgen 生成代码"]
-        B
-        H
-    end
-
-    subgraph native["手写 Kernel"]
-        E
-        F
-        G
-    end
+flowchart TD
+    Y["add.Tensor 声明"] -.-> T["生成的绑定与注册"]
+    T -.-> D["分发表"]
+    A["torch.add(a,b)"] --> D
+    D -->|"求导包装示例"| W["AutogradCPU"]
+    W -->|"重新分发"| K["CPU 逐元素加法"]
+    K --> O["返回结果并按需要关联历史"]
 ```
 
 ---
@@ -98,36 +79,13 @@ PyTorch 大量使用代码生成来减少样板代码。理解 torchgen 是高�
 
 ### 2.1 生成流水线
 
-```mermaid
-flowchart LR
-    A["native_functions.yaml"] --> B["torchgen/gen.py"]
-    C["tags.yaml"] --> B
-    D["derivatives.yaml"] --> E["torchgen/gen_autograd.py"]
-    B --> F["ATen 注册代码"]
-    B --> G["Structured Kernel 基类"]
-    E --> H["Autograd 反向函数"]
-    E --> I["VariableType 包装"]
-    B --> J["Python Binding"]
+| 要找什么 | 维护位置 | 在生成物中查什么 |
+| --- | --- | --- |
+| 参数与重载 | native_functions.yaml | add.Tensor 的声明与绑定 |
+| 设备注册 | 算子声明和派发段 | 包含 add 的 CPU 注册 |
+| 求导包装 | derivatives.yaml | add 的反向函数及输入关系 |
 
-    subgraph input["输入文件"]
-        A
-        C
-        D
-    end
-
-    subgraph generator["生成器"]
-        B
-        E
-    end
-
-    subgraph output["输出文件"]
-        F
-        G
-        H
-        I
-        J
-    end
-```
+入口以 [torchgen 源码](https://github.com/pytorch/pytorch/tree/v2.15.0/torchgen) 和 [tools/autograd](https://github.com/pytorch/pytorch/tree/v2.15.0/tools/autograd) 为准，构建目录中的文件名会受生成分片影响。
 
 ### 2.2 核心输入文件
 
@@ -338,16 +296,7 @@ torch._inductor.config.triton.cudagraphs = True  # 开启 CUDA Graphs
 
 ### 4.4 分发模式 - Dispatcher Key 栈
 
-理解 Dispatcher 的 key 栈顺序是理解 PyTorch 内部行为的关键。一个典型的 dispatch 过程：
-
-```
-AutogradCPU → FuncTorch → Functionalize → CPU
-```
-
-每一层 dispatch key 可以选择：
-- **处理并返回**：该层完成全部工作。
-- **处理后 redispatch**：做一些装饰工作（如 Autograd 记录 grad_fn），然后将实际计算转发给下一层。
-- **直接 fallthrough**：该层无需处理，直接传递给下一层。
+对照前面一次 CPU 加法的简化记录，先由 AutogradCPU 包装接手，再通过 redispatch 到 CPU。函数变换 等额外功能取决于调用上下文。一个键如果对当前算子是 fallthrough，筛选时就会跳过它。
 
 ---
 

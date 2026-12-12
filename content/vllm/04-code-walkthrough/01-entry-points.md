@@ -1,9 +1,12 @@
 ---
 title: "运行 vLLM 服务与离线推理"
 weight: 1
+description: "核对 Qwen3-0.6B 的在线服务、ARM CPU 复现实例、流式事件与 Python 离线返回值。"
 ---
 
-以可访问 Hugging Face 模型的 Linux NVIDIA 环境为例，先用同一个模型打通 HTTP 与离线推理。0.33.0 官方 CUDA wheel 与容器使用 CUDA 13.0；机器需要兼容的驱动、NVIDIA Container Toolkit，以及足以载入模型和 KV 缓存的可见显存。
+先按设备任选一条启动路径。CUDA 容器和 ARM CPU 容器都用本机 8000 端口，不必同时启动。模型列表可以验证服务暴露的名称，聊天响应再验证模型完成了一次推理。
+
+以可访问 Hugging Face 模型的 Linux NVIDIA 环境为例，先用同一个模型打通 HTTP 与离线推理。0.33.0 官方 CUDA wheel 与容器使用 CUDA 13.0。机器需要兼容的驱动、NVIDIA Container Toolkit，以及足以载入模型和 KV 缓存的可见显存。
 
 ## 启动并验证 HTTP 服务
 
@@ -21,7 +24,7 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"什么是 KV 缓存？"}],"max_tokens":64}'
 ```
 
-非流式响应可从 `choices[0].message` 读取。服务在 GPU 上加载完成才具备推理能力；在容器日志中区分模型下载失败、驱动不兼容和显存不足。
+非流式响应可从 `choices[0].message` 读取。服务在 GPU 上加载完成才具备推理能力。在容器日志中区分模型下载失败、驱动不兼容和显存不足。
 
 ## 在 ARM CPU 上复现同一个 HTTP 请求
 
@@ -36,23 +39,26 @@ docker run --rm --platform linux/arm64 --shm-size=1g -p 127.0.0.1:8000:8000 \
   --max-num-batched-tokens 256 --kv-cache-memory-bytes 100663296
 ```
 
-打开另一个终端，使用前面的模型列表和聊天端点。实测在请求体加上 `"temperature": 0, "chat_template_kwargs": {"enable_thinking": false}` 后，模型列表返回 `Qwen/Qwen3-0.6B`，聊天响应记录了 18 个输入 token 和 64 个输出 token。达到本例的输出上限时，`finish_reason` 为 `length`。
+在另一终端查询模型列表，再发送下面的请求。为便于复现，关闭思考模式、将温度设为零。这里保留上次 ARM CPU 验证的完整请求体。
 
-## 在 Python 中离线生成
-
-在已安装 `vllm==0.33.0` 的独立环境运行。若复用同一块 GPU，先停止上面的服务以释放它预留的显存。
-
-```python
-from vllm import LLM, SamplingParams
-
-llm = LLM(model="Qwen/Qwen3-0.6B")
-results = llm.generate(["KV cache stores"], SamplingParams(max_tokens=16))
-print(results[0].outputs[0].text)
+```bash
+curl -fsS http://127.0.0.1:8000/v1/models
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"什么是 KV 缓存？"}],"max_tokens":64,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
 
-`LLM.generate` 接收原始提示词；HTTP 示例走聊天模板。两条路径最终都进入 V1 引擎。在线进程通过 `AsyncLLM` 和 core client 向 EngineCore 投递请求；离线调用把一个或多个提示词交给 `LLM`，调用方接收每个提示词的输出对象。
+该版本 ARM CPU 验证记录的模型名为 `Qwen/Qwen3-0.6B`，`usage.prompt_tokens` 为 18，`usage.completion_tokens` 为 64，`finish_reason` 为 `length`。它验证了短请求链路，不提供 GPU 性能数据。换权重版本或聊天模板后，先重新核对输入 token 数。
 
 ## 服务端如何向客户端推送增量
+
+沿用上面的消息，增加 `stream`，让 curl 关闭自身的输出缓冲。服务保持运行时执行以下命令。
+
+```bash
+curl -NfsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"什么是 KV 缓存？"}],"max_tokens":64,"temperature":0,"chat_template_kwargs":{"enable_thinking":false},"stream":true}'
+```
 
 {{< trace >}}
 title: 聊天请求 R7 的首个增量
@@ -82,14 +88,34 @@ steps:
     to: 0
     label: "首段文本"
     detail: "客户端从这条请求的 SSE 流里读到文本。"
+  - from: 1
+    to: 0
+    label: "结束事件"
+    detail: "最后一个选择项报告 finish_reason。事件流随后以 [DONE] 收尾。"
 {{< /trace >}}
+
+SSE 是服务端逐个写出事件的格式。首个事件可能只含角色。要测用户看到文字前的等待，取首个非空 `choices[0].delta.content` 到达的时刻。服务端返回的 token ID 经历了什么，可以对照[输出处理](/vllm/04-code-walkthrough/05-output-processing/)。
+
+## 在 Python 中离线生成
+
+在已安装 `vllm==0.33.0` 的独立环境运行。若复用同一块 GPU，先停止上面的服务以释放它预留的显存。
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(model="Qwen/Qwen3-0.6B")
+results = llm.generate(["KV cache stores"], SamplingParams(max_tokens=16))
+print(results[0].outputs[0].text)
+```
+
+`LLM.generate` 接收原始提示词。HTTP 示例走聊天模板。两条路径最终都进入 V1 引擎。在线进程通过 `AsyncLLM` 和 core client 向 EngineCore 投递请求。离线调用把一个或多个提示词交给 `LLM`，调用方接收每个提示词的输出对象。
 
 ## 用一个请求对齐两种入口
 
-给 HTTP 端和离线端相同可见文本时，应先确认聊天模板、特殊 token 和采样参数。离线 `generate` 收到原始字符串，而 chat endpoint 会先把消息列表渲染成 prompt；若要比较结果，离线端应使用相同聊天模板或相应 chat 接口。固定 temperature、输出上限和随机种子后，再看输入 token ID 与输出 token ID。
+给 HTTP 端和离线端相同可见文本时，应先确认聊天模板、特殊 token 和采样参数。离线 `generate` 收到原始字符串，而 chat endpoint 会先把消息列表渲染成 prompt。若要比较结果，离线端应使用相同聊天模板或相应 chat 接口。固定 temperature、输出上限和随机种子后，再看输入 token ID 与输出 token ID。
 
 ## 源码断点顺序
 
-从固定版本的 API server 建立引擎客户端处开始，进入 `vllm/v1/engine/async_llm.py` 的请求入口，再从 `core_client.py` 过进程边界。在 EngineCore 中查看调度记录；HTTP 处理进程里的普通 Python 断点通常捕捉不到设备 worker 的执行。
+从固定版本的 API server 建立引擎客户端处开始，进入 `vllm/v1/engine/async_llm.py` 的请求入口，再从 `core_client.py` 过进程边界。在 EngineCore 中查看调度记录。HTTP 处理进程里的普通 Python 断点通常捕捉不到设备 worker 的执行。
 
 [快速开始](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/getting_started/quickstart.md) · [进程边界](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/design/arch_overview.md) · [AsyncLLM](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/async_llm.py)

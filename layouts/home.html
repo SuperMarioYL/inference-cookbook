@@ -4,6 +4,20 @@
     <h1 class="display-3 fw-bold">{{ .Title }}</h1>
     <p class="lead">{{ .Params.lead }}</p>
   </header>
+  <section class="mb-5" aria-labelledby="first-steps">
+    <h2 id="first-steps" class="h3">第一次看推理</h2>
+    <p>按顺序读这三个例子，用纸笔就能跟完一个请求。</p>
+    <ol class="cookbook-start">
+      {{ range .Params.start }}
+        {{ $entry := . }}
+        {{ with site.GetPage .page }}
+          <li><a href="{{ .RelPermalink }}">{{ $entry.question }}</a> {{ $entry.detail }}</li>
+        {{ else }}
+          {{ errorf "Missing introductory page %s" $entry.page }}
+        {{ end }}
+      {{ end }}
+    </ol>
+  </section>
   {{ range .Params.routes }}
     <section class="mb-5">
       <h2 class="h3 mb-3">{{ .title }}</h2>

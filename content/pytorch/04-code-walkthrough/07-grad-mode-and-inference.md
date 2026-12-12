@@ -1,5 +1,6 @@
 ---
 title: "梯度模式与推理"
+description: "理解梯度开关对保存张量的限制，用双输入单输出区分 JVP 与 VJP。"
 weight: 7
 ---
 
@@ -142,11 +143,7 @@ InferenceMode(bool enabled = true)
 
 ### 3.3 推理张量的特殊性
 
-在 `InferenceMode` 下创建的张量被标记为"推理张量"（inference tensor），具有以下特点：
-
-- **无版本计数器**：不跟踪 inplace 操作的版本变化
-- **无 autograd 元数据**：不携带 `grad_fn`、`requires_grad` 等信息
-- **不能被保存用于反向传播**：`SavedVariable` 的构造函数会显式检查并拒绝
+在 `inference_mode` 中新建的普通计算结果通常是推理张量，无法读取正常的版本计数。退出上下文后，如果某个反向公式需要保存该推理张量，会被拒绝。可先在模式外 clone 成普通张量。已存在的张量不会因为进入上下文就全部改变种类。
 
 ```cpp
 // torch/csrc/autograd/saved_variable.cpp
@@ -174,22 +171,20 @@ with torch.inference_mode():
 
 PyTorch 默认使用**反向模式 AD**（reverse-mode AD），通过 VJP（vector-Jacobian product）计算梯度。而前向模式 AD 使用 JVP（Jacobian-vector product），在某些场景下更高效。
 
+取 f(x,y)=xy，在 (2,3) 的 Jacobian 是一行两列 [3,2]。JVP 输入两个方向分量，VJP 从输出端只传回一个种子。
+
 {{< stateboard >}}
 title: "同一个函数，正向传播切向量或反向传播梯度"
-rows: ["模式", "起点", "结果"]
+rows: ["传播方向", "起点", "终点"]
 steps:
-  - title: "选函数与输入"
-    detail: "令 f(x)=x²，x=3，此处导数为 6。"
-    cells: [["比较"], ["x=3"], ["f=9"]]
-    focus: [[1, 0], [2, 0]]
   - title: "JVP 从输入出发"
-    detail: "给输入方向 v=2，输出切向量为 Jv=6×2=12。"
-    cells: [["正向"], ["v=2"], ["Jv=12"]]
-    focus: [[0, 0], [2, 0]]
+    detail: "J 乘方向 (1,2)，得到 3×1+2×2=7。"
+    cells: [["输入到输出"], ["(1，2)"], ["7"]]
+    focus: [[1, 0], [2, 0]]
   - title: "VJP 从输出出发"
-    detail: "给输出的 cotangent 为 4，向输入回传得到 4×6=24。"
-    cells: [["反向"], ["v=4"], ["vJ=24"]]
-    focus: [[0, 0], [2, 0]]
+    detail: "输出端给种子 4，输入端得到 (4×3,4×2)。"
+    cells: [["输出到输入"], ["4"], ["(12，8)"]]
+    focus: [[1, 0], [2, 0]]
 {{< /stateboard >}}
 
 **核心区别**：
@@ -198,7 +193,7 @@ steps:
 |------|---------------|---------------|
 | 计算方向 | 从输出到输入 | 从输入到输出 |
 | 计算产物 | vector-Jacobian product | Jacobian-vector product |
-| 需要存储 | 前向过程中间值 | 无需存储中间值 |
+| 额外数据 | 反向公式所需的前向值 | 与原值一同传播的切向量 |
 | 最佳场景 | 输出维度远小于输入维度 | 输入维度远小于输出维度 |
 | 典型应用 | 神经网络训练（标量 loss） | Jacobian 列计算、方向导数 |
 
@@ -283,29 +278,13 @@ struct C10_API AutoFwGradMode {
 
 ### 5.1 决策树
 
-```mermaid
-flowchart TD
-    START["需要禁用梯度?"] -->|"是"| Q1["是否需要创建的张量\n参与后续 autograd?"]
-    START -->|"否"| Q3["需要前向模式 AD?"]
+| 计算目的 | 可选上下文 | 需要核对 |
+| --- | --- | --- |
+| 继续记录反向图 | 默认梯度模式 | 相关输入是否要求梯度 |
+| 暂停反向记录，结果仍供后续训练使用 | no_grad | 新结果自身没有这段历史 |
+| 纯推理 | inference_mode | 结果不再需要被反向公式保存，也不使用前向 AD |
 
-    Q1 -->|"可能需要"| NG["使用 torch.no_grad()"]
-    Q1 -->|"完全不需要"| Q2["是否需要最大推理性能?"]
-
-    Q2 -->|"是"| IM["使用 torch.inference_mode()"]
-    Q2 -->|"否"| NG
-
-    Q3 -->|"是"| FW["使用 forward_ad.dual_level()"]
-    Q3 -->|"否"| TRAIN["正常训练模式"]
-
-    NG --> NOTE1["张量保留 autograd 元数据\n可以在退出后用于 backward"]
-    IM --> NOTE2["张量无 autograd 元数据\n不能用于 backward"]
-    FW --> NOTE3["通过 dual tensor\n计算 JVP"]
-
-    style NG fill:#fff3e0,stroke:#ff9800
-    style IM fill:#e8f5e9,stroke:#4caf50
-    style FW fill:#e3f2fd,stroke:#2196f3
-    style TRAIN fill:#f3e5f5,stroke:#9c27b0
-```
+`model.eval()` 控制的是模块行为，例如关闭 dropout，独立于上述选择。一个最小对照是将两个上下文中新建的张量分别与要求梯度的权重相乘，后者求权重梯度需要保存乘数。
 
 ### 5.2 综合对比表
 
@@ -401,3 +380,5 @@ PyTorch 通过线程局部的 `AutogradState` 和 RAII 守卫模式，提供了�
 | `c10/core/InferenceMode.h` | InferenceMode RAII 守卫定义 |
 | `torch/autograd/forward_ad.py` | 前向模式 AD 的 Python API |
 | `torch/autograd/grad_mode.py` | no_grad/enable_grad 等 Python 接口 |
+
+在 [PyTorch 2.15 的自动求导说明](https://docs.pytorch.org/docs/2.15/notes/autograd.html) 查梯度模式与版本约束。

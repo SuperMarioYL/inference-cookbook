@@ -8,4 +8,4 @@ description: >
   面向新手的快速入门教程,了解 Mooncake 核心概念与快速上手指南
 ---
 
-从 KV 的位置开始。计算发生在哪里、算好的块保存在哪里、下一个进程如何找到它？[单机实验](./03-quick-start-tutorial.md)依次验证 Store 写入、本地读回和两个独立客户端之间的 TCP 读取。
+如果只想让两个进程读写同一个对象，先按[单机实验](/mooncake/00-beginner-guide/03-quick-start-tutorial/)安装非 CUDA wheel。需要跟 C++ 断点、改变编译开关或构建 P2P 组件时，再看[编译指南](/mooncake/00-beginner-guide/04-build-and-development/)。尚不清楚 KV 为什么要跨机时，从[第一次和第二次提问](/mooncake/00-beginner-guide/01-what-is-mooncake/)开始。

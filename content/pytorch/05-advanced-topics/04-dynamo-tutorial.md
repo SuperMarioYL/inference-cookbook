@@ -1,5 +1,6 @@
 ---
 title: "TorchDynamo 教程"
+description: "用 sin、显式 graph break 和 cos 检查 Dynamo 捕获边界，比较默认模式与整图要求。"
 weight: 4
 ---
 
@@ -11,23 +12,22 @@ weight: 4
 
 ### 1.1 本文在整体架构中的位置
 
-TorchDynamo 是 `torch.compile()` 背后的核心引擎。当用户调用 `torch.compile(model)` 时，实际调用链如下：
+`torch.compile` 包装函数。执行时，Dynamo 通过 Python 帧求值入口捕获可追踪的计算。下面在两个张量操作间明确要求中断，用 eager 后端观察前端行为。
 
+```python
+import torch
+
+def f(x):
+    a = x.sin()
+    torch._dynamo.graph_break()
+    return a.cos()
+
+x = torch.arange(4.)
+compiled = torch.compile(f, backend="eager", fullgraph=False)
+torch.testing.assert_close(compiled(x), f(x))
 ```
-torch.compile() -> torch._dynamo.optimize() -> eval_frame 注册帧求值钩子 -> 运行时捕获 FX Graph -> 后端编译
-```
 
-在 PyTorch 编译器栈中，Dynamo 位于最前端，负责**图捕获**（graph capture）这一关键步骤：
-
-```mermaid
-flowchart LR
-    A["用户代码"] --> B["TorchDynamo\n图捕获"]
-    B --> C["AOTAutograd\n自动微分"]
-    C --> D["Inductor\n代码生成"]
-    D --> E["Triton / C++\n最终内核"]
-
-    style B fill:#e1f5fe,stroke:#0288d1,stroke-width:2px
-```
+将上例保存为 `break_demo.py`，执行 `TORCH_LOGS=graph_breaks python break_demo.py`。再在新进程把 fullgraph 改为 True，观察异常定位到显式中断。
 
 ### 1.2 本文目标
 
@@ -60,22 +60,10 @@ PyTorch 默认以 Eager 模式执行：每个算子在 Python 层逐条派发到
 
 ```mermaid
 flowchart TD
-    subgraph eager["Eager 模式执行"]
-        A["Python 解释器"] -->|"调用 op1"| B["C++ Dispatch\nop1"]
-        B -->|"返回结果"| A
-        A -->|"调用 op2"| C["C++ Dispatch\nop2"]
-        C -->|"返回结果"| A
-        A -->|"调用 op3"| D["C++ Dispatch\nop3"]
-        D -->|"返回结果"| A
-    end
-
-    subgraph compiled["编译模式执行"]
-        E["Python 解释器"] -->|"调用编译后内核"| F["融合内核\nop1 + op2 + op3"]
-        F -->|"返回结果"| E
-    end
-
-    style eager fill:#fff3e0,stroke:#ff9800
-    style compiled fill:#e8f5e9,stroke:#4caf50
+    A["输入 x"] --> S["执行 sin"]
+    S --> M["得到中间张量 a"]
+    M --> C["执行 cos"]
+    C --> O["返回结果"]
 ```
 
 ### 3.2 Eager 模式的三大瓶颈
@@ -106,23 +94,16 @@ print(torch.compiler.list_backends())
 
 ### 4.2 调用链全景
 
-```mermaid
-sequenceDiagram
-    participant User as 用户代码
-    participant Compile as torch.compile()
-    participant Wrapper as _TorchCompileInductorWrapper
-    participant Optimize as torch._dynamo.optimize()
-    participant Context as OptimizeContext
-    participant EvalFrame as C 层帧求值钩子
-
-    User->>Compile: torch.compile(model, mode="default")
-    Compile->>Wrapper: 创建 _TorchCompileInductorWrapper
-    Compile->>Optimize: 调用 optimize(backend=wrapper)
-    Optimize->>Context: 创建 OptimizeContext
-    Context->>EvalFrame: set_eval_frame(callback)
-    Note over EvalFrame: 注册 C 层钩子,<br/>拦截后续 Python 帧
-    EvalFrame-->>User: 返回编译后的 callable
-```
+{{< trace >}}
+title: "包装与首次调用的区别"
+actors: ["调用方", "包装函数", "Dynamo", "后端"]
+steps:
+  - {from: 0, to: 1, label: "torch.compile(f)", detail: "指定后端和是否要求整图。"}
+  - {from: 1, to: 0, label: "返回可调用对象", detail: "此时还没有示例输入。"}
+  - {from: 0, to: 1, label: "传入张量 x", detail: "开始执行包装过的函数。"}
+  - {from: 1, to: 2, label: "检查 Python 帧", detail: "没有可用结果时，尝试捕获。"}
+  - {from: 2, to: 3, label: "交付可捕获的图", detail: "本例中显式中断划分了前后两段。"}
+{{< /trace >}}
 
 ### 4.3 三种使用方式
 
@@ -187,21 +168,12 @@ compiled_ma = torch.compile(model, mode="max-autotune")
 
 ### 5.3 模式选择决策流程
 
-```mermaid
-flowchart TD
-    A["开始选择编译模式"] --> B{"是否需要极致性能?"}
-    B -->|"否"| C{"是否有小 batch\n频繁调用?"}
-    B -->|"是"| D{"是否接受\nCUDA Graphs?"}
-    C -->|"否"| E["mode='default'"]
-    C -->|"是"| F["mode='reduce-overhead'"]
-    D -->|"是"| G["mode='max-autotune'"]
-    D -->|"否"| H["mode='max-autotune-no-cudagraphs'"]
-
-    style E fill:#e8f5e9,stroke:#4caf50
-    style F fill:#e3f2fd,stroke:#2196f3
-    style G fill:#fce4ec,stroke:#e91e63
-    style H fill:#fff3e0,stroke:#ff9800
-```
+| 要验证的假设 | 比较设置 | 同时记录 |
+| --- | --- | --- |
+| 基准 | default 与 eager | 首次耗时和热态时间 |
+| 重复小批量调用开销大 | reduce-overhead 与 default | 设备、图捕获条件、显存 |
+| 编译预算允许尝试更多实现 | max-autotune 与 default | 调优成本和重复次数 |
+| 需要避免 CUDA Graphs | max-autotune-no-cudagraphs | 适用设备及稳态延迟 |
 
 ### 5.4 后端（backend）概览
 
@@ -226,24 +198,12 @@ TorchDynamo 尝试将用户函数中的 PyTorch 操作捕获为一张完整的 F
 
 {{< trace >}}
 title: "一次 graph break 分割张量计算"
-actors: ["Python", "Dynamo", "第一张图", "第二张图"]
+actors: ["调用方", "图一", "Python 边界", "图二"]
 steps:
-  - from: 0
-    to: 1
-    label: "遇到张量操作"
-    detail: "开始计算 a=x.sin()，Dynamo 记录可捕获的前缀。"
-  - from: 1
-    to: 2
-    label: "结束第一个片段"
-    detail: "在 torch._dynamo.graph_break() 处结束当前捕获，片段包含 sin。"
-  - from: 2
-    to: 0
-    label: "回到 Python 边界"
-    detail: "默认 fullgraph=False 时，运行时可以越过这处显式中断。"
-  - from: 0
-    to: 3
-    label: "继续捕获"
-    detail: "中断后执行 b=a.cos()，后续计算可进入另一个 FX 图。"
+  - {from: 0, to: 1, label: "传入 x", detail: "此处只画默认允许分段时的执行顺序。"}
+  - {from: 1, to: 2, label: "a = sin(x)", detail: "第一段返回中间张量 a。"}
+  - {from: 2, to: 3, label: "继续传入 a", detail: "程序越过显式中断后进入下一段。"}
+  - {from: 3, to: 0, label: "返回 cos(a)", detail: "两段共同完成一次函数调用。"}
 {{< /trace >}}
 
 ### 6.2 常见 Graph Break 原因
@@ -281,7 +241,9 @@ def my_function(x):
 
 在 `torch/_dynamo/eval_frame.py`，当 `nopython=True` 时会调用 `optimize_assert`：
 
-```python
+以下为函数内部的源码摘录，需要所在的调用上下文。
+
+```text
 if nopython and not config.debug_force_graph_break_on_leaf_return:
     return optimize_assert(
         backend,
@@ -309,25 +271,12 @@ def will_fail(x):
 
 ### 7.3 fullgraph 的价值
 
-```mermaid
-flowchart LR
-    subgraph nofull["fullgraph=False"]
-        A1["Graph 1"] --> B1["Eager"] --> C1["Graph 2"] --> D1["Eager"] --> E1["Graph 3"]
-    end
+| 开头同一个函数 | 遇到显式中断 | 结果 |
+| --- | --- | --- |
+| fullgraph=False | 结束当前捕获，允许分段 | 得到 cos(sin(x)) |
+| fullgraph=True | 无法满足整图要求 | 在中断位置报告错误 |
 
-    subgraph full["fullgraph=True"]
-        A2["完整 Graph"]
-    end
-
-    style nofull fill:#fff3e0,stroke:#ff9800
-    style full fill:#e8f5e9,stroke:#4caf50
-```
-
-`fullgraph=True` 的优势：
-
-- 后端编译器能看到完整的操作序列，做出更好的优化决策（算子融合、内存规划）
-- 避免图与 eager 之间频繁切换带来的开销
-- 在 `reduce-overhead` 模式下能更有效地利用 CUDA Graphs
+要求整图便于定位第一处无法捕获的语句。去掉显式中断后再试，才能比较同一计算在完整图里的行为。
 
 ---
 

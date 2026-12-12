@@ -4,8 +4,8 @@
   <text x="16" y="29" class="diagram-title" text-anchor="start">两个 token 到对方的专家计算</text>
   <text x="100" y="68" class="label" text-anchor="middle">GPU 0 · 专家 E0</text>
   <text x="364" y="68" class="label" text-anchor="middle">GPU 1 · 专家 E1</text>
-  <path d="M160 104 L305 104" class="edge"/>
-  <path d="M160 155 L305 155" class="edge"/>
+  <path d="M168 104 H298 l-8 -5 m8 5 l-8 5" class="edge"/>
+  <path d="M302 155 H169 l8 -5 m-8 5 l8 5" class="edge"/>
   <g data-frame="0">
     <title>原始输入</title>
     <desc>GPU 0 收到 token a，GPU 1 收到 token b。示例用 top-1 路由。</desc>
@@ -13,7 +13,7 @@
     <rect x="304" y="84" width="134" height="40" rx="5" class="stored"/><text x="371.0" y="109.0" class="label" text-anchor="middle">b</text>
     <text x="99" y="166" class="label" text-anchor="middle">入口</text>
     <text x="371" y="166" class="label" text-anchor="middle">入口</text>
-    <text x="235" y="215" class="number" text-anchor="middle">token 各有原始位置</text>
+    <text x="235" y="215" class="number" text-anchor="middle">原始位置 0 是 a，位置 1 是 b</text>
   </g>
   <g data-frame="1" display="none">
     <title>选定专家</title>
@@ -31,7 +31,7 @@
     <rect x="304" y="84" width="134" height="40" rx="5" class="fresh"/><text x="371.0" y="109.0" class="label" text-anchor="middle">a</text>
     <text x="99" y="166" class="label" text-anchor="middle">E0 输入</text>
     <text x="371" y="166" class="label" text-anchor="middle">E1 输入</text>
-    <text x="235" y="215" class="number" text-anchor="middle">dispatch：输入换卡</text>
+    <text x="235" y="215" class="number" text-anchor="middle">分发 · 输入换卡</text>
     <circle cx="305" cy="104" r="4" class="packet" data-dx="-118" data-dy="0"/>
     <circle cx="163" cy="155" r="4" class="packet" data-dx="118" data-dy="0"/>
   </g>
@@ -49,9 +49,9 @@
     <desc>逆向交换将 E1(a) 发还 a 的原始位置，将 E0(b) 发还 b 的原始位置。</desc>
     <rect x="32" y="84" width="134" height="40" rx="5" class="fresh"/><text x="99.0" y="109.0" class="label" text-anchor="middle">E1(a)</text>
     <rect x="304" y="84" width="134" height="40" rx="5" class="fresh"/><text x="371.0" y="109.0" class="label" text-anchor="middle">E0(b)</text>
-    <text x="99" y="166" class="label" text-anchor="middle">位置 a</text>
-    <text x="371" y="166" class="label" text-anchor="middle">位置 b</text>
-    <text x="235" y="215" class="number" text-anchor="middle">combine：写回原始 token</text>
+    <text x="99" y="166" class="label" text-anchor="middle">位置 0 · a</text>
+    <text x="371" y="166" class="label" text-anchor="middle">位置 1 · b</text>
+    <text x="235" y="215" class="number" text-anchor="middle">合并 · 恢复输入顺序</text>
     <circle cx="305" cy="104" r="4" class="packet" data-dx="-118" data-dy="0"/>
     <circle cx="163" cy="155" r="4" class="packet" data-dx="118" data-dy="0"/>
   </g>

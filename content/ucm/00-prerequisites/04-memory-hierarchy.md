@@ -1,405 +1,111 @@
 ---
 title: "GPU/CPU 内存层级与数据传输"
+description: "从 Host 命中和文件读取两条路径，推算回填时间，用两层时间轴与 CUDA 事件解释等待和重叠。"
 weight: 4
 ---
 
+把一个缓存块从文件读回后，模型还不能立刻使用它。以 `Cache|Posix` 为例，数据先进入主机内存，再复制到设备上为这次请求分配的目标块。**只有复制完成、计算流也满足相应依赖，本层才能读这个块。**
 
-> **前置要求**: [vLLM 架构概览](./03-vllm-architecture.md)
+## 同一份数据的两条回程
 
----
-
-## 概述
-
-留在设备内存的 KV 可以直接供注意力内核读取。将块移到主存或磁盘能腾出设备空间，再次命中时需要把它们搬回来。
-
----
-
-## 1. 内存层级金字塔
-
-### 1.1 层级结构
+Host 指主机内存，HBM 是这里存放设备 KV 的高带宽内存。假设同一条请求要拿回 A、B 两个分片（shard），主机上有 A 的副本，B 只在文件里。下图把两次读分开画，箭头沿数据方向。
 
 ```mermaid
-graph TB
-    subgraph pyramid["内存层级金字塔"]
-        L1["GPU 寄存器/L1 Cache<br/>最快 ~1ns | 最小 ~KB"]
-        L2["GPU L2 Cache<br/>快 ~10ns | 小 ~MB"]
-        HBM["GPU HBM (显存)<br/>中 ~300ns | 中 40-80GB"]
-        CPU["CPU DRAM (内存)<br/>慢 ~100ns | 大 100GB-TB"]
-        SSD["NVMe SSD<br/>很慢 ~10μs | 很大 TB级"]
-        NET["网络存储<br/>最慢 ~ms | 最大 PB级"]
-
-        L1 --> L2
-        L2 --> HBM
-        HBM --> CPU
-        CPU --> SSD
-        SSD --> NET
+flowchart TB
+    subgraph host["主机"]
+      A["A 已就绪"]
+      B["B 等待读入"]
     end
-    subgraph properties["特性"]
-        P1["越往上: 越快、越贵、越小"]
-        P2["越往下: 越慢、越便宜、越大"]
-    end
-```
-### 1.2 各层级参数对比
-| 存储层级 | 延迟 | 带宽 | 典型容量 | 每 GB 成本 |
-|----------|------|------|----------|------------|
-| GPU 寄存器 | ~1 ns | ~TB/s | ~KB | - |
-| GPU L1 Cache | ~5 ns | ~10 TB/s | ~128 KB | - |
-| GPU L2 Cache | ~30 ns | ~5 TB/s | ~50 MB | - |
-| GPU HBM | ~300 ns | ~2 TB/s | 40-80 GB | $$$ |
-| CPU DRAM | ~100 ns | ~200 GB/s | 100 GB - 1 TB | $$ |
-| NVMe SSD | ~10 μs | ~7 GB/s | 1-30 TB | $ |
-| 网络存储 | ~1 ms | ~10 GB/s | PB 级 | ¢ |
----
-## 2. GPU 显存（HBM）
-
-### 2.1 HBM 特性
-
-HBM (High Bandwidth Memory) 是现代 GPU 的主要内存：
-
-```mermaid
-graph TB
-    subgraph hbm["GPU HBM 特性"]
-        subgraph advantages["优势"]
-            A1["高带宽<br/>A100: 2 TB/s<br/>H100: 3.35 TB/s"]
-            A2["低延迟<br/>~300ns"]
-            A3["直接访问<br/>GPU 计算单元直接访问"]
-        end
-
-        subgraph limitations["限制"]
-            L1["容量有限<br/>40-80 GB"]
-            L2["成本高<br/>占 GPU 成本大比例"]
-            L3["独占<br/>每块 GPU 独立"]
-        end
-    end
+    F["POSIX 文件"] -->|"读 B"| B
+    A -->|"复制 A"| D0["设备槽 0"]
+    B -->|"就绪后复制 B"| D1["设备槽 1"]
+    D0 -->|"可读"| L["模型本层"]
+    D1 -->|"可读"| L
 ```
 
-### 2.2 HBM 使用分配
+若直接命中引擎的设备前缀缓存，连这两次主机到设备的复制也可以省掉。相反，外部查询返回“存在”只能说明找到了可用副本。要判断实际走了哪条路，应核对[加载字节和后端分片数](../05-shared-infrastructure/02-metrics-observability.md)。
 
-以 A100 80GB 为例：
+### 主机和设备之间经过什么
 
-```mermaid
-pie title "A100 80GB HBM 使用分配（Llama-70B 示例）"
-    "模型权重" : 35
-    "KV Cache" : 30
-    "激活值" : 10
-    "CUDA 运行时" : 3
-    "预留/碎片" : 2
-```
+| 路径 | 先确认什么 | 可观察的成本 |
+|---|---|---|
+| 文件到主机 | 文件系统、挂载点、页缓存、I/O 引擎 | 排队、打开文件、读取和等待 |
+| 主机到设备（H2D） | 内存是否固定、目标地址、PCIe 拓扑 | 暂存、总线传输和同步 |
+| 设备到主机（D2H） | 计算是否已写完源块 | 等依赖、复制、写入后端 |
+| 设备到设备 | 两端能否直达、实际链路与方向 | 例如经 PCIe 或 NVLink 的传输与完成通知 |
 
-**关键洞察**: KV Cache 占用了大量显存，是优化的重点目标。
+在 CUDA 路径中，可分页内存参与传输时可能经过临时固定缓冲。固定内存（pinned memory）能让设备直接访问稳定的主机页，但占用的页无法随意换出。所谓“零拷贝”要指明省掉了哪段中转。省去一次主机内复制时，数据仍可能跨总线。平台说明见 [CUDA 内存与异步执行](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#asynchronous-concurrent-execution)。
 
----
-## 3. CPU 内存与 Pinned Memory
-### 3.1 普通内存 vs Pinned Memory
-```mermaid
-graph TB
-    subgraph normal["普通内存（Pageable）"]
-        N1["可以被操作系统换出"]
-        N2["GPU 传输需要额外复制"]
-        N3["传输路径长"]
-    end
-    subgraph pinned["Pinned Memory（固定内存）"]
-        P1["锁定在物理内存"]
-        P2["DMA 直接访问"]
-        P3["传输速度更快"]
-    end
-    subgraph comparison["传输对比"]
-        C1["普通内存 → GPU<br/>CPU→临时缓冲→GPU<br/>~10 GB/s"]
-        C2["Pinned Memory → GPU<br/>CPU→GPU 直接DMA<br/>~25 GB/s"]
-    end
+## 把容量换成时间
 
-    normal --> C1
-    pinned --> C2
-```
+假设设备容量为 80 GiB，权重分片占 35 GiB，工作区、运行时与预留共 15 GiB，那么还剩 30 GiB。按[每个位置 512 KiB](./02-kv-cache-fundamentals.md)且所有层都在这张卡上计算，忽略对齐时能容纳 61,440 个位置。这里是给定预算的算术示例，实际可用量应从引擎初始化记录核对。
 
-### 3.2 UCM 的 Pinned Memory 使用
+若要读回其中 128 个位置，数据量就是 64 MiB。假设这段路径的有效带宽为 16 GiB/s，仅搬运这些字节就要约 3.9 ms。比较两条路径时，要固定数据量、方向、并发和传输端点。链路的峰值与双向总带宽不能直接代替一次读取的有效带宽。
 
-UCM 使用 Pinned Memory 缓冲池加速数据传输：
+## 异步提交能省下多少等待
 
-```python
-# UCM Pinned Memory 缓冲池示意
-class PinnedMemoryPool:
-    def __init__(self, buffer_count=1024, buffer_size=4096):
-        # 预分配固定数量的 Pinned Memory 缓冲区
-        self.buffers = [
-            torch.empty(buffer_size, dtype=torch.uint8, pin_memory=True)
-            for _ in range(buffer_count)
-        ]
-
-    def get_buffer(self):
-        # 从池中获取可用缓冲区
-        return self.free_buffers.pop()
-
-    def return_buffer(self, buffer):
-        # 归还缓冲区到池
-        self.free_buffers.append(buffer)
-```
----
-## 4. 数据传输路径
-
-### 4.1 PCIe 传输
-
-CPU 和 GPU 之间通过 PCIe 总线传输数据：
-
-{{< trace >}}
-title: "主机上一个 KV 块怎样到达 GPU"
-actors: ["主机缓冲", "复制流", "PCIe", "设备块"]
-steps:
-  - from: 0
-    to: 1
-    label: "提交 H2D"
-    detail: "源缓冲中已有完整 KV，目标地址属于已分配的设备块。"
-  - from: 1
-    to: 2
-    label: "开始复制"
-    detail: "设备运行时按复制流的依赖发起传输。"
-  - from: 2
-    to: 3
-    label: "到达设备"
-    detail: "数据经过本机 PCIe 路径写入目标范围。"
-  - from: 3
-    to: 3
-    label: "等待完成"
-    detail: "模型使用这个块以前等待对应事件，源缓冲也有自己的复用时机。"
-{{< /trace >}}
-
-### 4.2 NVLink（多 GPU）
-
-NVLink 提供 GPU 之间的高速直连：
-
-```mermaid
-graph TB
-    subgraph nvlink["NVLink 连接"]
-        GPU1["GPU 0"] <--> |"NVLink<br/>600 GB/s"| GPU2["GPU 1"]
-        GPU2 <--> |"NVLink"| GPU3["GPU 2"]
-        GPU3 <--> |"NVLink"| GPU4["GPU 3"]
-        GPU4 <--> |"NVLink"| GPU1
-    end
-
-    subgraph pcie["对比 PCIe"]
-        P["PCIe Gen4<br/>32 GB/s"]
-    end
-```
-
-### 4.3 传输带宽对比
-
-| 传输路径 | 带宽 | 延迟 |
-|----------|------|------|
-| GPU 内部 (HBM) | ~2000 GB/s | ~300 ns |
-| GPU-GPU (NVLink) | ~600 GB/s | ~1 μs |
-| GPU-CPU (PCIe 4.0) | ~32 GB/s | ~10 μs |
-| CPU-SSD (NVMe) | ~7 GB/s | ~10 μs |
-| CPU-Network | ~10 GB/s | ~1 ms |
-
----
-## 5. 异步传输与重叠
-### 5.1 同步 vs 异步传输
-{{< trace >}}
-title: "异步复制期间主线程在做什么"
-actors: ["主线程", "复制流", "目标缓冲", "模型"]
-steps:
-  - from: 0
-    to: 1
-    label: "提交复制"
-    detail: "主线程把指定源与目的范围交给复制流。"
-  - from: 0
-    to: 0
-    label: "准备下一步"
-    detail: "异步提交返回后，主线程可以先做与目的数据无关的工作。"
-  - from: 1
-    to: 2
-    label: "完成写入"
-    detail: "复制流完成本次传输并到达相应的事件。"
-  - from: 2
-    to: 3
-    label: "消费数据"
-    detail: "模型等待这个依赖满足后再读目的缓冲。"
-{{< /trace >}}
-
-### 5.2 计算与传输重叠
-
-假设两层使用独立的目标缓冲区，设备允许复制与计算同时进行。
+主线程提交后可以继续安排不依赖这份数据的工作。提交返回只说明工作已排入执行流。下面假设两层有独立目标缓冲，复制和计算确实可以并行。每次复制用两个时隙，每层计算用一个时隙。
 
 {{< timeline >}}
-title: 复制下一层的 KV 时，计算流可以做什么
-unit: 时隙
-ticks: [0, 1, 2, 3, 4, 5]
+title: "相同的两层，串行六格与重叠五格"
+unit: "时隙"
+ticks: [0, 1, 2, 3, 4, 5, 6]
 tracks:
-  - name: 复制流
-    bars: [[0, 2, "读 L0"], [2, 4, "读 L1"]]
-  - name: 计算流
-    bars: [[2, 3, "算 L0"], [4, 5, "算 L1"]]
+  - name: "串行"
+    bars: [[0, 2, "读 0"], [2, 3, "算 0"], [3, 5, "读 1"], [5, 6, "算 1"]]
+  - name: "复制流"
+    bars: [[0, 2, "读 0"], [2, 4, "读 1"]]
+  - name: "计算流"
+    bars: [[2, 3, "算 0"], [4, 5, "算 1"]]
 steps:
   - at: 0
-    title: 读取 L0
-    detail: 示意中每层传输用两个时隙，计算用一个时隙。
+    title: "提交读取"
+    detail: "计算还没有输入。此时提前消费目标缓冲会读到未完成的数据。"
   - at: 2
-    title: 两条流开始重叠
-    detail: L0 已经就绪。复制流读 L1 的同时，计算流使用 L0。
+    title: "第一层可用"
+    detail: "算第 0 层的同时，复制流把第 1 层的数据放进另一块缓冲。"
   - at: 3
-    title: 计算流等待 L1
-    detail: L0 算完了，但 L1 还没到。空白的一格就是这次没有盖住的传输时间。
+    title: "等一个时隙"
+    detail: "计算已经追上复制。第 1 层还差一格才可用。"
   - at: 5
-    title: 两层完成
-    detail: 串行需要六个时隙，这个排程用了五个。缩短的是重叠的那一个时隙。
+    title: "重叠路径先结束"
+    detail: "两次复制都要做，但第 1 层读取的前半段与第 0 层计算重叠了。"
+  - at: 6
+    title: "串行路径结束"
+    detail: "两条路径做相同的工作。首层先读、末层再算，这两段不会消失。"
 {{< /timeline >}}
-### 5.3 CUDA Streams
-下面的单层代码先把依赖关系写清楚。要得到图中的重叠，需要在算 L0 时就提交 L1 的读取，并为两层分别记录就绪事件。
+
+### 用 CUDA 事件标出可读点
+
+下面的 PyTorch 示例使用两个固定内存张量模拟逐层输入。预先分配设备目标，先提交两次复制，再让计算流分别等各自的事件。主机保留输入和输出，直到最后一次计算完成。运行需要可用的 CUDA 设备。
+
 ```python
-class AsyncTransfer:
-    def __init__(self):
-        self.compute_stream = torch.cuda.Stream()
-        self.transfer_stream = torch.cuda.Stream()
-    def overlapped_execution(self, kv_data, compute_fn):
-        # 在 transfer stream 上异步加载
-        with torch.cuda.stream(self.transfer_stream):
-            kv_gpu = kv_data.to('cuda', non_blocking=True)
+import torch
 
-        # 在 compute stream 上执行计算
-        with torch.cuda.stream(self.compute_stream):
-            # 等待传输完成
-            self.compute_stream.wait_stream(self.transfer_stream)
-            result = compute_fn(kv_gpu)
+host = [torch.full((1024,), x, pin_memory=True) for x in (1.0, 2.0)]
+device = [torch.empty_like(x, device="cuda") for x in host]
+copies = torch.cuda.Stream()
+copies.wait_stream(torch.cuda.current_stream())
+ready = []
+with torch.cuda.stream(copies):
+    for src, dst in zip(host, device):
+        dst.copy_(src, non_blocking=True)
+        ready.append(copies.record_event())
 
-        return result
-```
----
-## 6. UCM 多级存储架构
-
-### 6.1 存储层级设计
-
-UCM 利用多级存储层级优化 KV Cache 管理：
-
-```mermaid
-graph TB
-    subgraph ucm["UCM 多级存储"]
-        subgraph l1["L1 - GPU HBM"]
-            H1["热点 KV Cache<br/>最常访问的 Block"]
-        end
-
-        subgraph l2["L2 - CPU Pinned Memory"]
-            H2["温数据<br/>Cache Store 缓存"]
-        end
-
-        subgraph l3["L3 - 本地存储"]
-            H3["持久化 KV<br/>POSIX Store"]
-        end
-
-        subgraph l4["L4 - 分布式存储"]
-            H4["共享 KV<br/>NFS/DS3FS/Mooncake"]
-        end
-
-        l1 --> |"淘汰"| l2
-        l2 --> |"淘汰"| l3
-        l3 --> |"归档"| l4
-
-        l4 --> |"预取"| l3
-        l3 --> |"加载"| l2
-        l2 --> |"热身"| l1
-    end
+results = []
+for dst, event in zip(device, ready):
+    torch.cuda.current_stream().wait_event(event)
+    results.append(dst.sum())
+print(torch.stack(results).cpu().tolist())  # [1024.0, 2048.0]
 ```
 
-### 6.2 Pipeline Store 组合
+这个小例验证的是依赖关系。数据很小，不能用它证明发生了图中的时间重叠。要验证重叠，需要在设备时间线上看到第二次复制与第一次计算的执行区间相交。若改为在第一次计算前等整个复制流，便会连第二次复制一起等完。
 
-UCM 支持灵活的存储层级组合：
+## 对照 UCM 的配置与实现
 
-```
-配置示例:
+`store_pipeline` 由 [v0.9.1 的注册表](https://github.com/ModelEngine-Group/unified-cache-management/blob/c871308c0fed022dc8f5e840705777e5fcf0482d/ucm/store/pipeline/connector.py#L413-L429) 按完整名称查找。下面的拼写可直接在该表中找到。
 
-1. Cache|Posix - 本地高速缓存
-   HBM ↔ Pinned Memory Cache ↔ 本地 SSD
+- `Cache|Posix` 可使用本地文件目录。若换成共享挂载，组合名不变，但还要验证两台机器是否访问同一份数据。
+- `Cache|Ds3fs` 是另一个注册名。后端库、连接参数和访问权限仍要另外配置。
 
-2. Cache|Posix - POSIX 后端也可使用各节点的共享挂载点
-   HBM ↔ Pinned Memory Cache ↔ NFS 共享存储
-
-3. Cache|DS3FS - 云存储缓存
-   HBM ↔ Pinned Memory Cache ↔ S3 对象存储
-```
-
----
-## 7. 传输优化技术
-### 7.1 批量传输
-将多个小传输合并为大传输：
-{{< stateboard >}}
-title: "四次小传输怎样共用一次提交"
-rows: ["块", "独立提交", "批量提交"]
-steps:
-  - title: "四份数据"
-    detail: "本例 A 到 D 各有一份地址和长度描述。"
-    cells:
-      - ["A", "B", "C", "D"]
-      - ["·", "·", "·", "·"]
-      - ["·", "·", "·", "·"]
-    focus: [[0, 0], [0, 1], [0, 2], [0, 3]]
-  - title: "独立提交"
-    detail: "四次调用分别带一份描述，每次都有提交开销。"
-    cells:
-      - ["A", "B", "C", "D"]
-      - ["1", "2", "3", "4"]
-      - ["·", "·", "·", "·"]
-    focus: [[1, 0], [1, 1], [1, 2], [1, 3]]
-  - title: "统一提交"
-    detail: "批接口一次传入四份描述；每份数据的源与目的位置仍单独保留。"
-    cells:
-      - ["A", "B", "C", "D"]
-      - ["1", "2", "3", "4"]
-      - ["批1", "批1", "批1", "批1"]
-    focus: [[2, 0], [2, 1], [2, 2], [2, 3]]
-{{< /stateboard >}}
-### 7.2 预取（Prefetch）
-提前加载即将使用的数据：
-{{< trace >}}
-title: "预取怎样赶在模型前向之前"
-actors: ["调度器", "预取任务", "存储", "worker"]
-steps:
-  - from: 0
-    to: 1
-    label: "提交候选"
-    detail: "调度器预计后续计算会用到块 B，提前安排预取。"
-  - from: 1
-    to: 2
-    label: "请求 B"
-    detail: "存储开始读取 B，当前步继续使用已有数据。"
-  - from: 2
-    to: 3
-    label: "B 到缓冲"
-    detail: "worker 在之后的步骤获得可用数据或等待相应任务完成。"
-  - from: 3
-    to: 3
-    label: "使用 B"
-    detail: "若 B 在其层开始前已经就绪，预取覆盖了这次等待。"
-{{< /trace >}}
-### 7.3 零拷贝（Zero-Copy）
-减少不必要的数据复制：
-```mermaid
-graph TB
-    subgraph copy["有拷贝"]
-        S1["存储"] --> |"读取"| B1["缓冲区 1"]
-        B1 --> |"复制"| B2["缓冲区 2"]
-        B2 --> |"传输"| G1["GPU"]
-    end
-    subgraph zerocopy["零拷贝"]
-        S2["存储"] --> |"直接传输"| G2["GPU"]
-    end
-```
-
----
-
-## 8. 关键概念总结
-
-| 概念 | 说明 | UCM 应用 |
-|------|------|----------|
-| HBM | GPU 高带宽显存 | 热点 KV 存储 |
-| Pinned Memory | CPU 固定内存 | Cache Store 缓冲池 |
-| PCIe | CPU-GPU 传输总线 | 决定传输带宽上限 |
-| 异步传输 | 非阻塞数据传输 | 计算传输重叠 |
-| CUDA Streams | 异步操作管理 | 并行调度 |
-| 预取 | 提前加载数据 | Prefetch Engine |
-| 多级存储 | 分层存储架构 | Pipeline Store |
-
----
-
-## 延伸阅读
-
-- [CUDA Programming Guide - Memory](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#memory-hierarchy)
-- [Understanding GPU Memory](https://developer.nvidia.com/blog/understanding-tensor-core-performance-with-nsight-compute/)
+批提交也有类似的区别。传入 A、B、C、D 四份地址描述可以减少调用次数，但四块数据仍有各自的地址，字节数不会因此减少。下一步可看[共享缓冲如何决定谁发起下层读](../02-storage/04-cache-backend.md)和[复制前后的两个依赖](../05-shared-infrastructure/01-transport-layer.md)。

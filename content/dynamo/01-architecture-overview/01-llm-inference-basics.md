@@ -1,264 +1,56 @@
 ---
 title: "LLM 推理基础"
 weight: 1
+description: "从 90、110、135 毫秒的输出记录计算首 token 延迟和相邻间隔，再看预填充与解码。"
 ---
 
-一条生成请求先利用提示建立各层状态，再根据已知 token 逐步预测后续输出。下文以普通自回归注意力为例；跨 GPU 时，模型的缓存还要在相应设备上可见。[Dynamo 1.6.2 对 P/D 交接的说明](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/docs/fern/pages/developer-guide/knowledge-base/concepts/system-architecture/disaggregated-serving.md)
+从客户端发出一句话到读完前三个 token，时间可以分成两种。第一次等的是首 token 延迟（TTFT），之后每次等的是相邻 token 的间隔（ITL）。先用一条假想记录计算，再回到服务器解释它们为什么不同。
 
----
-
-## 1. Transformer 架构回顾
-
-现代大语言模型（LLM）几乎都基于 Transformer 架构构建。理解 Transformer 的工作原理是理解 LLM 推理优化的基础。
-
-### 1.1 Self-Attention 机制原理
-
-Transformer 的核心是 Self-Attention（自注意力）机制。对于输入序列 X，Self-Attention 通过三个线性变换生成 Query（Q）、Key（K）、Value（V）：
-
-```
-Q = X · W_Q
-K = X · W_K
-V = X · W_V
-```
-
-然后计算注意力分数：
-
-```
-Attention(Q, K, V) = softmax(Q · K^T / √d_k) · V
-```
-
-其中 d_k 是 Key 向量的维度，用于缩放防止点积过大。
-
-```mermaid
-graph LR
-    subgraph attention["Self-Attention 计算流程"]
-        X["输入 X"] --> WQ["W_Q"]
-        X --> WK["W_K"]
-        X --> WV["W_V"]
-        WQ --> Q["Query"]
-        WK --> K["Key"]
-        WV --> V["Value"]
-        Q --> MM1["Q · K^T"]
-        K --> MM1
-        MM1 --> Scale["÷ √d_k"]
-        Scale --> SM["Softmax"]
-        SM --> MM2["× V"]
-        V --> MM2
-        MM2 --> Out["输出"]
-    end
-```
-
-### 1.2 Multi-Head Attention
-
-实际应用中，Transformer 使用 Multi-Head Attention，将注意力计算分成多个"头"并行执行，每个头关注不同的特征子空间：
-
-```
-MultiHead(Q, K, V) = Concat(head_1, ..., head_h) · W_O
-
-其中 head_i = Attention(Q · W_Q^i, K · W_K^i, V · W_V^i)
-```
-
-```mermaid
-graph TB
-    subgraph mha["Multi-Head Attention"]
-        Input["输入"] --> H1["Head 1"]
-        Input --> H2["Head 2"]
-        Input --> H3["Head 3"]
-        Input --> Hn["Head N"]
-        H1 --> Concat["Concat"]
-        H2 --> Concat
-        H3 --> Concat
-        Hn --> Concat
-        Concat --> WO["W_O"]
-        WO --> Output["输出"]
-    end
-```
-
-### 1.3 Transformer Decoder Layer
-
-一个标准的 Transformer Decoder Layer 包含：
-
-1. **Masked Self-Attention**：处理当前位置与之前所有位置的关系
-2. **Feed-Forward Network (FFN)**：两层全连接网络，通常有较大的中间维度
-3. **Layer Normalization**：稳定训练
-4. **Residual Connection**：残差连接
-
-```mermaid
-graph TB
-    subgraph decoder["Transformer Decoder Layer"]
-        Input["输入"] --> LN1["Layer Norm"]
-        LN1 --> MSA["Masked Self-Attention"]
-        MSA --> Add1["+"]
-        Input --> Add1
-        Add1 --> LN2["Layer Norm"]
-        LN2 --> FFN["Feed-Forward Network"]
-        FFN --> Add2["+"]
-        Add1 --> Add2
-        Add2 --> Output["输出"]
-    end
-```
-
-### 1.4 参数规模与计算量
-
-对于一个 L 层、隐藏维度 d、注意力头数 h 的 Transformer 模型：
-
-- **参数量**：约 12 × L × d²（主要来自 Q/K/V 投影和 FFN）
-- **FLOPs**：对于序列长度 n，单次前向传播约 2 × n × 参数量
-
-| 模型 | 参数量 | 层数 | 隐藏维度 | 注意力头数 |
-|------|--------|------|----------|------------|
-| Llama-7B | 7B | 32 | 4096 | 32 |
-| Llama-70B | 70B | 80 | 8192 | 64 |
-| GPT-4 (估计) | ~1.7T | ~120 | ~12288 | ~96 |
-
----
-
-## 2. 自回归生成过程
-
-LLM 生成文本采用**自回归（Autoregressive）**方式：每次只生成一个 token，然后将其作为下一次生成的输入。这个过程分为两个明显不同的阶段：
-
-### 2.1 Prefill 阶段（Prompt Processing）
-
-- **输入**：用户的完整 prompt（可能数千个 token）
-- **计算**：一次性并行处理所有输入 token
-- **输出**：生成第一个输出 token + KV Cache
-- **特点**：计算密集型（Compute-bound）
-
-```mermaid
-sequenceDiagram
-    participant User as 用户
-    participant Model as 模型
-
-    Note over User,Model: Prefill 阶段
-    User->>Model: "What is the capital of France?"
-    Note right of Model: 并行处理所有 token
-    Note right of Model: 计算 Q, K, V
-    Note right of Model: 存储 K, V 到 Cache
-    Model->>User: "The" (第一个 token)
-```
-
-### 2.2 Decode 阶段（Token Generation）
-
-- **输入**：单个 token（上一步生成的）
-- **计算**：利用 KV Cache，只计算新 token 的 attention
-- **输出**：下一个 token
-- **特点**：内存带宽受限（Memory-bound）
-
-```mermaid
-sequenceDiagram
-    participant User as 用户
-    participant Model as 模型
-    participant KVCache as KV Cache
-
-    Note over User,Model: Decode 阶段（循环）
-
-    loop 直到生成结束符
-        Model->>KVCache: 读取历史 K, V
-        Note right of Model: 为当前位置计算 Q、K、V
-        Note right of Model: Attention 使用缓存的 K, V
-        Model->>KVCache: 追加新的 K, V
-        Model->>User: 输出 token
-    end
-```
-
----
-
-## 3. 两阶段的计算特性差异
-
-### 3.1 特性对比
-
-| 特性 | Prefill | Decode |
-|------|---------|--------|
-| Token 数量 | 多（整个 prompt） | 1（每次） |
-| 并行度 | 高 | 低 |
-| 常见瓶颈 | 长输入下可能受算力或 attention 实现限制 | 低并发可能受权重与 KV 读取带宽限制 |
-| 观察重点 | 提示长度、分块与每轮 token 数 | 活动请求数、读取的 KV 和每轮时间 |
-| 批处理影响 | 改变本轮 token 和数据复用 | 多条请求可共同摊薄权重读取，收益受带宽及并行限制 |
-
-### 3.2 计算特性图解
-
-```mermaid
-graph TB
-    subgraph prefill["Prefill 特性"]
-        P1["计算密集"] --> P2["高 GPU 利用率"]
-        P1 --> P3["并行度高"]
-        P3 --> P4["批处理收益线性"]
-    end
-
-    subgraph decode["Decode 特性"]
-        D1["内存带宽受限"] --> D2["低 GPU 利用率"]
-        D1 --> D3["需要批处理"]
-        D3 --> D4["批处理收益显著"]
-    end
-```
-
-### 3.3 KV Cache 的作用
-
-KV Cache 是 LLM 推理优化的关键：
-
-- **避免重复计算**：历史 token 的 K、V 只计算一次，后续直接复用
-- **内存换时间**：用额外的内存存储换取计算时间
-- **线性增长**：Cache 大小随序列长度线性增长
-
-```mermaid
-flowchart LR
-    subgraph kvcache["KV Cache 工作原理"]
-        T1["Token 1"] --> KV1["K1, V1"]
-        T2["Token 2"] --> KV2["K2, V2"]
-        T3["Token 3"] --> KV3["K3, V3"]
-
-        KV1 --> Cache["KV Cache"]
-        KV2 --> Cache
-        KV3 --> Cache
-
-        NewToken["新 Token"] --> Q["Query"]
-        Q --> Attn["Attention"]
-        Cache --> Attn
-        Attn --> Output["输出"]
-    end
-```
-
----
-
-## 4. 关键指标定义
-
-理解 LLM 推理性能需要关注以下指标：
-
-| 指标 | 全称 | 说明 |
-|------|------|------|
-| **TTFT** | Time To First Token | 从请求到第一个 token 的延迟 |
-| **ITL** | Inter-Token Latency | 相邻 token 之间的延迟 |
-| **Throughput** | 吞吐量 | tokens/s 或 requests/s |
-| **Latency** | 端到端延迟 | 完整请求的响应时间 |
-
-{{< trace >}}
-title: 从客户端时钟读 TTFT 与 ITL
-actors: ["客户端", "Frontend", "Worker"]
+{{< timeline >}}
+title: "从客户端时钟读 TTFT 与 ITL"
+unit: "毫秒"
+ticks: [0, 15, 90, 110, 135]
+tracks:
+  - name: "首项"
+    bars: [[0, 90, "TTFT = 90"]]
+  - name: "间隔"
+    bars: [[90, 110, "20"], [110, 135, "25"]]
 steps:
-  - from: 0
-    to: 1
-    label: "0 ms · 发出"
-    detail: "请求开始计时。"
-  - from: 1
-    to: 2
-    label: "15 ms · 分发"
-    detail: "Frontend 已选中模型 worker，服务端继续预填充。"
-  - from: 2
-    to: 0
-    label: "90 ms · 首个 token"
-    detail: "结果经前端发回客户端。TTFT 从 0 ms 算起，为 90 ms。"
-  - from: 2
-    to: 0
-    label: "110 ms · 第二个"
-    detail: "这一段 ITL 为 20 ms。"
-  - from: 2
-    to: 0
-    label: "135 ms · 第三个"
-    detail: "第二段 ITL 为 25 ms；三次输出只有两个相邻间隔。"
-{{< /trace >}}
+  - title: "开始计时"
+    detail: "客户端提交提示。这里假设每个可见增量恰好对应一个输出 token。"
+    at: 0
+  - title: "前端选择实例"
+    detail: "假设已将服务端记录校准到同一时钟，前 15 ms 花在到达和分发。"
+    at: 15
+  - title: "第一个 token"
+    detail: "执行端的结果经前端回到客户端，合计等待 90 ms。"
+    at: 90
+  - title: "第二个 token"
+    detail: "从 90 到 110 ms，第一次间隔为 20 ms。"
+    at: 110
+  - title: "第三个 token"
+    detail: "从 110 到 135 ms，第二次间隔为 25 ms。"
+    at: 135
+{{< /timeline >}}
 
----
+三次输出只有两个相邻间隔，平均值为 22.5 ms。135 ms 是第三项到达的时间。如果连接还会发送用量与结束事件，完整请求时延还要继续计。如果一次网络事件含多个 token，仅靠事件时间无法还原每个 token 的到达时刻。参见[流式响应处理](/dynamo/07-http-api-layer/04-streaming-response/)。
 
-## 下一篇
+## 前 90 ms 在做什么
 
-继续阅读 [02-行业痛点与解决方案](02-industry-challenges.md)，了解传统推理框架的问题以及业界的解决思路。
+前端接收消息、准备模型输入并选择 worker。worker 内部仍可能排队。以普通自回归生成、没有前缀命中为例，引擎先用提示的各个输入位置建立每层的 KV Cache，再用末位输出预测第一个 token。这个阶段叫预填充（prefill）。长提示也可以分成多轮处理。
+
+## 下一步为什么不用把提示再算一遍
+
+在一层因果自注意力里，当前位置的查询 Q 与可见位置的键 K 计算分数，归一化后加权汇总值 V。假设提示有 A、B 两个位置，第一次得到 C。表格中的每一行表示一次查询，列表示可以读取的键和值。
+
+| 查询位置 | A | B | C |
+|---|---|---|---|
+| 预填充 A | 当轮 | 屏蔽 | 屏蔽 |
+| 预填充 B | 当轮 | 当轮 | 屏蔽 |
+| 下一轮输入 C | 复用 | 复用 | 新增 |
+
+两行预填充可以并行处理，A 仍然不能看后续位置。C 成为下一轮输入时，Q 只需要和这一层已有的 A、B 以及新来的 C 交互。层内还有残差连接、归一化和前馈网络等计算，历史 K、V 则由缓存保留。多个注意力头可以共享 KV 头，具体容量见[按层核算](/dynamo/04-kv-cache-system/01-transformer-kv-cache/)。
+
+## 指标变化能告诉我们什么
+
+如果 TTFT 很高但随后很稳定，优先对齐分发、排队、预填充与首项写回。若长提示到达时其他请求的 ITL 变大，要看引擎是否把它们放进同一轮、是否有可用 KV 空间。小批量解码可能受权重和 KV 读取带宽限制，增加并发也可能让请求多排队。下一篇用[十轮对话](/dynamo/01-architecture-overview/02-industry-challenges/)比较重复工作量，再看[一次请求经过的组件](/dynamo/01-architecture-overview/04-system-architecture/)。

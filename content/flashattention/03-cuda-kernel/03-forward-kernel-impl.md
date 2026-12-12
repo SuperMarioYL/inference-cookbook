@@ -1,7 +1,11 @@
 ---
 title: "前向内核实现解析"
+description: "把 Hopper 前向中的 K 与 V 管线对齐，区分矩阵乘发射、等待、读取和释放。"
 weight: 3
 ---
+
+固定一个 Q 行块，用 j 表示第几次消费 KV。下面重点跟踪一个开启组内重叠的变体。当前 QK 可以与上一对数据的 PV 交错，因为二者使用不同的累加器。从[启动与缓冲布局](/flashattention/03-cuda-kernel/02-kernel-architecture-sm90/)回到这里时，请先确认变体开关。
+下文的代码段摘自或简化自 [Hopper 前向主循环](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp)。阅读时按符号名查找对应分支。
 
 ## 目录
 
@@ -141,14 +145,14 @@ for (; n_block >= n_block_min; --n_block) {
 
 **IntraWGOverlap 的加载序列**：
 
-```
-时间     K Pipeline        V Pipeline
-  0    load K[n-1] → s[0]
-  1    load K[n-2] → s[1]  load V[n-1] → s[0]    ← V 滞后一步
-  2    load K[n-3] → s[0]  load V[n-2] → s[1]
-  3    load K[n-4] → s[1]  load V[n-3] → s[0]
-  ...
-```
+| 逻辑轮次 | K 管线 | V 管线 |
+| --- | --- | --- |
+| 0 | K[n−1] → 槽 0 | 暂未发起 |
+| 1 | K[n−2] → 槽 1 | V[n−1] → 槽 0 |
+| 2 | K[n−3] → 槽 0 | V[n−2] → 槽 1 |
+| 3 | K[n−4] → 槽 1 | V[n−3] → 槽 0 |
+
+这里把首个访问的列块 n−1 记为 j=0。K 与 V 分别拥有独立槽，覆盖前都需要对应消费者归还。
 
 V 的加载比 K 延迟一个迭代，因为 Consumer 会先用 K 计算 QK^T（Score），然后才需要 V 计算 PV。这个延迟允许 Producer 提前加载下一个 K。
 
@@ -295,14 +299,10 @@ CUTLASS_DEVICE bool mma(
 
 当 `MmaPV_is_RS = true` 时，P 矩阵直接从寄存器参与 PV GEMM，跳过写入共享内存的步骤：
 
-```
-MmaPV_is_RS = false（标准模式）:
-  Score(reg) → convert FP16 → write smem → PV GEMM(smem × smem)
-
-MmaPV_is_RS = true（RS 模式）:
-  Score(reg) → convert FP16 → PV GEMM(reg × smem)
-  ↑ 跳过 smem 写入，减少延迟和带宽
-```
+| 表示 | 权重 P 从哪里出发 | PV 读取什么 |
+| --- | --- | --- |
+| 共享内存中转 | 寄存器转换后写共享内存并同步 | 共享内存里的 P 与 V |
+| RS 变体 | 转换后留在寄存器，省去 P 的共享区写回和再读 | 寄存器里的 P 与共享内存里的 V |
 
 RS 模式需要更多寄存器来保持 P 在寄存器中，但在寄存器预算允许时能提升性能。
 
@@ -314,24 +314,25 @@ RS 模式需要更多寄存器来保持 P 在寄存器中，但在寄存器预�
 
 IntraWGOverlap 是 Flash Attention SM90 的关键性能优化。它利用 GMMA 的异步特性，将不同迭代的计算重叠：
 
-```mermaid
-graph LR
-    subgraph standard["标准模式（无重叠）"]
-        direction LR
-        A1["QK_j"] --> A2["Softmax_j"] --> A3["PV_j"]
-        A3 --> A4["QK_{j+1}"] --> A5["Softmax_{j+1}"] --> A6["PV_{j+1}"]
-    end
-
-    subgraph overlap["IntraWGOverlap 模式"]
-        direction LR
-        B1["QK_j"] --> B2["Softmax_j"]
-        B2 --> B3["PV_j 发射"]
-        B3 --> B4["QK_{j+1} 发射"]
-        B4 --> B5["wait PV_j"]
-        B5 --> B6["rescale_o + Softmax_{j+1}"]
-        B6 --> B7["PV_{j+1} 发射"]
-    end
-```
+{{< timeline >}}
+title: "发射下一次 QK 时，上一份 P 已经就绪"
+unit: 阶段
+ticks: [0, 1, 2, 3, 4, 5, 6]
+tracks:
+  - name: "串行"
+    bars: [[0, 3, "PV j"], [3, 5, "QK j+1"], [5, 6, "归一化"]]
+  - name: "QK"
+    bars: [[0, 2, "QK j+1"]]
+  - name: "PV"
+    bars: [[1, 4, "PV j"]]
+  - name: "行操作"
+    bars: [[2, 4, "新权重"], [4, 6, "更新 O"]]
+steps:
+  - {at: 1, title: "发射", detail: "示意分支先发射下一块 QK，再发射已经有 P 的 PV。"}
+  - {at: 2, title: "等分数", detail: "QK 的结果可读时，PV 可能仍在执行。"}
+  - {at: 4, title: "等输出", detail: "更新同一输出累加器之前，必须等先前的 PV 写完。"}
+  - {at: 6, title: "继续迭代", detail: "横轴表示逻辑关系，无法据此计算加速比。"}
+{{< /timeline >}}
 
 ### 3.2 fwd_step 的重叠实现
 
@@ -406,15 +407,12 @@ IntraWGOverlap 的关键在于：
 
 IntraWGOverlap 模式下，K 和 V 使用不同阶段的 Pipeline：
 
-```
-迭代 j:
-  K Pipeline: read stage s   → QK GEMM
-  V Pipeline: read stage s-1 → PV GEMM（使用上一轮的 P）
+| 计算轮 | 本轮 QK | 同轮发射的 PV |
+| --- | --- | --- |
+| j | 读 K 的槽 s | 读上一份 P 和 V 的上一槽 |
+| j+1 | 读 K 的下一槽 | 读 Pⱼ 和 V 的槽 s |
 
-迭代 j+1:
-  K Pipeline: read stage s+1 → QK GEMM
-  V Pipeline: read stage s   → PV GEMM
-```
+槽下标按缓冲深度回绕。相同数字只表示各自管线内的索引。
 
 这要求 Producer 端也做对应的交错加载（V 滞后于 K 一个迭代），如第 1.4 节所述。
 
@@ -503,20 +501,11 @@ if constexpr (Is_local) {
 
 {{< trace >}}
 title: "一个 O tile 的写回路径"
-actors: ["累加寄存器", "共享内存", "全局内存"]
+actors: ["寄存器", "共享内存", "输出张量"]
 steps:
-  - from: 0
-    to: 0
-    label: "归一化并转换"
-    detail: "这一行的 KV 块已处理完，FP32 输出累加器按行归一化，再转换为目标 dtype。"
-  - from: 0
-    to: 1
-    label: "重排输出"
-    detail: "使用共享内存写回的路径把线程各自持有的片段排成设备写出所需布局。"
-  - from: 1
-    to: 2
-    label: "提交写回"
-    detail: "满足共享内存同步和写出约束后，该 tile 填入全局输出张量的对应范围。"
+  - {from: 0, to: 0, label: "FP32 累计值归一化", detail: "按行除以归一化因子，再转换为输出类型。"}
+  - {from: 0, to: 1, label: "按目标行列重排", detail: "例如线程片段分别持有第 0 列和第 1 列，写回布局将同一行的两列放在一起。"}
+  - {from: 1, to: 2, label: "写回指定行", detail: "本例经共享内存中转，满足同步条件后把这一块填入 O。"}
 {{< /trace >}}
 
 ### 5.2 R2S — 寄存器到共享内存
@@ -646,13 +635,23 @@ if constexpr (Split) {
 
 FP8 场景下 V 通常以行主序存储，但 PV GEMM 需要列主序。Flash Attention 在 Producer 端完成转置：
 
-```
-Producer:
-  1. TMA Load V → smem_vt (行主序)     // 通过 pipeline_vt
-  2. LDSM (smem_vt → register)          // 读取
-  3. STSM (register → smem_v, 转置)     // 转置写回
-  4. Signal pipeline_v                  // 通知 Consumer 列主序 V 就绪
-```
+{{< stateboard >}}
+title: "示例 V 的同一组元素如何换布局"
+rows: ["阶段", "第 1 对", "第 2 对"]
+steps:
+  - title: "读行"
+    detail: "用四个位置名说明重排，a、b 原来属于同一行。"
+    cells: [["smem_vt"], ["a b"], ["c d"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "经寄存器中转"
+    detail: "读取片段，准备按列放回，不改变元素数值。"
+    cells: [["寄存器"], ["a c"], ["b d"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "写出并通知"
+    detail: "写入 smem_v 后再通知消费者。此图简化了具体线程映射。"
+    cells: [["smem_v"], ["a c"], ["b d"]]
+    focus: [[0, 0]]
+{{< /stateboard >}}
 
 ```cpp
 // Producer 端的 V 转置
@@ -716,64 +715,18 @@ flash::Softmax<..., /*Max_offset=*/!Is_FP8 ? 0 : 8> softmax(softmax_scale_log2);
 ### 7.2 数据流总览
 
 ```mermaid
-graph TB
-    subgraph hbm["HBM（全局显存）"]
-        Q_HBM["Q"]
-        K_HBM["K"]
-        V_HBM["V"]
-        O_HBM["O"]
-        LSE_HBM["LSE"]
-    end
-
-    subgraph smem["共享内存（SRAM）"]
-        Q_SMEM["smem_q"]
-        K_SMEM["smem_k[stage]"]
-        V_SMEM["smem_v[stage]"]
-        O_SMEM["smem_o"]
-        P_SMEM["smem_p（可选）"]
-    end
-
-    subgraph reg["寄存器"]
-        S_REG["tSrS - Score"]
-        P_REG["tOrP - P (MmaPV_is_RS)"]
-        O_REG["tOrO - Output"]
-        SOFT_REG["Softmax 状态"]
-        LSE_REG["LSE"]
-    end
-
-    Q_HBM -->|"TMA / cp.async"| Q_SMEM
-    K_HBM -->|"TMA Pipeline"| K_SMEM
-    V_HBM -->|"TMA Pipeline"| V_SMEM
-
-    Q_SMEM -->|"GMMA A"| S_REG
-    K_SMEM -->|"GMMA B"| S_REG
-    S_REG -->|"Softmax"| P_REG
-    P_REG -->|"写入"| P_SMEM
-    S_REG -->|"max/sum"| SOFT_REG
-    P_SMEM -->|"GMMA A"| O_REG
-    P_REG -->|"GMMA A (RS)"| O_REG
-    V_SMEM -->|"GMMA B"| O_REG
-    SOFT_REG --> LSE_REG
-
-    O_REG -->|"R2S"| O_SMEM
-    O_SMEM -->|"TMA Store / Direct"| O_HBM
-    LSE_REG -->|"直接写入"| LSE_HBM
+flowchart TD
+    K["共享区 Q、K"] --> S["寄存器中的 QK 分数"]
+    S --> P["掩码与未归一化权重"]
+    P --> V["与 V 做矩阵乘"]
+    V --> O["归一化并写回 O"]
+    P --> L["行最大值和指数和"]
+    L --> H["按需写出 LSE"]
 ```
 
-### 7.3 性能关键路径分析
+### 从依赖关系看等待
 
-| 操作 | 延迟 | 是否被隐藏 | 隐藏方式 |
-|------|------|-----------|---------|
-| TMA Load Q | ~400 cycles | 部分 | Barrier 等待前做初始化 |
-| TMA Load K | ~400 cycles | 是 | Pipeline 双缓冲 |
-| TMA Load V | ~400 cycles | 是 | Pipeline + IntraWGOverlap |
-| GMMA QK | ~100 cycles | 部分 | 异步发射，与 PV 重叠 |
-| Softmax | ~50 cycles | 否 | 依赖 QK 结果，无法隐藏 |
-| GMMA PV | ~100 cycles | 是 | 与下一个 QK 重叠 |
-| TMA Store O | ~400 cycles | 是 | Epilogue 与下一 tile 加载重叠 |
-
-理想的性能关键路径仅包含：**QK GEMM → Softmax → PV GEMM**（序列依赖），所有内存操作被计算完全隐藏。
-
+实际性能取决于哪次等待挡住后续工作。分析时区分等待 K 到齐、等待矩阵乘完成以及共享缓冲无法覆盖的时间，结合具体设备的执行记录解释，不能把各阶段理想延迟直接相加。
 ---
 
 ## 总结
@@ -782,7 +735,7 @@ graph TB
 
 | 模式 | 实现 | 效果 |
 |------|------|------|
-| **异步加载** | TMA 单线程发起 + Pipeline 多阶段 | 内存操作零 warp 开销 |
+| **异步加载** | TMA 单线程发起 + Pipeline 多阶段 | 由指定线程发起，异步搬运 |
 | **异步计算** | GMMA `wg_wait=-1` 发射 | 计算间重叠 |
 | **IntraWGOverlap** | PV 和 QK 交错发射 | 消除 GEMM 间空闲 |
 | **MmaPV_is_RS** | P 从寄存器直接参与 GMMA | 省去 smem 写/读 |

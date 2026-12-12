@@ -1,8 +1,10 @@
 ---
 title: "Boxing 和 Fallthrough"
+description: "先用算子掩码排除跳过的键，再区分直接传参和 IValue 栈的调用约定。"
 weight: 9
 ---
 
+以两个 CPU 张量相加为例，分发器先决定进入哪个实现，然后才按实现的调用约定传递参数。跳过某个键属于第一步，装箱属于第二步。可以先读[有效键怎样计算](/pytorch/03-core-modules/06-dispatch-key-system/)。
 Boxing 把参数放入统一的 `IValue` 栈，让一个通用入口能接收多种算子签名。Fallthrough 则允许分发过程跳过某个键，继续寻找下一个内核。
 
 ---
@@ -14,8 +16,6 @@ PyTorch 的分发器（Dispatcher）在设计上面临两个核心挑战：
 1. **调用约定的统一**：不同内核的签名千差万别（参数数量、类型各不相同），但分发器需要以统一的方式存储和调用它们。Boxing 机制通过 `IValue` 栈提供了类型擦除的调用路径，使得任意签名的内核可以通过统一接口调用。
 
 2. **分发链的灵活跳过**：并非所有 DispatchKey 对所有算子都有意义。例如 `ADInplaceOrView` 对纯 functional 算子没有任何工作要做。Fallthrough 机制允许算子在特定 DispatchKey 上"透传"，跳过该层直接进入下一层分发。
-
-
 
 ## 2. 前置知识
 
@@ -86,22 +86,12 @@ inline void KernelFunction::callBoxed(
 
 ```mermaid
 flowchart TD
-    A["KernelFunction::call()"] --> B{"unboxed_kernel_func_ != nullptr?"}
-    B -->|"Yes - 快速路径"| C["callUnboxedKernelFunction()"]
-    C --> D["直接函数指针调用"]
-    B -->|"No - 慢速路径"| E["BoxedKernelWrapper::call()"]
-    E --> F["boxArgs() - 参数 boxing"]
-    F --> G["boxed_kernel_func_.callBoxed()"]
-    G --> H["PopResult::call() - 结果 unboxing"]
-
-    A2["KernelFunction::callBoxed()"] --> G2["boxed_kernel_func_.callBoxed()"]
-    G2 --> I["直接操作 IValue 栈"]
-
-    style C fill:#d4edda,stroke:#28a745
-    style D fill:#d4edda,stroke:#28a745
-    style F fill:#fff3cd,stroke:#ffc107
-    style G fill:#fff3cd,stroke:#ffc107
-    style H fill:#fff3cd,stroke:#ffc107
+    A["已查到 KernelFunction"] --> B{"有适用的直接调用入口？"}
+    B -->|"有"| C["直接传入 a、b 和 alpha"]
+    B -->|"仅有 boxed 入口"| D["把实参转成 IValue 栈"]
+    D --> E["调用并从栈中取回结果"]
+    C --> F["返回张量"]
+    E --> F
 ```
 
 ### 3.5 何时使用 Boxed 调用
@@ -285,41 +275,11 @@ inline bool KernelFunction::isFallthrough() const {
 
 ### 5.5 KernelFunction 结构图
 
-```mermaid
-classDiagram
-    class KernelFunction {
-        -BoxedKernel boxed_kernel_func_
-        -void* unboxed_kernel_func_
-        -void* sym_unboxed_kernel_func_
-        +call(opHandle, dispatchKeySet, args...) Return
-        +callBoxed(opHandle, dispatchKeySet, stack)
-        +isValid() bool
-        +isValidUnboxed() bool
-        +isFallthrough() bool
-        +makeFromBoxedFunction()$ KernelFunction
-        +makeFromUnboxedFunction()$ KernelFunction
-        +makeFromUnboxedLambda()$ KernelFunction
-        +makeFallthrough()$ KernelFunction
-        +makeAmbiguousAutogradOther()$ KernelFunction
-    }
-
-    class BoxedKernel {
-        -intrusive_ptr~OperatorKernel~ functor_
-        -InternalBoxedKernelFunction* boxed_kernel_func_
-        +callBoxed(opHandle, dispatchKeySet, stack)
-        +isValid() bool
-        +isFallthrough() bool
-        +getFunctor() OperatorKernel*
-        +makeFallthrough()$ BoxedKernel
-    }
-
-    class BoxedKernelWrapper {
-        +call(boxed_kernel, opHandle, dispatchKeySet, args...)$ Return
-    }
-
-    KernelFunction *-- BoxedKernel : contains
-    KernelFunction ..> BoxedKernelWrapper : "unboxed->boxed bridge"
-```
+| 字段或入口 | 解决什么问题 |
+| --- | --- |
+| unboxed_kernel_func_ | 按已知 C++ 类型调用 |
+| boxed_kernel_func_ | 用统一的算子句柄和栈传递参数 |
+| 适配包装 | 调用方和已有实现的约定不同时转换实参和结果 |
 
 ## 6. Fallthrough 机制
 
@@ -398,28 +358,13 @@ void DispatchKeyExtractor::setOperatorHasFallthroughForKey(
 
 ```mermaid
 flowchart TD
-    A["Dispatcher::call(op, args)"] --> B["DispatchKeyExtractor::getDispatchKeySet()"]
-    B --> C["computeDispatchKeySet(ks, nonFallthroughKeys_)"]
-    C --> D["获取最高优先级 DispatchKey"]
-    D --> E{"该 key 对应的内核是 fallthrough?"}
-    E -->|"不是 fallthrough - 已被掩码过滤"| F["执行该内核"]
-    E -->|"注意 - fallthrough 的 key 已被掩码移除"| G["永远不会到达这里"]
-
-    subgraph example["示例 - ADInplaceOrView 对 torch.add 的处理"]
-        H["输入: ks = {CPU, AutogradCPU, ADInplaceOrView}"]
-        I["ADInplaceOrView 在 nonFallthroughKeys_ 中被移除"]
-        J["实际分发集合: {CPU, AutogradCPU}"]
-        K["最高优先级: AutogradCPU"]
-    end
-
-    C --> H
-    H --> I
-    I --> J
-    J --> K
-
-    style G fill:#f8d7da,stroke:#dc3545
-    style F fill:#d4edda,stroke:#28a745
+    A["示例候选 · CPU、AutogradCPU、ADInplaceOrView"] --> B["应用 add 的 nonFallthroughKeys 掩码"]
+    B --> C["过滤后 · CPU 与 AutogradCPU"]
+    C --> D["首先处理 AutogradCPU"]
+    D -->|"包装层重新分发"| E["CPU 加法"]
 ```
+
+图中只展示与例子有关的键。被过滤的层不会先被执行再判断是否跳过。
 
 ### 6.5 常见 Fallthrough 场景
 
@@ -671,3 +616,5 @@ TORCH_LIBRARY_IMPL(aten, CPU, m) {
 - **后续篇目**：
   - 06 - Autograd 分发层：如何与 boxing 机制配合完成自动微分
   - 07 - torch.compile 中的分发：FakeTensor 和 ProxyTorchDispatchMode 如何利用 boxed fallback
+
+[KernelFunction.h](https://github.com/pytorch/pytorch/blob/v2.15.0/aten/src/ATen/core/boxing/KernelFunction.h) 定义装箱与非装箱入口，掩码计算另查 DispatchKeyExtractor。

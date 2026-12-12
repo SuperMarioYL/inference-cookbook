@@ -1,5 +1,6 @@
 ---
 title: "FP8 支持"
+description: "用 2 的负 12 次方演示 E4M3 舍入，再追踪 Hopper 前向的缩放与寄存器布局。"
 weight: 4
 ---
 
@@ -87,27 +88,27 @@ params.is_e4m3 = qkv_dtype == at::ScalarType::Float8_e4m3fn;
 
 FA3 Hopper 的这条前向路径读取 E4M3 输入，分数和指数和采用高精度累加。传给 PV 的权重需要再转为低精度，最终 O 写成 BF16。
 
+沿一项很小的未归一化指数权重看。例如最大分数已减去，某个位置的权重为 2⁻¹²。该值小于 E4M3FN 最小正次正规数的一半，直接舍入会变成零。这里用指数偏移 8 作对照。
+
 {{< stateboard >}}
-title: "Hopper 上 FP8 前向的中间表示"
-rows: ["阶段", "数据", "表示"]
+title: "小权重在 E4M3FN 中能否保留"
+rows: ["路径", "最大权重", "小权重"]
 steps:
-  - title: "输入"
-    detail: "FA3 Hopper 此处采用 E4M3 输入，缩放因子按实际量化方式传入。"
-    cells: [["载入"], ["Q、K、V"], ["E4M3"]]
-    focus: [[1, 0], [2, 0]]
-  - title: "计算权重"
-    detail: "QK 分数及行最大值、指数和用高精度累加；生成当前块用于 PV 的未归一化权重。"
-    cells: [["QK 与行统计"], ["S 与指数"], ["FP32"]]
-    focus: [[1, 0], [2, 0]]
-  - title: "执行 PV"
-    detail: "传给低精度矩阵乘的权重转换为 E4M3。偏移缩放降低小权重在这次转换中下溢的机会。"
-    cells: [["PV"], ["权重与 V"], ["E4M3"]]
-    focus: [[1, 0], [2, 0]]
-  - title: "写回输出"
-    detail: "归一化和相应 descale 处理后，这条 FA3 FP8 路径的输出是 BF16。"
-    cells: [["写回"], ["O"], ["BF16"]]
-    focus: [[1, 0], [2, 0]]
+  - title: "同一行分数"
+    detail: "基准权重为 1 和 2⁻¹²。"
+    cells: [["原始", "原始"], ["1", "1"], ["2⁻¹²", "2⁻¹²"]]
+    focus: [[2, 0], [2, 1]]
+  - title: "偏移只作用于右列"
+    detail: "右列的两项都乘 256，最大权重也要随之放大。"
+    cells: [["原尺度", "放大 256"], ["1", "256"], ["2⁻¹²", "1/16"]]
+    focus: [[1, 1], [2, 1]]
+  - title: "转成 E4M3FN"
+    detail: "左列小值舍入为 0，右列仍为可表示值 1/16。"
+    cells: [["原尺度", "放大 256"], ["1", "256"], ["0", "1/16"]]
+    focus: [[2, 0], [2, 1]]
 {{< /stateboard >}}
+
+归一化时，分子和分母需要使用一致的尺度。这个偏移针对 P 的表示范围，输入 Q、K、V 的量化尺度另由 descale 参数处理。
 
 ### 3.2 关键设计决策
 
@@ -332,38 +333,15 @@ CUTLASS_DEVICE void permute_Cregs_fp8(Fragment &frag) {
 
 ### 7.3 数据流中的排列位置
 
-```mermaid
-graph LR
-    subgraph qk["QK^T GMMA"]
-        S["S 寄存器<br/>(FP32, C-layout)"]
-    end
+| 阶段 | 数值表示 | 布局变化 |
+| --- | --- | --- |
+| QK 输出 | FP32 累加 | 矩阵乘输出片段 |
+| 行处理 | 按行缩放并做指数 | 仍按同一行的逻辑位置解释 |
+| 排列与转换 | 权重转为 E4M3 | 调整到 PV 指令所需的输入片段 |
+| PV | FP8 操作数、高精度累加 | 得到输出片段 |
+| 写回 | 这条路径输出 BF16 | 恢复目标输出顺序 |
 
-    subgraph softmax_stage["Softmax"]
-        SM2["scale_apply_exp2"]
-    end
-
-    subgraph permute1["寄存器排列"]
-        PR["permute_Cregs_fp8<br/>或 permute_Aregs_fp8"]
-    end
-
-    subgraph convert["类型转换"]
-        CV["FP32 → E4M3"]
-    end
-
-    subgraph pv["PV GMMA"]
-        PV_r["P × V (FP8 × FP8)"]
-    end
-
-    subgraph permute2["输出排列"]
-        PR2["permute_output_fp8"]
-    end
-
-    subgraph out["输出"]
-        O["O 寄存器<br/>(FP32)"]
-    end
-
-    S --> SM2 --> PR --> CV --> PV_r --> PR2 --> O
-```
+例如同一逻辑位置的权重从寄存器片段转到 PV 操作数，排列改变它所在的槽，类型转换才可能使它舍入到零。
 
 ### 7.4 代码中的调用
 
@@ -454,17 +432,17 @@ auto out_type = q_type == at::ScalarType::Float8_e4m3fn
 
 ### 8.4 编译与二进制大小
 
-FP8 是一个独立的编译模板参数，会增加二进制大小。可以通过环境变量禁用：
+本节讨论 FA3 Hopper 的源码构建。固定 tag `fa4-v4.0.0.beta39` 中，[hopper/setup.py](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/setup.py#L53) 读取环境变量 `FLASH_ATTENTION_DISABLE_FP8`。值为大写 `TRUE` 时，构建脚本[传入预处理宏并排除 E4M3 前向变体](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/setup.py#L529-L543)。这个选项影响源码构建，无法改变已安装的二进制。
+
+在已包含该 tag 的 FlashAttention 仓库根目录，下面两条查询可以分别找到构建选项和设备入口的条件编译分支。它们不安装软件。
 
 ```bash
-# 禁用 FP8 编译（减小二进制大小）
-FLASH_ATTENTION_DISABLE_FP8=TRUE pip install flash-attn
-
-# 对应的编译宏
-#ifdef FLASHATTENTION_DISABLE_FP8
-TORCH_CHECK(false, "This flash attention build does not support FP8.");
-#endif
+tag=fa4-v4.0.0.beta39
+git grep -n 'DISABLE_FP8' "$tag" -- hopper/setup.py
+git grep -n -E 'FLASHATTENTION_DISABLE_FP8|does not support FP8' "$tag" -- hopper/flash_api.cpp
 ```
+
+在 [Hopper 的 C++ 分发分支](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/flash_api.cpp#L317-L343) 中，`#ifndef FLASHATTENTION_DISABLE_FP8` 控制 FP8 实现是否参与编译。若编译时禁用，执行到该分支会报告当前构建不支持 FP8。单独安装 FA2 的 `flash-attn` 不能验证这条 Hopper 路径。
 
 ### 8.5 Tile 尺寸影响
 
@@ -480,11 +458,9 @@ auto kBlockMN = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded,
 
 ### 8.6 性能最佳实践
 
-1. **Descale 因子**：如果不需要 per-head 缩放，不传 descale 参数（默认为 1.0），避免额外的内存加载
-2. **Head Dimension**：FP8 在 `headdim=128` 时性能最优，与 GMMA 指令的原生尺寸匹配
-3. **与 Split-KV 结合**：FP8 推理场景（小 seqlen_q）通常搭配 Split-KV 使用，两者可以同时启用
-4. **V 列主序**：如果可以提前准备列主序的 V，可以跳过内核中的转置开销
-5. **避免 Softcap**：FP8 下 Softcap 需要额外加载 Q/K descale 并调整阈值，有少量性能开销
+1. 根据量化时使用的尺度传入 descale，并和较高精度结果比较。在未额外缩放的教学输入中才将因子设为 1。
+2. 保持形状、掩码和分段一致，分别记录输入转换、可能的 V 转置和实际注意力时间。
+3. 选择头维或分段数时核对编译进当前版本的变体。先用真实输入测量，再判断哪种配置更快。
 
 ---
 

@@ -1,718 +1,117 @@
 ---
 title: "模型前向传播"
 weight: 3
+description: "沿 Llama 的四个输入位置追踪残差、GQA、KV 读写、门控前馈与最后一个位置的词表分数。"
 ---
 
-## 先区分两套 GPU model runner
+A 已在解码，B 有 35 个提示位置，其中 32 个已命中。这一轮只需为 A 执行一个位置，为 B 执行三个。模型处理四行输入，普通生成只需要分别为 A、B 选出一个新 token。
 
-0.33.0 的 worker 在 _make_model_runner 中选择传统 GPUModelRunner 或 V2。V2 把持久状态与本次执行的输入分开维护；本章的张量示例讲相同计算依赖，实际输入布局和采样路径要按选中的 runner 阅读。 [Model Runner V2 设计](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/design/model_runner_v2.md)
+以下以 vLLM 0.33.0 的 Llama、全注意力、单卡文本生成说明。为让张量可读，教学模型取隐藏宽度 32、8 个查询头、2 个 KV 头、每头 4 维。这些小数字不对应真实检查点。位置和槽都从 0 开始。
 
-以 Llama 为例，输入 token 先映射为向量，依次通过注意力和前馈层。最后的位置表示经输出层映射为词表上的 logits。
+## 批次的四行如何还原为两条请求
 
----
+假定 A 已计算 16 个位置，块表为 [5,2]。B 的块表为 [7,4,8]，前两块来自已算好的前缀。块长 16。
 
-## 1. 模型架构概览
+| 输入行 | 请求 | 逻辑位置 | 本次写槽 | 本轮用来选下一个 token |
+|---:|---|---:|---:|---|
+| 0 | A | 16 | 32 | 是 |
+| 1 | B | 32 | 128 | 否 |
+| 2 | B | 33 | 129 | 否 |
+| 3 | B | 34 | 130 | 是 |
 
-### 1.1 Llama 模型结构
+第 3 行的查询可以读 B 的 35 个位置，但不会读 A 的历史。元数据同时描述序列边界和块表。不能将四行拼成一条普通长度为 4 的句子做因果注意力。
 
-```mermaid
-graph TD
-    subgraph llama_model["LlamaForCausalLM"]
-        Input[input_ids] --> Embed[Embedding]
-        Embed --> Layers[Transformer Layers × N]
-        Layers --> Norm[RMSNorm]
-        Norm --> LMHead[LM Head]
-        LMHead --> Logits[logits]
-    end
+## 一层里有两条残差路径
 
-    subgraph transformer_layer["Transformer Layer"]
-        H[hidden_states] --> LN1[RMSNorm]
-        LN1 --> Attn[Self-Attention]
-        Attn --> Add1[+]
-        H --> Add1
-        Add1 --> LN2[RMSNorm]
-        LN2 --> MLP[MLP]
-        MLP --> Add2[+]
-        Add1 --> Add2
-        Add2 --> Out[output]
-    end
-```
+[模型层循环](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/models/llama.py#L406)取到词嵌入后逐层调用 [LlamaDecoderLayer.forward](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/models/llama.py#L313-L330)。从数学上看，一层计算两个和。
 
-### 1.2 核心组件对应关系
+$$
+u=x+\operatorname{Attn}(\operatorname{RMSNorm}(x)),\qquad
+y=u+\operatorname{MLP}(\operatorname{RMSNorm}(u))
+$$
 
-| 组件 | vLLM 类 | 功能 |
-|-----|--------|------|
-| Embedding | `VocabParallelEmbedding` | token 到向量的映射 |
-| Transformer Layer | `LlamaDecoderLayer` | 主要计算单元 |
-| Self-Attention | `LlamaAttention` | 注意力计算 |
-| MLP | `LlamaMLP` | 前馈网络 |
-| LayerNorm | `RMSNorm` | 归一化 |
-| LM Head | `ParallelLMHead` | 输出词表概率 |
+实现把加法和归一化结合，返回时可能仍是两份张量。对照首次进入、经过注意力、进入下一层这三个时刻，能看出第二个加法在哪里完成。
 
----
+{{< stateboard >}}
+title: "一层怎样把两份张量交给下一层"
+rows: ["时刻", "主分支", "残差"]
+steps:
+  - title: "首层入口"
+    detail: "第一次没有上层留下的残差。保存输入 x 供稍后相加。"
+    cells: [["首层"], ["RMSNorm(x)"], ["x"]]
+    focus: [[2, 0]]
+  - title: "注意力之后"
+    detail: "将注意力结果与 x 相加得到 u。下一次归一化的输入是 u。"
+    cells: [["前馈前"], ["RMSNorm(u)"], ["u"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "交给下一层"
+    detail: "前馈输出和 u 分开返回。下一层的输入归一化或末层后的归一化完成相加。"
+    cells: [["层出口"], ["前馈结果"], ["u"]]
+    focus: [[1, 0], [2, 0]]
+{{< /stateboard >}}
 
-## 2. vLLM 中的 Llama 实现
+## 为什么八个查询头只写两份 KV
 
-### 2.1 LlamaForCausalLM 类
+[注意力投影和旋转](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/models/llama.py#L224-L234)先由一次 QKV 投影得到三组数据。对这里四行输入，拼接结果宽度为 32＋8＋8＝48。按查询头和 KV 头各自的宽度拆分，再根据各行的真实位置旋转 Q、K。V 无需这次旋转。
 
-```python
-# vllm/model_executor/models/llama.py
+| 查询头 | 共读的物理 KV 对 | 单个位置写入 |
+|---|---|---|
+| Q0、Q1、Q2、Q3 | K0、V0 | 两个 4 维向量 |
+| Q4、Q5、Q6、Q7 | K1、V1 | 两个 4 维向量 |
 
-class LlamaForCausalLM(nn.Module, SupportsLoRA, SupportsPP, SupportsEagle):
-    """用于因果语言建模的 Llama 模型"""
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        super().__init__()
-        config = vllm_config.model_config.hf_config
-        quant_config = vllm_config.quant_config
-
-        # 主模型（Transformer 层）
-        self.model = LlamaModel(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
-
-        # 输出层（LM Head）
-        if config.tie_word_embeddings:
-            self.lm_head = self.model.embed_tokens  # 权重共享
-        else:
-            self.lm_head = ParallelLMHead(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=quant_config,
-            )
-
-        # Logits 处理器
-        self.logits_processor = LogitsProcessor(config.vocab_size)
-
-        # 采样器
-        self.sampler = get_sampler()
-
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        kv_caches: list[torch.Tensor],
-        attn_metadata: AttentionMetadata,
-        intermediate_tensors: IntermediateTensors | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
-        """模型前向传播"""
-
-        # 1. 通过 Transformer 层
-        hidden_states = self.model(input_ids, positions, intermediate_tensors)
-
-        return hidden_states
-
-    def compute_logits(
-        self,
-        hidden_states: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> torch.Tensor:
-        """计算 logits"""
-        logits = self.logits_processor(
-            self.lm_head,
-            hidden_states,
-            sampling_metadata,
-        )
-        return logits
-
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> SamplerOutput:
-        """采样下一个 token"""
-        next_tokens = self.sampler(logits, sampling_metadata)
-        return next_tokens
-```
-
-### 2.2 LlamaModel 类
-
-```python
-# vllm/model_executor/models/llama.py
-
-@support_torch_compile(shape_invariants=llama_model_invariants)
-class LlamaModel(nn.Module):
-    """Llama 的 Transformer 模型"""
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        super().__init__()
-        config = vllm_config.model_config.hf_config
-
-        # Embedding 层
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-        )
-
-        # Transformer 层
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
-            lambda prefix: LlamaDecoderLayer(vllm_config=vllm_config, prefix=prefix),
-            prefix=f"{prefix}.layers",
-        )
-
-        # 最终归一化
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-    def forward(
-        self,
-        input_ids: torch.Tensor | None,
-        positions: torch.Tensor,
-        intermediate_tensors: IntermediateTensors | None,
-        inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
-
-        # 1. Embedding
-        if get_pp_group().is_first_rank:
-            if inputs_embeds is not None:
-                hidden_states = inputs_embeds
-            else:
-                hidden_states = self.embed_tokens(input_ids)
-            residual = None
-        else:
-            # 流水线并行：从前一阶段获取中间结果
-            hidden_states = intermediate_tensors["hidden_states"]
-            residual = intermediate_tensors["residual"]
-
-        # 2. Transformer 层
-        for layer in self.layers[self.start_layer:self.end_layer]:
-            hidden_states, residual = layer(
-                positions,
-                hidden_states,
-                residual,
-            )
-
-        # 3. 最终归一化（仅最后一个 PP 阶段）
-        if not get_pp_group().is_last_rank:
-            return IntermediateTensors({
-                "hidden_states": hidden_states,
-                "residual": residual
-            })
-
-        hidden_states, _ = self.norm(hidden_states, residual)
-        return hidden_states
-```
-
----
-
-## 3. Transformer 层详解
-
-### 3.1 LlamaDecoderLayer
-
-```python
-# vllm/model_executor/models/llama.py
-
-class LlamaDecoderLayer(nn.Module):
-    """单个 Transformer 解码器层"""
-
-    def __init__(self, vllm_config: VllmConfig, prefix: str = ""):
-        super().__init__()
-        config = vllm_config.model_config.hf_config
-
-        # Self-Attention
-        self.self_attn = LlamaAttention(
-            config=config,
-            hidden_size=config.hidden_size,
-            num_heads=config.num_attention_heads,
-            num_kv_heads=config.num_key_value_heads,
-            cache_config=vllm_config.cache_config,
-            prefix=f"{prefix}.self_attn",
-        )
-
-        # MLP
-        self.mlp = LlamaMLP(
-            hidden_size=config.hidden_size,
-            intermediate_size=config.intermediate_size,
-            hidden_act=config.hidden_act,
-            prefix=f"{prefix}.mlp",
-        )
-
-        # 归一化层
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        层前向传播
-
-        使用 Pre-LN 结构（LayerNorm 在子层之前）
-        """
-        # 1. 第一个归一化 + 残差处理
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-
-        # 2. Self-Attention
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-        )
-
-        # 3. 第二个归一化 + 残差处理
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-
-        # 4. MLP
-        hidden_states = self.mlp(hidden_states)
-
-        return hidden_states, residual
-```
-
-### 3.2 前向传播数据流
-
-```mermaid
-flowchart TD
-    subgraph decoder_layer["LlamaDecoderLayer Forward"]
-        Input["输入<br/>(hidden_states, residual)"]
-
-        Input --> Check{residual is None?}
-        Check -->|是| Init["residual = hidden_states"]
-        Check -->|否| Fuse1["hidden_states, residual =<br/>input_layernorm(hidden_states, residual)"]
-        Init --> LN1["hidden_states = input_layernorm(hidden_states)"]
-
-        LN1 --> Attn["hidden_states = self_attn(positions, hidden_states)"]
-        Fuse1 --> Attn
-
-        Attn --> Fuse2["hidden_states, residual =<br/>post_attention_layernorm(hidden_states, residual)"]
-
-        Fuse2 --> MLP["hidden_states = mlp(hidden_states)"]
-
-        MLP --> Output["输出<br/>(hidden_states, residual)"]
-    end
-
-    style Attn fill:#e1f5fe
-    style MLP fill:#fff3e0
-```
-
----
-
-## 4. Self-Attention 详解
-
-### 4.1 LlamaAttention 类
-
-```python
-# vllm/model_executor/models/llama.py
-
-class LlamaAttention(nn.Module):
-    """Llama 的多头注意力层"""
-
-    def __init__(
-        self,
-        config: LlamaConfig,
-        hidden_size: int,
-        num_heads: int,
-        num_kv_heads: int,
-        cache_config: CacheConfig | None = None,
-        prefix: str = "",
-    ):
-        super().__init__()
-
-        # 张量并行配置
-        tp_size = get_tensor_model_parallel_world_size()
-        self.num_heads = num_heads // tp_size
-        self.num_kv_heads = max(1, num_kv_heads // tp_size)
-        self.head_dim = hidden_size // num_heads
-        self.scaling = self.head_dim ** -0.5
-
-        # Q、K、V 投影（合并为一个线性层）
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size=hidden_size,
-            head_size=self.head_dim,
-            total_num_heads=num_heads,
-            total_num_kv_heads=num_kv_heads,
-            prefix=f"{prefix}.qkv_proj",
-        )
-
-        # 输出投影
-        self.o_proj = RowParallelLinear(
-            input_size=num_heads * self.head_dim,
-            output_size=hidden_size,
-            prefix=f"{prefix}.o_proj",
-        )
-
-        # 旋转位置编码
-        self.rotary_emb = get_rope(
-            self.head_dim,
-            max_position=config.max_position_embeddings,
-        )
-
-        # 注意力后端
-        self.attn = Attention(
-            self.num_heads,
-            self.head_dim,
-            self.scaling,
-            num_kv_heads=self.num_kv_heads,
-            cache_config=cache_config,
-        )
-
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        注意力前向传播
-
-        Args:
-            positions: 位置 IDs [num_tokens]
-            hidden_states: 隐藏状态 [num_tokens, hidden_size]
-
-        Returns:
-            输出 [num_tokens, hidden_size]
-        """
-        # 1. QKV 投影
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-
-        # 2. 旋转位置编码
-        q, k = self.rotary_emb(positions, q, k)
-
-        # 3. 注意力计算（使用 vLLM 的优化后端）
-        attn_output = self.attn(q, k, v)
-
-        # 4. 输出投影
-        output, _ = self.o_proj(attn_output)
-
-        return output
-```
-
-### 4.2 注意力计算流程
-
-```mermaid
-flowchart LR
-    subgraph self_attn["Self-Attention"]
-        H["hidden_states<br/>[tokens, hidden]"]
-        QKV["QKV Projection"]
-        Split["Split"]
-        Q["Q"]
-        K["K"]
-        V["V"]
-        RoPE["RoPE"]
-        Attn["Attention<br/>(with KV Cache)"]
-        O["O Projection"]
-        Out["output"]
-
-        H --> QKV
-        QKV --> Split
-        Split --> Q
-        Split --> K
-        Split --> V
-
-        Q --> RoPE
-        K --> RoPE
-
-        RoPE --> Attn
-        V --> Attn
-
-        Attn --> O
-        O --> Out
-    end
-```
-
-### 4.3 GQA (Grouped-Query Attention)
-
-```
-标准 MHA (Multi-Head Attention):
-Q heads: [h1, h2, h3, h4, h5, h6, h7, h8]
-K heads: [h1, h2, h3, h4, h5, h6, h7, h8]
-V heads: [h1, h2, h3, h4, h5, h6, h7, h8]
-
-GQA (num_kv_heads=2):
-Q heads: [h1, h2, h3, h4, h5, h6, h7, h8]
-K heads: [k1,   k1,   k1,   k1, | k2,   k2,   k2,   k2]
-V heads: [v1,   v1,   v1,   v1, | v2,   v2,   v2,   v2]
-
-每 4 个 Q head 共享 1 个 KV head，减少 KV Cache 内存
-```
-
----
-
-## 5. MLP 详解
-
-### 5.1 LlamaMLP 类
-
-```python
-# vllm/model_executor/models/llama.py
-
-class LlamaMLP(nn.Module):
-    """Llama 的 MLP（SwiGLU 激活）"""
-
-    def __init__(
-        self,
-        hidden_size: int,
-        intermediate_size: int,
-        hidden_act: str,
-        prefix: str = "",
-    ):
-        super().__init__()
-
-        # gate 和 up 投影（合并）
-        self.gate_up_proj = MergedColumnParallelLinear(
-            input_size=hidden_size,
-            output_sizes=[intermediate_size] * 2,  # gate 和 up 各一个
-            prefix=f"{prefix}.gate_up_proj",
-        )
-
-        # down 投影
-        self.down_proj = RowParallelLinear(
-            input_size=intermediate_size,
-            output_size=hidden_size,
-            prefix=f"{prefix}.down_proj",
-        )
-
-        # SiLU 激活 + 门控
-        self.act_fn = SiluAndMul()
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        MLP 前向传播
-
-        SwiGLU: down(SiLU(gate(x)) * up(x))
-        """
-        # 1. gate 和 up 投影（合并执行）
-        gate_up, _ = self.gate_up_proj(x)
-
-        # 2. SiLU 激活 + 门控相乘
-        x = self.act_fn(gate_up)
-
-        # 3. down 投影
-        x, _ = self.down_proj(x)
-
-        return x
-```
-
-### 5.2 SwiGLU 计算流程
-
-```mermaid
-flowchart LR
-    subgraph mlp_swiglu["MLP (SwiGLU)"]
-        X["x<br/>[tokens, hidden]"]
-        GU["gate_up_proj"]
-        Gate["gate"]
-        Up["up"]
-        SiLU["SiLU(gate)"]
-        Mul["×"]
-        Down["down_proj"]
-        Out["output"]
-
-        X --> GU
-        GU --> Gate
-        GU --> Up
-        Gate --> SiLU
-        SiLU --> Mul
-        Up --> Mul
-        Mul --> Down
-        Down --> Out
-    end
-```
-
----
-
-## 6. KV Cache 集成
-
-### 6.1 Attention 层的 KV Cache 使用
-
-```python
-# vllm/model_executor/layers/attention/attention.py
-
-class Attention(nn.Module):
-    """vLLM 的注意力层，集成 KV Cache"""
-
-    def forward(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        Args:
-            query: [num_tokens, num_heads * head_dim]
-            key: [num_tokens, num_kv_heads * head_dim]
-            value: [num_tokens, num_kv_heads * head_dim]
-
-        内部会：
-        1. 将新的 K、V 写入 KV Cache
-        2. 从 KV Cache 读取完整的 K、V
-        3. 计算注意力
-        """
-        return self.impl.forward(
-            query,
-            key,
-            value,
-            kv_cache=self.kv_cache,
-            attn_metadata=self.attn_metadata,
-        )
-```
-
-### 6.2 PagedAttention 后端
+每个查询头独立算权重。这里每位置只存 16 个 KV 元素，若每个查询头独享一对则为 64 个。
 
 {{< trace >}}
-title: 块表如何参与一次注意力前向
+title: "块表如何参与一次注意力前向"
 actors: ["注意力层", "后端", "KV 缓存"]
 steps:
   - from: 0
     to: 1
-    label: "提交 Q、K、V"
-    detail: "当前 token 的投影与批次的注意力元数据一起传给后端。"
+    label: "提交四行投影"
+    detail: "Q 宽度 32，K 和 V 各宽 8，元数据保留两条请求的边界。"
   - from: 1
     to: 2
-    label: "定位写入槽"
-    detail: "slot mapping 把新 K/V 放到当前请求的物理位置。"
+    label: "写对应槽位"
+    detail: "示例写 32、128、129、130。写索引描述这四行的新内容。"
   - from: 2
     to: 1
-    label: "按块表读取"
-    detail: "读取逻辑历史所对应的物理块，块号可以不连续。"
+    label: "读取 B 的历史"
+    detail: "B 的末行要读 P7、P4 和 P8 的前三格，逻辑上共 35 个位置。"
   - from: 1
     to: 1
-    label: "汇总注意力"
-    detail: "后端在模型允许的上下文中求权重并汇总值向量。"
+    label: "求每头输出"
+    detail: "按各自可见范围，用 Q 和 K 求权重，再对 V 加权求和。"
   - from: 1
     to: 0
-    label: "送回输出"
-    detail: "本层输出回到模型后续计算。"
+    label: "交给输出投影"
+    detail: "八个查询头各产生四维结果，合成宽度 32 的输入交给 o_proj。"
 {{< /trace >}}
 
----
+两卡张量并行时，这个例子每卡得到四个查询头和一对 KV。每卡先做本卡的注意力，再由行并行的输出投影得到同形的部分和，最后归约。若 KV 头比卡少，要阅读[分头与复制条件](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/models/llama.py#L143-L181)。
 
-## 7. 张量并行实现
+## 前馈层为什么会有两路输入
 
-### 7.1 线性层的张量并行
+[LlamaMLP](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/models/llama.py#L82-L123)将同一行分别投影成门和内容。设中间宽度 64，一次合并投影将 [4,32] 变成 [4,128]。前 64 列经过 SiLU，后 64 列保持线性，两者逐元素相乘后降回 [4,32]。
 
 ```python
-# vllm/model_executor/layers/linear.py
+import torch
+from torch.nn import functional as F
 
-class ColumnParallelLinear(nn.Module):
-    """列并行线性层（输出切分）"""
-
-    def __init__(self, input_size: int, output_size: int, ...):
-        tp_size = get_tensor_model_parallel_world_size()
-        # 每个 GPU 只有 output_size / tp_size 的输出
-        self.output_size_per_partition = output_size // tp_size
-        self.weight = Parameter(torch.empty(
-            self.output_size_per_partition,
-            input_size,
-        ))
-
-class RowParallelLinear(nn.Module):
-    """行并行线性层（输入切分）"""
-
-    def __init__(self, input_size: int, output_size: int, ...):
-        tp_size = get_tensor_model_parallel_world_size()
-        # 每个 GPU 只处理 input_size / tp_size 的输入
-        self.input_size_per_partition = input_size // tp_size
-        self.weight = Parameter(torch.empty(
-            output_size,
-            self.input_size_per_partition,
-        ))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        output = F.linear(x, self.weight)
-        if self.reduce_results:
-            # AllReduce 收集所有 GPU 的结果
-            output = tensor_model_parallel_all_reduce(output)
-        return output
+x = torch.randn(4, 32)
+gate_up = torch.randn(32, 128)
+down = torch.randn(64, 32)
+gate, up = (x @ gate_up).chunk(2, dim=-1)
+y = (F.silu(gate) * up) @ down
+assert y.shape == x.shape
+torch.testing.assert_close(y[3], (F.silu(gate[3]) * up[3]) @ down)
 ```
 
-### 7.2 QKV 投影的张量并行
+前馈层不在四行间交换信息。真正需要访问同一请求其他位置的是注意力。
 
-```mermaid
-graph TD
-    subgraph gpu0["GPU 0"]
-        Q0["Q[:, :dim/2]"]
-        K0["K[:, :dim/4]"]
-        V0["V[:, :dim/4]"]
-    end
+## 从隐藏状态到采样
 
-    subgraph gpu1["GPU 1"]
-        Q1["Q[:, dim/2:]"]
-        K1["K[:, dim/4:]"]
-        V1["V[:, dim/4:]"]
-    end
+[LlamaForCausalLM.forward 与 compute_logits](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/models/llama.py#L534-L552)是两个入口。普通生成只取第 0 和第 3 行的末位置表示做词表投影。打开提示词 logprobs 或投机验证可能需要额外的行。
 
-    Input["hidden_states"] --> gpu0
-    Input --> gpu1
+沿[传统 GPU runner 保存的状态](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu_model_runner.py#L4233-L4252)追踪时，执行调用保存 logits 并返回 None。[核心的普通 step](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/core.py#L677-L693)再发起采样。另一套 [Model Runner V2](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/design/model_runner_v2.md)有自己的批次状态，断点应跟随实际加载的模块。
 
-    Q0 --> Attn0["Attention 0"]
-    K0 --> Attn0
-    V0 --> Attn0
-
-    Q1 --> Attn1["Attention 1"]
-    K1 --> Attn1
-    V1 --> Attn1
-
-    Attn0 --> AllReduce
-    Attn1 --> AllReduce
-    AllReduce --> Output["output"]
-```
-
----
-
-## 8. 完整前向传播流程
-
-```mermaid
-flowchart TD
-    subgraph execute_model["execute_model"]
-        Input["SchedulerOutput"]
-        Prep["_prepare_inputs()"]
-        FWD["model.forward()"]
-        Logits["compute_logits()"]
-        Sample["sample()"]
-        Output["ModelRunnerOutput"]
-
-        Input --> Prep
-        Prep --> FWD
-        FWD --> Logits
-        Logits --> Sample
-        Sample --> Output
-    end
-
-    subgraph model_forward["model.forward()"]
-        Embed["embed_tokens(input_ids)"]
-        Layers["for layer in layers:<br/>  hidden, residual = layer(...)"]
-        Norm["norm(hidden, residual)"]
-
-        Embed --> Layers
-        Layers --> Norm
-    end
-
-    subgraph layer_forward["layer.forward()"]
-        LN1["input_layernorm"]
-        Attn["self_attn(Q,K,V + KV Cache)"]
-        LN2["post_attention_layernorm"]
-        MLP["mlp(SwiGLU)"]
-
-        LN1 --> Attn
-        Attn --> LN2
-        LN2 --> MLP
-    end
-
-    FWD --> Embed
-    Norm --> Logits
-```
-
----
-
-## 9. 代码位置速查
-
-| 组件 | 文件 | 关键类/函数 |
-|-----|------|------------|
-| Llama 模型 | `vllm/model_executor/models/llama.py` | `LlamaForCausalLM` |
-| Transformer 层 | `vllm/model_executor/models/llama.py` | `LlamaDecoderLayer` |
-| Self-Attention | `vllm/model_executor/models/llama.py` | `LlamaAttention` |
-| MLP | `vllm/model_executor/models/llama.py` | `LlamaMLP` |
-| Attention 后端 | `vllm/model_executor/layers/attention/attention.py` | `Attention` |
-| 旋转位置编码 | `vllm/model_executor/layers/rotary_embedding/__init__.py` | `get_rope()` |
-| 并行线性层 | `vllm/model_executor/layers/linear.py` | `*ParallelLinear` |
-| RMSNorm | `vllm/model_executor/layers/layernorm.py` | `RMSNorm` |
-
----
-
-## 导航
-
-- 上一篇：[Executor 与 Worker](02-executor-worker.md)
-- 下一篇：[采样过程分析](04-sampling.md)
-- [返回目录](/vllm/00-overview/overview/)
+[下一篇](/vllm/04-code-walkthrough/04-sampling/)只取词表里四个候选，逐项计算温度和概率过滤的影响。

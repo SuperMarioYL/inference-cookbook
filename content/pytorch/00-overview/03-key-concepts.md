@@ -1,5 +1,6 @@
 ---
 title: "核心概念速览"
+description: "沿一条表达式分清张量存储、运行时分发、反向图和编译条件。"
 weight: 3
 ---
 
@@ -11,7 +12,7 @@ weight: 3
 
 ## 概述
 
-PyTorch 的内部概念可以按职责划分为三层：
+假设 `f(x) = x.sin() + 1`。形状和存储决定怎样读取 x，分发器选择执行 sin 的实现，需要梯度时还要记录怎样反传。把 f 交给 `torch.compile` 后，Dynamo 从 Python 帧捕获其中能追踪的计算。
 
 | 层次 | 关注点 | 核心概念 |
 |------|--------|----------|
@@ -237,93 +238,42 @@ Lowering 是编译管线中承上启下的环节：上游是平台无关的 FX �
 下图展示了数据结构层和运行时层的核心概念如何协作：
 
 ```mermaid
-flowchart TB
-    subgraph data["数据结构层"]
-        Tensor["Tensor\n用户接口"]
-        TensorImpl["TensorImpl\nC++ 实现体"]
-        Storage["Storage\n原始数据缓冲区"]
-        DKS["DispatchKeySet\n调度键集合"]
-    end
-
-    subgraph runtime["运行时层"]
-        DK["DispatchKey\n调度键枚举"]
-        Dispatcher["Dispatcher\n中央调度器"]
-        AG["Autograd Graph\n计算图 DAG"]
-        GradFn["grad_fn\n梯度节点"]
-    end
-
-    Tensor -->|"持有 intrusive_ptr"| TensorImpl
-    TensorImpl -->|"持有"| Storage
-    TensorImpl -->|"携带"| DKS
-    DKS -->|"包含多个"| DK
-    DK -->|"注册 kernel 到"| Dispatcher
-    Dispatcher -->|"Autograd 层创建"| GradFn
-    GradFn -->|"连接构成"| AG
-    TensorImpl -.->|"AutogradMeta 指向"| GradFn
+flowchart TD
+    T["张量 x"] --> I["TensorImpl"]
+    I --> S["Storage · 保存数据"]
+    I --> K["DispatchKeySet"]
+    K --> D["结合算子名与线程状态查表"]
+    D --> O["计算 sin 的结果"]
+    O -->|"需要求导"| G["通过 grad_fn 找反向节点"]
 ```
 
 ### torch.compile 编译管线
 
-下图展示了当用户调用 `torch.compile(model)` 后，一次前向计算的完整编译流程：
+下图只展示常规捕获与复用路径。若全部候选失配，还需检查编译限制。
 
 ```mermaid
-flowchart LR
-    subgraph capture["图捕获阶段"]
-        PY["Python 字节码"] -->|"Dynamo 分析"| Proxy["Proxy 追踪"]
-        Proxy --> FXG["FX Graph"]
-        FXG -->|"生成"| Guard["Guard 守卫"]
-    end
-
-    subgraph transform["图变换阶段"]
-        FXG -->|"输入"| Func["Functionalization\n消除 mutation"]
-        Func --> AOT["AOT Autograd\n分离前向/反向"]
-        AOT --> Decomp["Decomposition\n算子分解"]
-    end
-
-    subgraph codegen["代码生成阶段"]
-        Decomp --> Lower["Lowering\n转换为 Inductor IR"]
-        Lower --> Fuse["Kernel Fusion\n算子融合"]
-        Fuse --> Code["Triton / C++ 代码"]
-    end
-
-    Code -->|"缓存"| Cache["编译缓存"]
-    Guard -.->|"命中时复用"| Cache
+flowchart TD
+    P["调用已包装的函数"] --> G{"已有匹配结果？"}
+    G -->|"是"| R["运行已有结果"]
+    G -->|"否，允许捕获"| F["从 Python 帧捕获 FX 图"]
+    F --> B["交给编译后端"]
+    B --> C["保存执行结果的代码与条件"]
+    C --> R
 ```
 
 ### 概念分层速查表
 
-```mermaid
-flowchart TD
-    subgraph layer1["数据结构层 - 数据如何表示"]
-        T1["Tensor"] --- T2["TensorImpl"] --- T3["Storage"]
-    end
-
-    subgraph layer2["运行时层 - 算子如何执行"]
-        R1["DispatchKey"] --- R2["DispatchKeySet"] --- R3["Dispatcher"]
-        R4["grad_fn"] --- R5["Autograd Graph"]
-    end
-
-    subgraph layer3["编译器层 - 图如何优化"]
-        C1["Proxy"] --- C2["FX Graph"] --- C3["Guard"]
-        C4["Functionalization"] --- C5["AOT Autograd"] --- C6["Decomposition"]
-        C6 --- C7["Lowering"]
-    end
-
-    layer1 -->|"Tensor 携带 DispatchKeySet"| layer2
-    layer2 -->|"Dynamo 拦截 Dispatcher"| layer3
-```
+| 观察位置 | 问题 | 入口 |
+| --- | --- | --- |
+| 张量 | x 从哪个地址开始读 | [Storage 与步幅](/pytorch/02-fundamentals/01-tensorimpl-deep-dive/) |
+| Python 帧 | 哪些计算可捕获 | [Dynamo](/pytorch/05-advanced-topics/04-dynamo-tutorial/) |
+| 算子调用 | 设备实现在哪里 | [Dispatcher](/pytorch/03-core-modules/07-dispatcher-core/) |
+| 反向传播 | 梯度沿哪条边返回 | [计算图](/pytorch/02-fundamentals/05-computational-graph/) |
 
 ---
 
 ## 延伸阅读
 
-| 概念 | 深入模块 | 建议阅读顺序 |
-|------|----------|--------------|
-| Tensor / Storage / TensorImpl | [Module 1 - Tensor 与 Storage 系统](/pytorch/01-introduction/01-tensor-basics-tutorial/) | 初学者路线第 5 步 |
-| DispatchKey / Dispatcher | [Module 5 - 算子分发系统](/pytorch/03-core-modules/07-dispatcher-core/) | 初学者路线第 6 步 |
-| Autograd Graph / grad_fn | [Module 2 - Autograd 系统](/pytorch/02-fundamentals/05-computational-graph/) | 初学者路线第 4 步 |
-| FX Graph / Proxy | [Module 7 - FX 图系统](/pytorch/05-advanced-topics/02-fx-tutorial/) | 编译器路线第 1 步 |
-| Guard | [Module 6 - TorchDynamo](/pytorch/05-advanced-topics/04-dynamo-tutorial/) | 编译器路线第 2 步 |
-| Decomposition / Lowering / AOT Autograd / Functionalization | [Module 8 - TorchInductor](/pytorch/05-advanced-topics/07-inductor-overview/) | 编译器路线第 3 步 |
+想观察 `sin` 与加一能否融合，从 [FX 图](/pytorch/05-advanced-topics/02-fx-tutorial/) 读到 [Inductor](/pytorch/05-advanced-topics/07-inductor-overview/)。想知道改变长度后是否复用图，直接跑 [guard 实验](/pytorch/05-advanced-topics/06-guard-mechanism/)。
 
-> **下一篇**：[03-architecture-overview.md](/pytorch/00-overview/01-architecture-overview/) - PyTorch 三层架构全景图
+[torch.compile 的调用契约](https://docs.pytorch.org/docs/2.15/generated/torch.compile.html) 区分图捕获与后端选择，适合对照图里的入口。

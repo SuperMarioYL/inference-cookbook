@@ -1,692 +1,113 @@
 ---
 title: "执行器与 Worker"
 weight: 2
+description: "追踪一次 SchedulerOutput 如何到达设备，理解 worker 初始化、执行中间状态与单独采样的返回值。"
 ---
 
-## 从 executor 找到实际载入的 worker
+[调度器](/vllm/03-core-modules/04-scheduler/)说“这轮执行 A 的一个位置、B 的三个位置”，还需要有人把这份计划交给设备。Executor（执行器）决定工作如何派发。Worker（工作进程内的执行对象）掌握本地设备，交给 ModelRunner 准备实际输入并运行模型。
 
-Executor 选择单进程、多进程或 Ray 路径，CUDA worker 再依 vllm_config.use_v2_model_runner 选择模型执行器。排查跨 rank 等待，应分别对照执行器的派发和 worker 的设备状态。 [GPU worker 的实际选择](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu_worker.py)
+## 先确认当前进程运行哪个对象
 
-调度器确定本轮要计算的 token 后，executor 将工作交给对应的 worker。线程、进程和设备上的执行边界可以沿这次调用逐层观察。
+0.33.0 中 V1 指引擎架构。同一路径里的 GPU 模型执行器又有两种实现。先看[执行器的选择](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/executor/abstract.py#L64)，再看 [Worker 的 _make_model_runner](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu_worker.py#L570-L586)。若断点只打在另一种实现里，服务即使持续输出也不会命中。
 
----
+| 观察点 | 记录什么 | 如何解释 |
+|---|---|---|
+| Executor.get_class | 分布式后端与返回类型 | 单进程、进程间派发、Ray 等组织方式不同 |
+| worker.init_device | 进程号、全局 rank、local rank、设备 | rank 是并行组内的编号，本机设备号要另查 |
+| worker._make_model_runner | use_v2_model_runner 与实际类型所在模块 | 普通 GPU 路径可能进入 gpu_model_runner.py 或 gpu/model_runner.py |
+| 模型执行前 | 所选模型、缓存组、注意力后端 | 决定如何解释输入、块表和设备缓冲 |
 
-## 1. Executor 与 Worker 的关系
-
-```mermaid
-graph TD
-    subgraph engine_core["EngineCore"]
-        Core[EngineCore]
-        Sched[Scheduler]
-    end
-
-    subgraph executor_layer["Executor 层"]
-        Exec[Executor]
-    end
-
-    subgraph worker_layer["Worker 层"]
-        W0[Worker 0<br/>GPU 0]
-        W1[Worker 1<br/>GPU 1]
-        W2[Worker 2<br/>GPU 2]
-        WN[Worker N<br/>GPU N]
-    end
-
-    Core --> Exec
-    Core <--> Sched
-    Exec --> W0
-    Exec --> W1
-    Exec --> W2
-    Exec --> WN
-
-    style Exec fill:#e1f5fe
-    style W0 fill:#fff3e0
-    style W1 fill:#fff3e0
-    style W2 fill:#fff3e0
-    style WN fill:#fff3e0
-```
-
-**职责划分：**
-
-| 组件 | 职责 |
-|-----|------|
-| **Executor** | 管理多个 Worker，协调分布式执行 |
-| **Worker** | 在单个 GPU 上执行模型推理 |
-
----
-
-## 2. Executor 抽象基类
-
-### 2.1 类定义
-
-```python
-# vllm/v1/executor/abstract.py
-
-class Executor(ABC):
-    """vLLM Executor 的抽象基类
-
-    Executor 负责在一个或多个设备上执行模型。
-    """
-
-    uses_ray: bool = False      # 是否使用 Ray
-    supports_pp: bool = False   # 是否支持流水线并行
-
-    def __init__(self, vllm_config: VllmConfig) -> None:
-        self.vllm_config = vllm_config
-        self.model_config = vllm_config.model_config
-        self.cache_config = vllm_config.cache_config
-        self.parallel_config = vllm_config.parallel_config
-        ...
-        self._init_executor()  # 子类实现
-
-    @abstractmethod
-    def _init_executor(self) -> None:
-        """初始化 Executor（由子类实现）"""
-        raise NotImplementedError
-
-    @abstractmethod
-    def collective_rpc(
-        self,
-        method: str | Callable,
-        args: tuple = (),
-        kwargs: dict | None = None,
-    ) -> list:
-        """在所有 Worker 上执行 RPC 调用"""
-        raise NotImplementedError
-
-    def execute_model(
-        self,
-        scheduler_output: SchedulerOutput,
-    ) -> ModelRunnerOutput | None:
-        """执行模型推理"""
-        return self.collective_rpc(
-            "execute_model",
-            args=(scheduler_output,),
-        )[0]
-```
-
-### 2.2 Executor 工厂方法
-
-```python
-@staticmethod
-def get_class(vllm_config: VllmConfig) -> type["Executor"]:
-    """根据配置获取合适的 Executor 类"""
-
-    distributed_executor_backend = vllm_config.parallel_config.distributed_executor_backend
-
-    if distributed_executor_backend == "ray":
-        from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
-        return RayExecutorV2
-
-    elif distributed_executor_backend == "mp":
-        from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-        return MultiprocExecutor
-
-    elif distributed_executor_backend == "uni":
-        from vllm.v1.executor.uniproc_executor import UniProcExecutor
-        return UniProcExecutor
-
-    else:
-        raise ValueError(f"Unknown executor backend: {distributed_executor_backend}")
-```
-
----
-
-## 3. Executor 实现类型
-
-### 3.1 类型对比
-
-```mermaid
-graph TD
-    Executor[Executor 抽象基类]
-
-    Executor --> Uni[UniProcExecutor<br/>单进程单 GPU]
-    Executor --> MP[MultiprocExecutor<br/>多进程多 GPU]
-    Executor --> Ray[RayExecutorV2<br/>Ray 分布式]
-
-    Uni -.-> Single[单 GPU 场景]
-    MP -.-> Multi[单机多卡场景]
-    Ray -.-> Distributed[多机分布式场景]
-
-    style Uni fill:#c8e6c9
-    style MP fill:#fff3e0
-    style Ray fill:#e1f5fe
-```
-
-### 3.2 UniProcExecutor - 单进程
-
-```python
-# vllm/v1/executor/uniproc_executor.py
-
-class UniProcExecutor(Executor):
-    """单进程 Executor，用于单 GPU 场景"""
-
-    def _init_executor(self) -> None:
-        # 直接在当前进程创建 Worker
-        self.driver_worker = Worker(
-            vllm_config=self.vllm_config,
-            local_rank=0,
-            rank=0,
-            distributed_init_method="",
-            is_driver_worker=True,
-        )
-        self.driver_worker.init_device()
-        self.driver_worker.load_model()
-
-    def collective_rpc(self, method, args=(), kwargs=None):
-        """直接调用 Worker 方法"""
-        if isinstance(method, str):
-            func = getattr(self.driver_worker, method)
-        else:
-            func = lambda: method(self.driver_worker)
-        return [func(*args, **(kwargs or {}))]
-```
-
-### 3.3 MultiprocExecutor - 多进程
-
-```python
-# vllm/v1/executor/multiproc_executor.py
-
-class MultiprocExecutor(Executor):
-    """多进程 Executor，用于单机多卡场景"""
-
-    supports_pp = True
-
-    def _init_executor(self) -> None:
-        # 创建多个 Worker 进程
-        self.workers = []
-
-        for rank in range(self.parallel_config.world_size):
-            worker = self._create_worker(rank)
-            self.workers.append(worker)
-
-    def collective_rpc(self, method, args=(), kwargs=None):
-        """并行调用所有 Worker"""
-        futures = []
-        for worker in self.workers:
-            future = worker.execute_method(method, args, kwargs)
-            futures.append(future)
-
-        # 等待所有 Worker 完成
-        results = [f.result() for f in futures]
-        return results
-```
-
-### 3.4 RayExecutorV2 - Ray 分布式
-
-```python
-# vllm/v1/executor/ray_executor_v2.py
-
-class RayExecutorV2(MultiprocExecutor):
-    """Ray 分布式 Executor，用于多机场景"""
-
-    uses_ray = True
-    supports_pp = True
-
-    def _init_executor(self) -> None:
-        import ray
-
-        # 创建 Ray Actor（远程 Worker）
-        self.workers = []
-
-        for rank in range(self.parallel_config.world_size):
-            worker_actor = ray.remote(Worker).remote(
-                vllm_config=self.vllm_config,
-                rank=rank,
-                ...
-            )
-            self.workers.append(worker_actor)
-
-    def collective_rpc(self, method, args=(), kwargs=None):
-        """通过 Ray 调用远程 Worker"""
-        import ray
-
-        refs = []
-        for worker in self.workers:
-            ref = getattr(worker, method).remote(*args, **(kwargs or {}))
-            refs.append(ref)
-
-        # 异步获取结果
-        results = ray.get(refs)
-        return results
-```
-
----
-
-## 4. Worker 详解
-
-### 4.1 Worker 基类
-
-```python
-# vllm/v1/worker/worker_base.py
-
-class WorkerBase(ABC):
-    """Worker 抽象基类"""
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        local_rank: int,        # 本地 GPU 序号
-        rank: int,              # 全局 Worker 序号
-        distributed_init_method: str,
-        is_driver_worker: bool = False,
-    ):
-        self.vllm_config = vllm_config
-        self.local_rank = local_rank
-        self.rank = rank
-        self.is_driver_worker = is_driver_worker
-
-    @abstractmethod
-    def init_device(self) -> None:
-        """初始化设备（GPU）"""
-        raise NotImplementedError
-
-    @abstractmethod
-    def load_model(self) -> None:
-        """加载模型"""
-        raise NotImplementedError
-
-    @abstractmethod
-    def execute_model(
-        self,
-        scheduler_output: SchedulerOutput,
-    ) -> ModelRunnerOutput:
-        """执行模型推理"""
-        raise NotImplementedError
-```
-
-### 4.2 GPU Worker
-
-```python
-# vllm/v1/worker/gpu_worker.py
-
-class Worker(WorkerBase):
-    """GPU Worker 实现"""
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        local_rank: int,
-        rank: int,
-        distributed_init_method: str,
-        is_driver_worker: bool = False,
-    ):
-        super().__init__(...)
-
-        # 配置 float32 精度
-        precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
-        torch.set_float32_matmul_precision(precision)
-
-        # Profiler（可选）
-        self.profiler = self._setup_profiler()
-
-    def init_device(self):
-        """初始化 GPU 设备"""
-        # 设置 CUDA 设备
-        torch.cuda.set_device(self.local_rank)
-        self.device = torch.device(f"cuda:{self.local_rank}")
-
-        # 初始化分布式环境
-        init_distributed_environment(
-            world_size=self.parallel_config.world_size,
-            rank=self.rank,
-            distributed_init_method=self.distributed_init_method,
-            backend="nccl",
-        )
-
-        # 初始化模型并行
-        ensure_model_parallel_initialized(
-            tensor_model_parallel_size=self.parallel_config.tensor_parallel_size,
-            pipeline_model_parallel_size=self.parallel_config.pipeline_parallel_size,
-        )
-
-    def load_model(self):
-        """加载模型到 GPU"""
-        with self._maybe_get_memory_pool_context("weights"):
-            # 创建 ModelRunner
-            self.model_runner = GPUModelRunner(
-                vllm_config=self.vllm_config,
-                device=self.device,
-            )
-            # 加载模型权重
-            self.model_runner.load_model()
-
-    def execute_model(
-        self,
-        scheduler_output: SchedulerOutput,
-    ) -> ModelRunnerOutput:
-        """执行模型推理"""
-        return self.model_runner.execute_model(scheduler_output)
-```
-
-### 4.3 Worker 初始化流程
+## 一个 CUDA worker 如何启动
 
 {{< trace >}}
-title: 一个 CUDA worker 的启动次序
+title: "一个 CUDA worker 的启动次序"
 actors: ["执行器", "Worker", "设备"]
 steps:
   - from: 0
     to: 1
-    label: "创建 rank 0"
-    detail: "执行器把本进程的 rank 与模型配置交给 worker。"
+    label: "创建本地 worker"
+    detail: "示例只有一张卡，记录 rank 0 和模型配置。"
   - from: 1
     to: 2
-    label: "选择设备"
-    detail: "worker 绑定本地设备并参与配置要求的通信组初始化。"
+    label: "绑定设备"
+    detail: "初始化本地运行环境，建立所需的进程组。多卡时要同时检查其他 rank。"
   - from: 1
     to: 1
-    label: "创建 runner"
-    detail: "worker 按配置选择模型执行器，随后加载权重。"
+    label: "选择 runner"
+    detail: "从配置选择实现，之后逐批调用会重复使用这个对象。"
   - from: 1
     to: 2
-    label: "准备运行"
-    detail: "权重、缓存和运行缓冲准备好后，执行器才可以提交第一个批次。"
+    label: "载入权重"
+    detail: "模型加载器将检查点中的相应参数放到目标设备。"
+  - from: 1
+    to: 2
+    label: "准备 KV 空间"
+    detail: "依据可用容量和缓存规格初始化缓存。图捕获等准备工作取决于配置。"
+  - from: 0
+    to: 1
+    label: "提交首批"
+    detail: "权重和缓存就绪后，才开始本例的请求计算。"
 {{< /trace >}}
 
----
-
-## 5. ModelRunner 详解
-
-### 5.1 GPUModelRunner 类
-
-```python
-# vllm/v1/worker/gpu_model_runner.py
-
-class GPUModelRunner:
-    """GPU 模型执行器"""
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        self.vllm_config = vllm_config
-        self.device = device
-        self.model: nn.Module | None = None
-
-        # KV Cache 配置
-        self.kv_caches: list[torch.Tensor] = []
-        self.block_size = vllm_config.cache_config.block_size
-
-        # 输入处理
-        self.input_batch = GPUInputBatch(...)
-
-    def load_model(self):
-        """加载模型"""
-        from vllm.model_executor.model_loader import get_model
-
-        self.model = get_model(
-            model_config=self.model_config,
-            load_config=self.load_config,
-            device_config=self.device_config,
-            parallel_config=self.parallel_config,
-            scheduler_config=self.scheduler_config,
-        )
-
-    def execute_model(
-        self,
-        scheduler_output: SchedulerOutput,
-    ) -> ModelRunnerOutput:
-        """执行模型前向传播"""
-
-        # 1. 准备输入
-        model_input = self._prepare_inputs(scheduler_output)
-
-        # 2. 执行前向传播
-        with torch.inference_mode():
-            hidden_states = self.model(
-                input_ids=model_input.input_ids,
-                positions=model_input.positions,
-                kv_caches=self.kv_caches,
-                attn_metadata=model_input.attn_metadata,
-            )
-
-        # 3. 计算 logits
-        logits = self.model.compute_logits(hidden_states)
-
-        # 4. 返回输出
-        return ModelRunnerOutput(
-            logits=logits,
-            ...
-        )
-```
-
-### 5.2 execute_model 流程
-
-```mermaid
-flowchart TD
-    A[execute_model 开始] --> B[_prepare_inputs]
-
-    subgraph input_prep["输入准备"]
-        B --> B1[处理 token IDs]
-        B1 --> B2[计算位置编码]
-        B2 --> B3[构建 attention metadata]
-        B3 --> B4[更新 block table]
-    end
-
-    B4 --> C[model forward]
-
-    subgraph forward_pass["前向传播"]
-        C --> C1[Embedding]
-        C1 --> C2[Transformer Layers]
-        C2 --> C3[每层 - Attention + FFN]
-        C3 --> C4[LM Head]
-    end
-
-    C4 --> D[compute_logits]
-    D --> E[返回 ModelRunnerOutput]
-```
-
----
-
-## 6. KV Cache 管理
-
-### 6.1 Worker 端的 KV Cache
-
-```python
-# vllm/v1/worker/gpu_worker.py
-
-def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
-    """初始化 KV Cache"""
-    self.cache_config.num_gpu_blocks = num_gpu_blocks
-    self.cache_config.num_cpu_blocks = num_cpu_blocks
-
-def initialize_from_config(self, kv_cache_configs: list[KVCacheConfig]) -> None:
-    """根据配置初始化 KV Cache"""
-    self.model_runner.initialize_kv_cache(kv_cache_configs)
-```
-
-### 6.2 KV Cache Tensor 布局
-
-```python
-# KV Cache 的形状
-#     ↑        ↑      ↑          ↑         ↑
-
-kv_cache_shape = (16, 2, 8, 16, 128)
-kv_cache = torch.empty(kv_cache_shape, dtype=torch.float16, device="cuda")
-```
-
-### 6.3 Block Table 使用
-
-```python
-# vllm/v1/worker/block_table.py
-
-class BlockTable:
-    """管理每个序列的 block 映射"""
-
-    def __init__(self, max_num_seqs: int, max_num_blocks_per_seq: int):
-        # [max_num_seqs, max_num_blocks_per_seq]
-        self.block_table = torch.zeros(
-            (max_num_seqs, max_num_blocks_per_seq),
-            dtype=torch.int32,
-            device="cuda",
-        )
-
-    def update(self, req_index: int, block_ids: list[int]):
-        """更新请求的 block 映射"""
-        num_blocks = len(block_ids)
-        self.block_table[req_index, :num_blocks] = torch.tensor(
-            block_ids, dtype=torch.int32
-        )
-```
-
----
-
-## 7. 分布式执行
-
-### 7.1 张量并行（Tensor Parallelism）
-
-```mermaid
-graph LR
-    subgraph gpu0["GPU 0"]
-        A0[输入] --> L0[Linear 分片 0]
-        L0 --> R0[部分结果]
-    end
-
-    subgraph gpu1["GPU 1"]
-        A1[输入] --> L1[Linear 分片 1]
-        L1 --> R1[部分结果]
-    end
-
-    R0 --> AllReduce
-    R1 --> AllReduce
-    AllReduce --> Output[完整输出]
-```
-
-### 7.2 流水线并行（Pipeline Parallelism）
-
-```mermaid
-graph LR
-    subgraph stage0["Stage 0 - GPU 0"]
-        L0_6[Layers 0-5]
-    end
-
-    subgraph stage1["Stage 1 - GPU 1"]
-        L6_12[Layers 6-11]
-    end
-
-    subgraph stage2["Stage 2 - GPU 2"]
-        L12_18[Layers 12-17]
-    end
-
-    subgraph stage3["Stage 3 - GPU 3"]
-        L18_24[Layers 18-23]
-    end
-
-    Input --> L0_6
-    L0_6 -->|激活值| L6_12
-    L6_12 -->|激活值| L12_18
-    L12_18 -->|激活值| L18_24
-    L18_24 --> Output
-```
-
-### 7.3 collective_rpc 通信
-
-```mermaid
-sequenceDiagram
-    participant Exec as Executor
-    participant W0 as Worker 0
-    participant W1 as Worker 1
-    participant W2 as Worker 2
-
-    Exec->>W0: execute_model(scheduler_output)
-    Exec->>W1: execute_model(scheduler_output)
-    Exec->>W2: execute_model(scheduler_output)
-
-    Note over W0,W2: 并行执行前向传播
-
-    par TP AllReduce
-        W0->>W1: 交换中间结果
-        W1->>W2: 交换中间结果
-        W2->>W0: 交换中间结果
-    end
-
-    W0-->>Exec: result_0
-    W1-->>Exec: result_1
-    W2-->>Exec: result_2
-
-    Note over Exec: 只使用 driver worker 的结果
-```
-
----
-
-## 8. 性能优化
-
-### 8.1 CUDA Graph
-
-```python
-# vllm/v1/worker/gpu_model_runner.py
-
-def _capture_cuda_graph(self, ...):
-    """捕获 CUDA Graph 以减少启动开销"""
-
-    # 预热
-    for _ in range(3):
-        self.model(...)
-
-    # 捕获
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        output = self.model(...)
-
-    return graph, output
-
-def execute_model_with_cuda_graph(self, ...):
-    """使用 CUDA Graph 执行"""
-    # 重放预捕获的计算图
-    self.cuda_graph.replay()
-    return self.graph_output
-```
-
-### 8.2 内存优化
-
-```python
-# Worker 的 sleep/wake_up 机制
-def sleep(self, level: int = 1) -> None:
-    """释放内存进入睡眠模式"""
-    from vllm.device_allocator.cumem import CuMemAllocator
-
-    allocator = CuMemAllocator.get_instance()
-
-    if level == 2:
-        # 保存 buffer 到 CPU
-        self._sleep_saved_buffers = {
-            name: buffer.cpu().clone()
-            for name, buffer in self.model.named_buffers()
-        }
-
-    # 释放 GPU 内存
-    allocator.sleep(offload_tags=("weights",) if level == 1 else tuple())
-
-def wake_up(self, tags: list[str] | None = None) -> None:
-    """从睡眠模式唤醒"""
-    allocator = CuMemAllocator.get_instance()
-    allocator.wake_up(tags)
-
-    # 恢复 buffer
-    if self._sleep_saved_buffers:
-        for name, buffer in self.model.named_buffers():
-            buffer.data.copy_(self._sleep_saved_buffers[name].data)
-```
-
----
-
-## 9. 代码位置速查
-
-| 组件 | 文件 | 关键类/函数 |
-|-----|------|------------|
-| Executor 基类 | `vllm/v1/executor/abstract.py` | `Executor` |
-| 单进程 Executor | `vllm/v1/executor/uniproc_executor.py` | `UniProcExecutor` |
-| 多进程 Executor | `vllm/v1/executor/multiproc_executor.py` | `MultiprocExecutor` |
-| Ray Executor | `vllm/v1/executor/ray_executor_v2.py` | `RayExecutorV2` |
-| Worker 基类 | `vllm/v1/worker/worker_base.py` | `WorkerBase` |
-| GPU Worker | `vllm/v1/worker/gpu_worker.py` | `Worker` |
-| GPU ModelRunner | `vllm/v1/worker/gpu_model_runner.py` | `GPUModelRunner` |
-| Block Table | `vllm/v1/worker/block_table.py` | `BlockTable` |
-
----
-
-## 导航
-
-- 上一篇：[入口点分析](01-entry-points.md)
-- 下一篇：[模型前向传播](03-model-forward.md)
-- [返回目录](/vllm/00-overview/overview/)
+[设备初始化](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu_worker.py#L449)和[权重加载](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu_worker.py#L594)属于启动过程。若首批一直没入场，先分清加载、容量分析、编译、捕获分别走到了哪里。
+
+## 为什么 execute_model 返回 None 后还能生成文字
+
+以下固定普通文本生成、单卡、无流水线并行，使用 `v1/worker/gpu_model_runner.py`，沿 `EngineCore.step` 而非批次队列调试。核心发出一次非阻塞执行，得到一个未来结果。该结果解析为 None 时，核心再取样。模型前向产生的 logits（词表分数）留在执行侧，中间不必交给调度器。
+
+{{< trace >}}
+title: "一批输入分两次调用完成"
+actors: ["核心", "执行器", "模型执行器"]
+steps:
+  - from: 0
+    to: 1
+    label: "execute_model"
+    detail: "核心发送 SchedulerOutput。执行器负责把调用派发给本地 worker。"
+  - from: 1
+    to: 2
+    label: "准备与前向"
+    detail: "示例中 A、B 共四个输入位置，先准备 token ID、位置和缓存写入槽。"
+  - from: 2
+    to: 2
+    label: "保存中间状态"
+    detail: "把调度信息、logits 和后续采样所需数据放入 execute_model_state。"
+  - from: 2
+    to: 1
+    label: "返回 None"
+    detail: "本次前向已启动，没有在这个返回值里携带词表分数。"
+  - from: 1
+    to: 0
+    label: "取得结果"
+    detail: "核心取得未来结果，发现还需采样。"
+  - from: 0
+    to: 1
+    label: "sample_tokens"
+    detail: "此时可带上语法约束，普通无约束请求不需要额外的词表限制。"
+  - from: 1
+    to: 2
+    label: "取用已存状态"
+    detail: "执行侧使用本批 logits 得到各请求的新增 ID。"
+  - from: 2
+    to: 0
+    label: "结果经执行器返回"
+    detail: "核心取到对应批次的模型结果，将它与原调度输出一同交给调度器。"
+{{< /trace >}}
+
+可按下面的顺序设置断点。每步都要用批次与请求索引核对，特别是启用异步调度时。
+
+1. [核心的提交与取样分支](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/core.py#L677-L693)检查 `future.result()` 的实际值。已经有结果时不会再次调用采样。
+2. [执行器的方法](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/executor/abstract.py#L254-L295)与 [Worker 的分发入口](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu_worker.py#L1327-L1355)把执行与采样分别暴露给调用方。
+3. [保存 ExecuteModelState 并返回](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu_model_runner.py#L4233-L4252)后，转到 [sample_tokens](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu_model_runner.py#L4270-L4296)。遇到池化、跨流水段传递或只处理 KV 连接器时，要按具体返回类型追踪。
+4. [ModelRunnerOutput](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/outputs.py#L267-L282)用 `req_ids`、`req_id_to_index` 与 `sampled_token_ids` 保持请求到输出行的对应关系。不同请求这一轮得到的 ID 数量可能不同。
+
+## 多卡时哪两种通信容易混在一起
+
+一次控制调用可能要求多个 worker 执行同一方法。设备计算中又可能发生集合通信。这两个时刻都出现“多个参与者”，传输的对象完全不同。
+
+| 边界 | 例子 | 卡住时先看 |
+|---|---|---|
+| 执行器到 worker | 发送本轮计划或初始化命令 | 各 worker 是否收到同一轮调用、是否有进程先退出 |
+| 同段张量并行 | 两个行分片算出局部积，再对相同形状的结果求和 | 各 rank 是否进入同一组、同一位置的 collective |
+| 流水段之间 | 上一段把中间激活传给下一段 | 发送与接收的批号、形状和先后次序 |
+
+[模型前向](/vllm/04-code-walkthrough/03-model-forward/)展开第二步中实际计算的内容。[分布式推理](/vllm/05-advanced-topics/03-distributed-inference/)用四张卡演示一次层内归约和跨段传送。

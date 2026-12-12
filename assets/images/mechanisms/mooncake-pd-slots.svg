@@ -1,81 +1,86 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 464 254" role="img" aria-labelledby="mooncake-pd-slots-title">
-  <title id="mooncake-pd-slots-title">源块 11、12 怎样填入目标块 31、32</title>
-  <desc>上排是 P 的物理块，下排是 D 已经持有或刚分配的目标位置。</desc>
-  <text x="15" y="27" text-anchor="start" class="diagram-title">源块 11、12 怎样填入目标块 31、32</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 322" role="img" aria-labelledby="mooncake-pd-slots-title">
+  <title id="mooncake-pd-slots-title">已有前 16 个位置，余下两块怎么传</title>
+  <desc>同一列对应同一段 token。P 的物理号和 D 的物理号分别属于两个设备。</desc>
+  <text class="diagram-title" x="14" y="28" text-anchor="start">已有前 16 个位置，余下两块怎么传</text>
+  <text class="subhead" x="13" y="62" text-anchor="start">位置</text>
+  <text class="subhead" x="13" y="103" text-anchor="start">P 源</text>
+  <text class="subhead" x="13" y="211" text-anchor="start">D 端</text>
+  <text class="note" x="115" y="63" text-anchor="middle">0–15</text>
+  <rect class="idle" x="62" y="80" width="106" height="35" rx="5"/>
+  <text class="label" x="115" y="103" text-anchor="middle">P 7</text>
+  <text class="note" x="240" y="63" text-anchor="middle">16–31</text>
+  <rect class="stored" x="187" y="80" width="106" height="35" rx="5"/>
+  <text class="label" x="240" y="103" text-anchor="middle">P 11</text>
+  <text class="note" x="365" y="63" text-anchor="middle">32–47</text>
+  <rect class="stored" x="312" y="80" width="106" height="35" rx="5"/>
+  <text class="label" x="365" y="103" text-anchor="middle">P 12</text>
+  <rect class="stored" x="62" y="188" width="106" height="35" rx="5"/>
+  <text class="label" x="115" y="211" text-anchor="middle">本地命中</text>
+  <text class="note" x="115" y="156" text-anchor="middle">无需搬运</text>
   <g data-frame="0">
-    <title>先扣除 D 的本地前缀</title>
-    <desc>提示有 48 个 token，每块 16 个。D 已有第一块，仍需接收 32 个 token。</desc>
-    <text x="16" y="75" text-anchor="start" class="subhead">P 源块</text>
-    <text x="16" y="188" text-anchor="start" class="subhead">D 目标</text>
-    <rect x="85" y="52" width="84" height="38" rx="5" class="idle"/>
-    <text x="127.0" y="76.0" text-anchor="middle" class="label">P 7</text>
-    <text x="127" y="111" text-anchor="middle" class="note">0–15</text>
-    <rect x="83" y="165" width="88" height="38" rx="5" class="stored"/>
-    <text x="127.0" y="189.0" text-anchor="middle" class="label">本地命中</text>
-    <rect x="219" y="52" width="84" height="38" rx="5" class="stored"/>
-    <text x="261.0" y="76.0" text-anchor="middle" class="label">P 11</text>
-    <text x="261" y="111" text-anchor="middle" class="note">16–31</text>
-    <rect x="217" y="165" width="88" height="38" rx="5" class="idle"/>
-    <text x="261.0" y="189.0" text-anchor="middle" class="label">D 31</text>
-    <rect x="343" y="52" width="84" height="38" rx="5" class="stored"/>
-    <text x="385.0" y="76.0" text-anchor="middle" class="label">P 12</text>
-    <text x="385" y="111" text-anchor="middle" class="note">32–47</text>
-    <rect x="341" y="165" width="88" height="38" rx="5" class="idle"/>
-    <text x="385.0" y="189.0" text-anchor="middle" class="label">D 32</text>
-    <text x="16" y="237" text-anchor="start" class="note">D 已命中前 16 个 token，后两块等待填充。</text>
+    <title>扣除本地前缀</title>
+    <desc>P 有三块，D 已有第一块的内容。D 只为第二、第三块登记目的槽。</desc>
+    <path class="edge" d="M240 118 L240 184" stroke-dasharray="5 4"/>
+    <path class="edge" d="M235 177 L240 184 L245 177"/>
+    <rect class="idle" x="187" y="188" width="106" height="35" rx="5"/>
+    <text class="label" x="240" y="211" text-anchor="middle">D 31 · 待写</text>
+    <path class="edge" d="M365 118 L365 184" stroke-dasharray="5 4"/>
+    <path class="edge" d="M360 177 L365 184 L370 177"/>
+    <rect class="idle" x="312" y="188" width="106" height="35" rx="5"/>
+    <text class="label" x="365" y="211" text-anchor="middle">D 32 · 待写</text>
+    <text class="subhead" x="14" y="254" text-anchor="start">匹配</text>
+    <text class="number" x="260" y="254" text-anchor="middle">48 − 16 = 32 个位置</text>
+    <rect class="idle" x="13" y="274" width="414" height="33" rx="5"/>
+    <text class="label" x="220" y="296" text-anchor="middle">等待目标数据</text>
   </g>
   <g data-frame="1" display="none">
-    <title>对齐源与目的</title>
-    <desc>P 保留源块表的后两项。D 发出目标 31、32 和注册区域，在本例中两对完整范围可以合并。</desc>
-    <text x="16" y="75" text-anchor="start" class="subhead">P 源块</text>
-    <text x="16" y="188" text-anchor="start" class="subhead">D 目标</text>
-    <rect x="85" y="52" width="84" height="38" rx="5" class="idle"/>
-    <text x="127.0" y="76.0" text-anchor="middle" class="label">P 7</text>
-    <text x="127" y="111" text-anchor="middle" class="note">0–15</text>
-    <rect x="83" y="165" width="88" height="38" rx="5" class="stored"/>
-    <text x="127.0" y="189.0" text-anchor="middle" class="label">本地命中</text>
-    <rect x="219" y="52" width="84" height="38" rx="5" class="stored"/>
-    <text x="261.0" y="76.0" text-anchor="middle" class="label">P 11</text>
-    <text x="261" y="111" text-anchor="middle" class="note">16–31</text>
-    <rect x="217" y="165" width="88" height="38" rx="5" class="idle"/>
-    <text x="261.0" y="189.0" text-anchor="middle" class="label">D 31</text>
-    <rect x="343" y="52" width="84" height="38" rx="5" class="stored"/>
-    <text x="385.0" y="76.0" text-anchor="middle" class="label">P 12</text>
-    <text x="385" y="111" text-anchor="middle" class="note">32–47</text>
-    <rect x="341" y="165" width="88" height="38" rx="5" class="idle"/>
-    <text x="385.0" y="189.0" text-anchor="middle" class="label">D 32</text>
-    <path d="M 261 116 V 156" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="2" opacity="1" stroke-dasharray="3 3"/>
-    <path d="M257 151 L261 159 L265 151" class="edge"/>
-    <path d="M 385 116 V 156" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="2" opacity="1" stroke-dasharray="3 3"/>
-    <path d="M381 151 L385 159 L389 151" class="edge"/>
-    <text x="16" y="237" text-anchor="start" class="note">源、目的两边连续；本例可以合成 512 字节。</text>
+    <title>对齐两对位置</title>
+    <desc>P 取源块表后缀。源 11、12 和目标 31、32 分别连续，示例区域允许合并。</desc>
+    <path class="edge" d="M240 118 L240 184"/>
+    <path class="edge" d="M235 177 L240 184 L245 177"/>
+    <circle class="packet" cx="240" cy="175" r="4.5" data-dx="0" data-dy="-57"/>
+    <rect class="fresh" x="187" y="188" width="106" height="35" rx="5"/>
+    <text class="label" x="240" y="211" text-anchor="middle">D 31 · 写入</text>
+    <path class="edge" d="M365 118 L365 184"/>
+    <path class="edge" d="M360 177 L365 184 L370 177"/>
+    <circle class="packet" cx="365" cy="175" r="4.5" data-dx="0" data-dy="-57"/>
+    <rect class="fresh" x="312" y="188" width="106" height="35" rx="5"/>
+    <text class="label" x="365" y="211" text-anchor="middle">D 32 · 写入</text>
+    <text class="subhead" x="14" y="254" text-anchor="start">传输</text>
+    <text class="number" x="260" y="254" text-anchor="middle">完整块可合成 512 B 的一段</text>
+    <rect class="idle" x="13" y="274" width="414" height="33" rx="5"/>
+    <text class="label" x="220" y="296" text-anchor="middle">检查传输完成状态</text>
   </g>
   <g data-frame="2" display="none">
-    <title>写入并确认完成</title>
-    <desc>P 写入目的范围，随后返回交接结果。D 等全部必需传输成功后才让模型使用相应块。</desc>
-    <text x="16" y="75" text-anchor="start" class="subhead">P 源块</text>
-    <text x="16" y="188" text-anchor="start" class="subhead">D 目标</text>
-    <rect x="85" y="52" width="84" height="38" rx="5" class="idle"/>
-    <text x="127.0" y="76.0" text-anchor="middle" class="label">P 7</text>
-    <text x="127" y="111" text-anchor="middle" class="note">0–15</text>
-    <rect x="83" y="165" width="88" height="38" rx="5" class="stored"/>
-    <text x="127.0" y="189.0" text-anchor="middle" class="label">本地命中</text>
-    <rect x="219" y="52" width="84" height="38" rx="5" class="stored"/>
-    <text x="261.0" y="76.0" text-anchor="middle" class="label">P 11</text>
-    <text x="261" y="111" text-anchor="middle" class="note">16–31</text>
-    <rect x="217" y="165" width="88" height="38" rx="5" class="stored"/>
-    <text x="261.0" y="189.0" text-anchor="middle" class="label">D 31</text>
-    <rect x="343" y="52" width="84" height="38" rx="5" class="stored"/>
-    <text x="385.0" y="76.0" text-anchor="middle" class="label">P 12</text>
-    <text x="385" y="111" text-anchor="middle" class="note">32–47</text>
-    <rect x="341" y="165" width="88" height="38" rx="5" class="stored"/>
-    <text x="385.0" y="189.0" text-anchor="middle" class="label">D 32</text>
-    <path d="M 261 116 V 156" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="2" opacity="1" stroke-dasharray="none"/>
-    <path d="M257 151 L261 159 L265 151" class="edge"/>
-    <circle cx="261" cy="149" r="5" class="packet" data-dx="0" data-dy="-31"/>
-    <path d="M 385 116 V 156" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="2" opacity="1" stroke-dasharray="none"/>
-    <path d="M381 151 L385 159 L389 151" class="edge"/>
-    <circle cx="385" cy="149" r="5" class="packet" data-dx="0" data-dy="-31"/>
-    <text x="16" y="237" text-anchor="start" class="note">收到成功结果后，D 报告这两个目标块可用。</text>
+    <title>成功路径</title>
+    <desc>传输成功，D 收齐所需结果且没有错误块，两块都可使用。</desc>
+    <path class="edge" d="M240 118 L240 184"/>
+    <path class="edge" d="M235 177 L240 184 L245 177"/>
+    <rect class="stored" x="187" y="188" width="106" height="35" rx="5"/>
+    <text class="label" x="240" y="211" text-anchor="middle">D 31 · 可读</text>
+    <path class="edge" d="M365 118 L365 184"/>
+    <path class="edge" d="M360 177 L365 184 L370 177"/>
+    <rect class="stored" x="312" y="188" width="106" height="35" rx="5"/>
+    <text class="label" x="365" y="211" text-anchor="middle">D 32 · 可读</text>
+    <text class="subhead" x="14" y="254" text-anchor="start">成功</text>
+    <text class="number" x="260" y="254" text-anchor="middle">接收结束，所需目标均有效</text>
+    <rect class="stored" x="13" y="274" width="414" height="33" rx="5"/>
+    <text class="label" x="220" y="296" text-anchor="middle">允许使用两块</text>
+  </g>
+  <g data-frame="3" display="none">
+    <title>另一种结局</title>
+    <desc>若这次接收失败，唤醒等待者也要同时报告错误。图示将两个目标都标为无效，不允许据此继续生成。</desc>
+    <path class="edge" d="M240 118 L240 184" stroke-dasharray="5 4"/>
+    <path class="edge" d="M235 177 L240 184 L245 177"/>
+    <rect class="fresh" x="187" y="188" width="106" height="35" rx="5"/>
+    <text class="label" x="240" y="211" text-anchor="middle">D 31 · 无效</text>
+    <path class="edge" d="M365 118 L365 184" stroke-dasharray="5 4"/>
+    <path class="edge" d="M360 177 L365 184 L370 177"/>
+    <rect class="fresh" x="312" y="188" width="106" height="35" rx="5"/>
+    <text class="label" x="365" y="211" text-anchor="middle">D 32 · 无效</text>
+    <text class="subhead" x="14" y="254" text-anchor="start">失败</text>
+    <text class="number" x="260" y="254" text-anchor="middle">接收结束，错误块仍不可读</text>
+    <rect class="fresh" x="13" y="274" width="414" height="33" rx="5"/>
+    <text class="label" x="220" y="296" text-anchor="middle">按错误块处理，禁止使用</text>
   </g>
 </svg>

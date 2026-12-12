@@ -1,9 +1,18 @@
 ---
 title: "UCM 的启动补丁如何选择版本"
+description: "把解释器启动、首次模块导入、版本分派和补丁触发分开，逐进程核对加载结果。"
 weight: 4
 ---
 
 启动 `vllm serve` 之前设置 `ENABLE_UCM_PATCH=1`。当 Python 载入 UCM 安装的启动钩子时，UCM 读取 vLLM 和 vLLM-Ascend 的版本，选择适用补丁并将集成逻辑装入相应进程。不同版本有不同的 scheduler、worker 或缓存布局入口，故障排查应看实际分支。[启动钩子](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/integration/vllm/patch/boot_patch.py) · [版本分派](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/integration/vllm/patch/apply_patch.py)
+
+## 如何判断补丁生效到哪一步
+
+| 观察 | 首先核对 |
+|---|---|
+| API 端能找到 UCM，worker 端没有启动钩子 | 分别打印两端的 `sys.executable` 与包路径，确认该解释器加载了对应的 .pth |
+| 顶层模块已导入，预期补丁没有出现 | 记录原始版本号、平台与配置开关，再找具体的版本目录 |
+| 包装函数存在，但症状没有变化 | 给同一请求检查触发条件，例如这步是否真的含同步加载任务 |
 
 ## 跟踪当前镜像的版本
 
@@ -40,6 +49,11 @@ steps:
     to: 3
     label: "选择补丁"
     detail: "包装后的加载流程检查是否启用、版本及平台，再安装匹配的钩子。"
+  - from: 0
+    to: 0
+    label: "按条件选择分支"
+    detail: "启用条件或版本分支不匹配时，不能以导入成功断定目标函数已被包装。核对当前进程的实际函数与调用。"
+
 {{< /trace >}}
 
 ## 一个进程生效，另一个为什么没有生效

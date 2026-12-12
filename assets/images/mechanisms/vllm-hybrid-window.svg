@@ -64,7 +64,7 @@
     <text x="345.5" y="166.0" class="label" text-anchor="middle">5</text>
     <rect x="377" y="144" width="45" height="34" rx="5" class="idle"/>
     <text x="399.5" y="166.0" class="label" text-anchor="middle">6</text>
-    <text x="15" y="224" class="note" text-anchor="start">窗口左移；第一块中仍需位置 2</text>
+    <text x="15" y="224" class="note" text-anchor="start">窗口右移到 2–5，仍需块 A 的位置 2</text>
   </g>
   <g data-frame="2" display="none">
     <title>处理位置 6</title>
@@ -93,6 +93,6 @@
     <text x="345.5" y="166.0" class="label" text-anchor="middle">5</text>
     <rect x="377" y="144" width="45" height="34" rx="5" class="fresh"/>
     <text x="399.5" y="166.0" class="label" text-anchor="middle">6</text>
-    <text x="15" y="224" class="note" text-anchor="start">第一块已完全落在窗口外</text>
+    <text x="15" y="224" class="note" text-anchor="start">窗口覆盖 3–6，已不读块 A</text>
   </g>
 </svg>

@@ -1,573 +1,84 @@
 ---
 title: "调试指南"
 weight: 1
+description: "围绕同一个请求标识核对日志、进程和源码断点，从最后成功的一步选择下一项检查。"
 ---
 
-## 先确定请求在哪一层停止推进
+调试一条迟迟没有回复的请求，先找到最后一次能证明它仍在推进的事件。前端已经接收，不代表调度器已经准入。设备生成了一个 ID，也不代表反分词器已经有字可以发送。
 
-按 HTTP 接收、输入处理、进入调度队列、模型执行、返回响应记录一个请求，跨进程时带同一请求标识。然后选择指标去验证具体一段，避免将端到端耗时直接归因给 GPU 内核。 [0.5.23 运行观测](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/advanced_features/observability.mdx)
+## 先获得可重复的输入
 
-## 日志系统
-
-### 日志级别
-
-SGLang 使用 Python logging 模块：
-
-```python
-import logging
-
-# 设置日志级别
-logging.basicConfig(level=logging.DEBUG)
-
-# 或通过环境变量
-# export SGLANG_LOG_LEVEL=DEBUG
-```
-
-### 启用详细日志
+按[快速开始](/sglang/01-getting-started/02-quick-start/)选定模型，以单条短请求作为对照。记录 SGLang 版本、设备、完整启动参数、是否开启流式及返回的模型名。以下示例让 shell 保存服务的标准输出与错误输出，同时启用服务指标。运行前确认本机 30000 端口未被其他服务占用。
 
 ```bash
-# 启动时启用调试日志
-python -m sglang.launch_server \
-    --model-path meta-llama/Llama-3.1-8B-Instruct \
-    --log-level debug
+sglang serve Qwen/Qwen3-0.6B --host 127.0.0.1 --port 30000 \
+  --log-level debug --enable-metrics 2>&1 | tee -a server.log
 ```
 
-### 日志位置
+这里的 `server.log` 是当前命令写出的文件。默认不会自动记录所有请求内容。仅在隔离的测试环境中，使用无敏感信息的输入验证额外请求日志，具体开关见[运行观测说明](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/advanced_features/observability.mdx)。Prometheus 的 `/metrics` 返回聚合指标，不能用它还原一条连接的全部事件。
 
-```mermaid
-graph TB
-    subgraph logs["日志输出位置"]
-        CONSOLE["控制台输出"]
-        FILE["日志文件<br/>~/.sglang/logs/"]
-        METRICS["指标日志<br/>Prometheus"]
+## 一个请求跨越哪些断点
 
-        SERVER["Server"] --> CONSOLE
-        SERVER --> FILE
-        SERVER --> METRICS
-    end
-```
+{{< trace >}}
+title: "R7 的最后一次推进在哪里"
+actors: ["前端", "调度进程", "模型执行", "反分词"]
+steps:
+  - from: 0
+    to: 0
+    label: "收到 R7"
+    detail: "确认外部请求和内部 rid 的对应。记录前端 PID、消息模板与输入长度，不记录正文也能做关联。"
+  - from: 0
+    to: 1
+    label: "分词完成"
+    detail: "同一 rid 的输入进入调度。若迟迟未入批，检查排队、缓存和可用行。"
+  - from: 1
+    to: 2
+    label: "提交第 12 批"
+    detail: "用批号和 rank 检查设备输入行。模型执行在某些配置下与调度位于同一进程。"
+  - from: 2
+    to: 1
+    label: "取回输出"
+    detail: "核对这一批是否真的有属于 R7 的新 ID，分块中间轮可能没有。"
+  - from: 1
+    to: 3
+    label: "提交反分词"
+    detail: "只有达到发送条件的增量才进入此路径。"
+  - from: 3
+    to: 0
+    label: "交回前端"
+    detail: "若文字已经送到前端，继续检查流式封装、代理缓冲和客户端。"
+{{< /trace >}}
 
----
+| 最后看到的状态 | 下一处观察入口 |
+|---|---|
+| HTTP 已接收 | [generate_request](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L895) 中的单条状态与输入 ID |
+| 已经投递 | [调度循环](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/scheduler.py#L2026-L2056) 的 plan.batch_to_run |
+| 某个 rank 已进入前向 | [ModelRunner](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/model_executor/model_runner.py#L1963) 和其他 rank 的最后一次通信 |
+| 新 ID 已产生 | [反分词状态](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/detokenizer_manager.py#L393-L427) 中的偏移与终止标志 |
+| 已经发出文字 | [前端接收与通知](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L2774-L2787) 及客户端事件 |
 
-## 关键断点位置
+## 把日志放到同一条线上
 
-### 请求处理流程
-
-```mermaid
-graph TB
-    subgraph breakpoints["关键断点"]
-        BP1["HTTP 接收<br/>http_server.py"]
-        BP2["Tokenize<br/>tokenizer_manager.py"]
-        BP3["调度<br/>scheduler.py"]
-        BP4["前向<br/>model_runner.py"]
-        BP5["Detokenize<br/>detokenizer_manager.py"]
-
-        BP1 --> BP2 --> BP3 --> BP4 --> BP5
-    end
-```
-
-### 1. HTTP 服务入口
-
-**文件**: `python/sglang/srt/entrypoints/http_server.py`
+以下是为练习检索而构造的日志，字段名是示例约定。实际部署可从已有 trace、断点或调试输出中整理出相同的几列。时间单位为相对同一基准的毫秒，无法对齐时钟时只比较各自进程内的时间差。
 
 ```python
-# 断点：接收请求
-@app.post("/v1/chat/completions")
-async def v1_chat_completions(request: ChatCompletionRequest):
-    # 在这里设置断点
-    # 可以检查：request 内容、headers、参数
-    pass
+records = [
+    "rid=R7 stage=received ms=0",
+    "rid=R8 stage=received ms=1",
+    "rid=R7 stage=tokenized ms=4",
+    "rid=R7 stage=scheduled ms=34",
+    "rid=R7 stage=first_id ms=40",
+]
+events = []
+for line in records:
+    fields = dict(item.split("=", 1) for item in line.split())
+    if fields["rid"] == "R7":
+        events.append((fields["stage"], int(fields["ms"])))
+for (before, a), (after, b) in zip(events, events[1:]):
+    print(before, after, b - a)
+assert events[-1] == ("first_id", 40)
 ```
 
-### 2. TokenizerManager
+运行后看到相邻间隔为 4、30、6 ms。样例缺少可见文字到达的记录，所以不能算出端到端首字延迟。若查不到 R7，先核对进程、记录级别和实际标识，避免对空样本求均值。对采用上述格式的日志，可用 `grep -F 'rid=R7 ' server.log` 精确定位。
 
-**文件**: `python/sglang/srt/managers/tokenizer_manager.py`
-
-```python
-# 断点：Tokenization
-async def _handle_chat_completions(self, obj):
-    # 检查：messages 解析、模板应用
-    prompt = self.tokenizer.apply_chat_template(...)
-
-    # 检查：token IDs
-    input_ids = self.tokenizer.encode(prompt)
-
-    # 断点位置
-    breakpoint()  # 或 import pdb; pdb.set_trace()
-```
-
-### 3. Scheduler
-
-**文件**: `python/sglang/srt/managers/scheduler.py`
-
-```python
-# 断点：调度决策
-def event_loop_normal(self):
-    # 检查：waiting_queue 状态
-    print(f"Waiting: {len(self.waiting_queue)}")
-
-    # 检查：running_batch 状态
-    print(f"Running: {len(self.running_batch)}")
-
-    # 断点：批处理组装
-    new_batch = self.get_next_batch_to_run()
-```
-
-### 4. ModelRunner
-
-**文件**: `python/sglang/srt/model_executor/model_runner.py`
-
-```python
-# 断点：前向计算
-def forward(self, forward_batch):
-    # 检查：batch 信息
-    print(f"Batch size: {forward_batch.batch_size}")
-    print(f"Forward mode: {forward_batch.forward_mode}")
-
-    # 检查：输入形状
-    print(f"Input shape: {forward_batch.input_ids.shape}")
-```
-
----
-
-## 多进程调试
-
-### 进程结构
-
-```mermaid
-graph TB
-    subgraph procs["进程结构"]
-        MAIN["Main Process<br/>HTTP Server"]
-        SCHED["Scheduler Process<br/>调度器"]
-        DETOK["Detokenizer Process<br/>解码器"]
-
-        MAIN -.->|"ZMQ"| SCHED
-        SCHED -.->|"ZMQ"| DETOK
-        DETOK -.->|"ZMQ"| MAIN
-    end
-```
-
-### 调试特定进程
-
-```python
-# 方法 1：在进程启动时添加断点
-def start_scheduler_process():
-    import debugpy
-    debugpy.listen(5678)
-    debugpy.wait_for_client()
-    # ... 正常启动
-
-# 方法 2：使用环境变量
-# export SGLANG_DEBUG_SCHEDULER=1
-```
-
-### VSCode 配置
-
-```json
-// .vscode/launch.json
-{
-    "version": "0.2.0",
-    "configurations": [
-        {
-            "name": "Attach to Scheduler",
-            "type": "python",
-            "request": "attach",
-            "connect": {
-                "host": "localhost",
-                "port": 5678
-            }
-        }
-    ]
-}
-```
-
----
-
-## 常用调试命令
-
-### 检查服务状态
-
-```bash
-# 健康检查
-curl http://localhost:30000/health
-
-# 获取模型信息
-curl http://localhost:30000/v1/models
-
-# 获取运行指标
-curl http://localhost:30000/metrics
-```
-
-### 检查 GPU 状态
-
-```bash
-# GPU 使用情况
-nvidia-smi
-
-# 持续监控
-watch -n 1 nvidia-smi
-
-# 详细内存信息
-nvidia-smi --query-gpu=memory.used,memory.free --format=csv
-```
-
-### 检查进程状态
-
-```bash
-# 查看 SGLang 进程
-ps aux | grep sglang
-
-# 查看进程树
-pstree -p <pid>
-
-# 查看进程打开的文件
-lsof -p <pid>
-```
-
----
-
-## 请求追踪
-
-### 添加请求 ID
-
-```python
-import uuid
-
-# 生成请求 ID
-request_id = str(uuid.uuid4())
-
-# 在日志中使用
-logger.info(f"[{request_id}] Processing request")
-logger.info(f"[{request_id}] Tokenization complete")
-logger.info(f"[{request_id}] Scheduled for execution")
-```
-
-### 追踪请求流程
-
-```python
-class RequestTracer:
-    def __init__(self, request_id):
-        self.request_id = request_id
-        self.timestamps = {}
-
-    def mark(self, stage):
-        self.timestamps[stage] = time.time()
-        logger.info(f"[{self.request_id}] {stage}")
-
-    def report(self):
-        stages = list(self.timestamps.keys())
-        for i, stage in enumerate(stages[1:], 1):
-            prev_stage = stages[i-1]
-            duration = self.timestamps[stage] - self.timestamps[prev_stage]
-            logger.info(f"{prev_stage} -> {stage}: {duration:.3f}s")
-```
-
-### 使用追踪器
-
-```python
-tracer = RequestTracer(request_id)
-
-tracer.mark("received")
-# ... tokenization
-tracer.mark("tokenized")
-# ... scheduling
-tracer.mark("scheduled")
-# ... forward
-tracer.mark("completed")
-
-tracer.report()
-```
-
----
-
-## 内存调试
-
-### 检查内存使用
-
-```python
-import torch
-
-def print_memory_stats():
-    """打印 GPU 内存统计"""
-    for i in range(torch.cuda.device_count()):
-        print(f"GPU {i}:")
-        print(f"  Allocated: {torch.cuda.memory_allocated(i) / 1e9:.2f} GB")
-        print(f"  Reserved:  {torch.cuda.memory_reserved(i) / 1e9:.2f} GB")
-        print(f"  Max Allocated: {torch.cuda.max_memory_allocated(i) / 1e9:.2f} GB")
-```
-
-### 内存泄漏检测
-
-```python
-import gc
-import tracemalloc
-
-# 开始追踪
-tracemalloc.start()
-
-# ... 运行代码 ...
-
-# 获取快照
-snapshot = tracemalloc.take_snapshot()
-top_stats = snapshot.statistics('lineno')
-
-print("Top 10 memory allocations:")
-for stat in top_stats[:10]:
-    print(stat)
-```
-
-### KV Cache 调试
-
-```python
-def debug_kv_cache(scheduler):
-    """调试 KV Cache 状态"""
-    cache = scheduler.tree_cache
-
-    print(f"Total nodes: {cache.total_size()}")
-    print(f"Evictable nodes: {cache.evictable_size()}")
-    print(f"Memory usage: {cache.memory_usage() / 1e9:.2f} GB")
-
-    # 打印缓存树结构
-    cache.print_tree()
-```
-
----
-
-## 性能调试
-
-### 添加计时器
-
-```python
-import time
-from contextlib import contextmanager
-
-@contextmanager
-def timer(name):
-    start = time.perf_counter()
-    yield
-    elapsed = time.perf_counter() - start
-    logger.info(f"{name}: {elapsed*1000:.2f}ms")
-
-# 使用
-with timer("forward"):
-    output = model.forward(batch)
-```
-
-### 批次统计
-
-```python
-def log_batch_stats(batch):
-    """记录批次统计信息"""
-    logger.info(f"Batch Stats:")
-    logger.info(f"  Size: {batch.batch_size}")
-    logger.info(f"  Mode: {batch.forward_mode}")
-    logger.info(f"  Prefill tokens: {batch.extend_num_tokens}")
-    logger.info(f"  Decode tokens: {batch.decode_num_tokens}")
-    logger.info(f"  Total tokens: {batch.input_ids.shape[0]}")
-```
-
----
-
-## 错误诊断
-
-### 常见错误类型
-
-```mermaid
-graph TB
-    subgraph errors["错误类型"]
-        OOM["OOM 错误"]
-        CUDA["CUDA 错误"]
-        TIMEOUT["超时错误"]
-        FORMAT["格式错误"]
-        MODEL["模型错误"]
-    end
-```
-
-### OOM 错误诊断
-
-```python
-try:
-    output = model.forward(batch)
-except torch.cuda.OutOfMemoryError as e:
-    logger.error("OOM Error!")
-    print_memory_stats()
-
-    # 尝试恢复
-    torch.cuda.empty_cache()
-    gc.collect()
-
-    # 减少批次大小重试
-    smaller_batch = reduce_batch_size(batch)
-    output = model.forward(smaller_batch)
-```
-
-### CUDA 错误诊断
-
-```bash
-# 启用同步执行以获取准确错误位置
-export CUDA_LAUNCH_BLOCKING=1
-
-# 启用 CUDA 调试
-export CUDA_DEVICE_DEBUG=1
-
-# 运行
-python -m sglang.launch_server ...
-```
-
-### 超时错误诊断
-
-```python
-import asyncio
-
-async def with_timeout(coro, timeout=30):
-    """带超时的协程执行"""
-    try:
-        return await asyncio.wait_for(coro, timeout=timeout)
-    except asyncio.TimeoutError:
-        logger.error(f"Operation timed out after {timeout}s")
-        # 打印当前状态
-        print_scheduler_state()
-        raise
-```
-
----
-
-## 调试工具
-
-### pdb 使用
-
-```python
-# 设置断点
-import pdb; pdb.set_trace()
-
-# 常用命令
-# n - 下一行
-# s - 进入函数
-# c - 继续执行
-# p var - 打印变量
-# l - 显示代码
-# w - 显示调用栈
-```
-
-### ipdb 增强调试
-
-```python
-# 安装
-# pip install ipdb
-
-import ipdb; ipdb.set_trace()
-
-# 更好的自动补全和语法高亮
-```
-
-### 远程调试 (debugpy)
-
-```python
-# 服务端
-import debugpy
-debugpy.listen(("0.0.0.0", 5678))
-print("Waiting for debugger...")
-debugpy.wait_for_client()
-
-# 客户端使用 VSCode 连接
-```
-
----
-
-## 日志分析
-
-### 日志格式
-
-```python
-# 标准日志格式
-logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
-)
-```
-
-### 关键日志模式
-
-```bash
-# 查找错误
-grep -i "error" server.log
-
-# 查找 OOM
-grep -i "out of memory" server.log
-
-# 查找特定请求
-grep "request_id=abc123" server.log
-
-# 查找慢请求
-grep "latency" server.log | awk '$NF > 1000'
-```
-
-### 日志聚合
-
-```python
-import re
-from collections import Counter
-
-def analyze_logs(log_file):
-    """分析日志统计"""
-    errors = Counter()
-    latencies = []
-
-    with open(log_file) as f:
-        for line in f:
-            # 统计错误
-            if "ERROR" in line:
-                error_type = re.search(r"ERROR.*?:(.*)", line)
-                if error_type:
-                    errors[error_type.group(1).strip()] += 1
-
-            # 收集延迟
-            latency_match = re.search(r"latency=(\d+\.?\d*)ms", line)
-            if latency_match:
-                latencies.append(float(latency_match.group(1)))
-
-    print("Top Errors:")
-    for error, count in errors.most_common(10):
-        print(f"  {count}: {error}")
-
-    print(f"\nLatency Stats:")
-    print(f"  Mean: {sum(latencies)/len(latencies):.2f}ms")
-    print(f"  Max: {max(latencies):.2f}ms")
-```
-
----
-
-## 调试检查清单
-
-### 启动问题
-
-```
-□ 模型路径是否正确?
-□ GPU 是否可用 (nvidia-smi)?
-□ CUDA 版本是否匹配?
-□ 是否有足够的 GPU 内存?
-□ 端口是否被占用?
-```
-
-### 运行问题
-
-```
-□ 请求格式是否正确?
-□ Token 限制是否合理?
-□ 是否有 OOM 错误?
-□ 是否有 CUDA 错误?
-□ 日志中是否有异常?
-```
-
-### 性能问题
-
-```
-□ GPU 利用率如何?
-□ 批次大小是否合适?
-□ 是否启用了优化?
-□ 是否有内存泄漏?
-□ 网络延迟是否正常?
-```
-
----
-
+请求仍有进度但耗时过长时，用[性能分析](/sglang/08-debugging/28-profiling/)对齐采样窗口。若已出现错误，保留最早的异常及其上下文，按[故障阶段](/sglang/08-debugging/29-troubleshooting/)检查。

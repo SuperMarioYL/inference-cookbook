@@ -1,7 +1,10 @@
 ---
 title: "分块策略与调度"
+description: "沿六行因果输入求块上界，再把调度策略、分段数量和有效位置分开计算。"
 weight: 2
 ---
+
+把 6 行查询分成 3 块，每块 2 行。在等长因果注意力里，它们分别需要读取 1、2、3 个 KV 块。先确定哪些位置确实要算，再决定谁去算、是否需要拆分任务。
 
 ## 目录
 
@@ -27,32 +30,11 @@ weight: 2
 | **块的执行顺序？** | `tile_scheduler.hpp` | SM 利用率、L2 Cache 命中率 |
 
 ```mermaid
-graph LR
-    subgraph input["输入参数"]
-        HD["headdim"]
-        MASK["masking 模式"]
-        SEQ["序列长度"]
-        GPU["GPU SM 数量"]
-    end
-
-    subgraph decide["分块决策"]
-        TS["tile_size.h<br/>确定块大小"]
-        BM["block.h<br/>确定有效块范围"]
-        SCHED["tile_scheduler.hpp<br/>确定执行顺序"]
-    end
-
-    subgraph exec["执行"]
-        KERNEL["CUDA Kernel<br/>逐块计算"]
-    end
-
-    HD --> TS
-    MASK --> TS
-    TS -->|"kBlockM, kBlockN"| BM
-    MASK --> BM
-    SEQ --> BM
-    BM -->|"n_block_min, n_block_max"| SCHED
-    GPU --> SCHED
-    SCHED -->|"WorkTileInfo"| KERNEL
+flowchart TD
+    A["输入长度、头维与设备"] --> B["选 tile 大小"]
+    B --> C["按 mask 算可见块范围"]
+    C --> D["估计拆分数与工作项"]
+    D --> E["调度到具体线程块"]
 ```
 
 ---
@@ -154,23 +136,13 @@ return {128, use_blockN_128 ? 128 : 176, true, true};
 
 标准 Causal Attention 需要对 $N \times N$ 矩阵应用下三角遮蔽。但逐元素检查遮蔽条件非常低效。Flash Attention 的关键优化是在 **块级别** 跳过完全不需要计算的块。
 
-{{< stateboard >}}
-title: "因果分块的上界随 Q 位置移动"
-rows: ["Q 行范围", "KV0 [0,1]", "KV1 [2,3]", "KV2 [4,5]"]
-steps:
-  - title: "从 Q 行 0、1 开始"
-    detail: "等长自注意力，每块两行。未来的两个 KV 块可整块跳过。"
-    cells: [["0–1"], ["逐项 mask"], ["跳过"], ["跳过"]]
-    focus: [[1, 0]]
-  - title: "移到 Q 行 2、3"
-    detail: "KV0 全部可见，KV1 穿过对角线，KV2 对这两行仍全在未来。"
-    cells: [["2–3"], ["整块可见"], ["逐项 mask"], ["跳过"]]
-    focus: [[2, 0]]
-  - title: "移到 Q 行 4、5"
-    detail: "前两个 KV 块全部可见，现在只有 KV2 需要逐项区分。"
-    cells: [["4–5"], ["整块可见"], ["整块可见"], ["逐项 mask"]]
-    focus: [[3, 0]]
-{{< /stateboard >}}
+| 查询行 | KV0 列 0–1 | KV1 列 2–3 | KV2 列 4–5 | 排他上界 |
+| --- | --- | --- | --- | --- |
+| 0–1 | 逐项遮蔽 | 跳过 | 跳过 | 1 |
+| 2–3 | 全部可见 | 逐项遮蔽 | 跳过 | 2 |
+| 4–5 | 全部可见 | 全部可见 | 逐项遮蔽 | 3 |
+
+斜线经过的块只有部分元素可见。按[因果掩码的逐格演示](/flashattention/06-advanced-features/01-causal-and-masking/)核对中间一行块。
 
 对于 Causal Attention，第 $i$ 个 Q 块只需与前 $n_{\text{max}}$ 个 K 块计算：
 
@@ -288,19 +260,15 @@ cute::tuple<int, int> get_m_block_min_max(
 
 `hopper/tile_scheduler.hpp` 实现了五种调度策略，适用于不同场景：
 
-```mermaid
-graph TD
-    START["选择调度器"] --> Q1{"是否需要<br/>持久化内核?"}
-    Q1 -->|"否<br/>(短序列)"| SINGLE["SingleTileScheduler<br/>每个 block 处理一个 tile"]
-    Q1 -->|"是"| Q2{"是否 causal<br/>或 local?"}
-    Q2 -->|"否"| STATIC["StaticPersistentTileScheduler<br/>静态分配 + 持久化"]
-    Q2 -->|"是"| Q3{"是否变长序列?"}
-    Q3 -->|"否"| DYNAMIC["DynamicPersistentTileScheduler<br/>LPT 调度 + L2 优化"]
-    Q3 -->|"是"| VARLEN["VarlenDynamicPersistentTileScheduler<br/>变长 + 动态调度"]
+| 候选调度器 | 控制的工作 |
+| --- | --- |
+| SingleTileScheduler | 每个线程块领取一个 tile |
+| StaticPersistentTileScheduler | 驻留线程块按预定次序领取任务 |
+| DynamicPersistentTileScheduler | 按工作量安排下一项 |
+| VarlenDynamicPersistentTileScheduler | 还要考虑各序列实际长度 |
+| SingleTileBwdLPTScheduler | 反向路径的工作分配 |
 
-    START --> Q4{"是否反向传播?"}
-    Q4 -->|"是"| BWD["SingleTileBwdLPTScheduler<br/>反向传播 LPT 调度"]
-```
+先分清前向与反向，再从 [Hopper 启动模板](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/flash_fwd_launch_template.h) 核对当前输入走哪条分支。不能只看序列长短。
 
 ### 4.2 SingleTileScheduler - 最简单的调度
 
@@ -412,41 +380,15 @@ $$
 
 ### 5.2 `num_splits_heuristic()` 决策逻辑
 
-`hopper/heuristics.h` 中的启发式函数决定最优的 split 数量：
+[Hopper 启发式](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/heuristics.h) 还会检查任务总量、KV 块数和缓存条件。这里只看已进入波次效率比较的一支，假设有 108 个 SM、48 个原始工作项，允许的候选为 1、2、3。
 
-```cpp
-inline int num_splits_heuristic(
-    int total_mblocks,    // batch * heads * num_m_blocks
-    int num_SMs,          // GPU 的 SM 数量
-    int num_n_blocks,     // K/V 块数
-    int num_m_blocks,     // Q 块数
-    int size_one_kv_head, // 单个 KV head 的字节数
-    bool is_causal_or_local,
-    int max_splits) {
-```
+| 分段数 | 工作项数 | 所需整波数 | 末波空位计入后的利用率 |
+| --- | --- | --- | --- |
+| 1 | 48 | 1 | 48/108 ≈ 44.4% |
+| 2 | 96 | 1 | 96/108 ≈ 88.9% |
+| 3 | 144 | 2 | 144/216 ≈ 66.7% |
 
-```mermaid
-graph TD
-    A["输入: total_mblocks, num_SMs, num_n_blocks"] --> B{"total_mblocks >= 0.8 * num_SMs?"}
-    B -->|"是 - SM 已基本填满"| C{"KV head > L2 (50MB)?"}
-    C -->|"是 - KV 不适合 L2"| D{"num_m_blocks >= 2 * num_SMs<br/>且非 causal?"}
-    D -->|"是"| E["splits = ceil(KV_size / L2_size)"]
-    D -->|"否"| F["splits = 1"]
-    C -->|"否"| F
-    B -->|"否 - SM 未填满"| G{"num_n_blocks <= 4?"}
-    G -->|"是 - K 太短"| F
-    G -->|"否"| H["遍历 splits 1..max_splits"]
-    H --> I["计算每种 splits 的 SM 效率:<br/>eff = n_waves / ceil(n_waves)"]
-    I --> J["找到最高效率 max_eff"]
-    J --> K["返回最小的 splits<br/>使得 eff >= 0.85 * max_eff"]
-```
-
-核心思路是 **最大化 SM 利用率**。例如，如果有 108 个 SM 和 48 个 tile：
-- 1 split：48 / 108 = 0.44 waves → 效率 44%
-- 2 splits：96 / 108 = 0.89 waves → 效率 89%
-- 3 splits：144 / 108 = 1.33 waves → 效率 67%
-
-算法会选择 2 splits，因为它在效率 ≥ 85% × 89% = 75.6% 的条件下是最小的 split 数。
+若取达到最佳候选效率 85% 的最小分段数，门槛为 75.6%，本例选择 2。这个模型没有测量额外的归并时间。
 
 ### 5.3 Split 在 `block.h` 中的实现
 

@@ -1,7 +1,16 @@
 ---
+weight: 1
 title: "CacheBlend 阅读指南"
+description: "按换序算例、原型索引、论文评测和 LMCache 检索故障选择适当的实现及验证入口。"
 ---
 
-遇到同一段文档在提示中换位置的问题，从[问题定义](./01-introduction/02-problem-definition.md)看两次请求。接着读[高偏差 token 的选择](./05-algorithms/02-hkvd-selection.md)和 [KV 融合](./05-algorithms/03-kv-fusion.md)，可以看到原型用什么代理量做筛选，以及最后写回了哪些位置。
+## 从一个问题找到相应版本
 
-复现 EuroSys 论文时请使用作者保留的 `vllm_blend` 和对应数据集；工程接入使用 LMCache `v0.5.7.post1`。两条路径各有自己的配置、连接器和测试方式。[原型入口](https://github.com/YaoJiayi/CacheBlend/tree/55ad02675939f783a38d579393527d218a7fd581) · [部署指南](./07-advanced/03-deployment-guide.md) · [论文实验解读](./06-experiments/02-results.md)
+| 你在找什么 | 首个入口 | 接着看 |
+|---|---|---|
+| 为什么同一份文档也会算出不同的值 | [换序对照](./01-introduction/02-problem-definition.md) | [高偏差位置](./02-theory/01-core-concepts.md) |
+| 原型里的一个下标从哪里来 | [作者原型的选择](./05-algorithms/02-hkvd-selection.md) | [沿同一下标对齐三组张量](./05-algorithms/03-kv-fusion.md) |
+| 哪些数字来自论文 | [实验设置](./06-experiments/01-setup.md) | [怎样比较相同首字延迟下的吞吐](./06-experiments/02-results.md) |
+| 服务已连接却没有非前缀命中 | [LMCache 的部署入口](./07-advanced/03-deployment-guide.md) | [从模板与区间开始排查](./appendix/D-troubleshooting.md) |
+
+要在不同实现之间切换，先看[源码索引](./appendix/A-code-index.md)。原型中模型对象持有的字段，和独立服务的配置项分别由不同代码读取。

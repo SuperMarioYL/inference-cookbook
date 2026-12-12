@@ -64,14 +64,23 @@
   }
 }
 
-// Mermaid 图表居中
-.mermaid {
-  margin: 2rem 0;
-
-  svg {
-    max-width: 100%;
-    height: auto;
-  }
+// 宽图在图内滚动，避免随正文栏一起缩到无法读字。
+.docs-content { min-width: 0; }
+.docs-content pre.mermaid {
+  margin: 1.6rem 0;
+  padding: .75rem;
+  background: var(--bs-body-bg);
+  border: 1px solid var(--bs-border-color);
+  border-radius: .5rem;
+  overflow: auto;
+  svg { display: block; height: auto; margin: auto; }
+}
+.cookbook-start {
+  max-width: 65rem;
+  li { margin-block: .75rem; padding-left: .4rem; }
+  a { display: inline-block; min-width: 12em; }
+  @media (max-width: 991px) { a { display: block; } }
+  li::marker, a { font-weight: 650; }
 }
 
 // 侧边栏优化
@@ -220,6 +229,11 @@
 .mechanism {
   .figure-heading { padding: .8rem 1rem .4rem; font-weight: 650; }
   .diagram-viewport { overflow-x: auto; }
+  // 为图注留出正文宽度，图本身按 viewBox 设置最小字号。
+  .diagram-viewport:focus-visible { outline: 2px solid var(--bs-primary); outline-offset: -2px; }
+  .mechanism-controls { flex-wrap: wrap; gap: .4rem; align-items: center; }
+  .mechanism-controls:not([hidden]) { display: flex; }
+  button:not(:disabled):hover { border-color: var(--figure-edge); }
   .lifeline { stroke: var(--figure-edge); stroke-dasharray: 3 5; opacity: .6; }
   .actor-label, .row-label { font-weight: 600; }
   .axis-label { font-size: 15px; }
@@ -236,7 +250,7 @@
   .future-event text { fill: var(--bs-secondary-color); }
   .state-cell .fresh { stroke-width: 2.25; }
   .mechanism-controls:not([hidden]) + .mechanism-steps { list-style: none; padding-left: 0; }
-  .step-counter { margin-left: .35rem; font-variant-numeric: tabular-nums; font-size: .85rem; }
+  .step-counter { margin-left: auto; font-variant-numeric: tabular-nums; font-size: .85rem; }
 }
 .equation { overflow-x: auto; margin: 1rem 0; padding: .3rem 0; }
 

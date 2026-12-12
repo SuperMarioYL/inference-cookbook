@@ -1,118 +1,41 @@
 ---
 title: "数据结构"
+description: "按写入者和读取者跟踪作者原型中的层内副本、按层缓存和本次请求的检查字段。"
 weight: 2
 ---
 
-原型用三份状态衔接两次前向。`hack_kv` 保存某层刚收集的张量，`old_kvs` 按层保存组合好的文档缓存，`cache_fuse_metadata` 记录本次检查层和入选位置。
+先找数据的主人。某一层的注意力对象临时保存 `hack_kv`，脚本把各片段的值拼成按层排列的 `old_kvs` 交给模型。模型循环与后端通过 `cache_fuse_metadata` 共享这次前向的控制字段和筛选结果。
 
-## cache_fuse_metadata 详解
+{{< stateboard >}}
+title: "一份缓存怎样从收集进入融合"
+rows: ["阶段", "collect", "check", "数据位置"]
+steps:
+  - title: "逐段收集"
+    detail: "每次前向，层内对象保存旋转之前的 K 和当前 V 的副本。"
+    cells: [["逐片段", "组合输入", "完整对照"], ["开", "·", "·"], ["关", "·", "·"], ["层内副本", "·", "·"]]
+    focus: [[1, 0], [3, 0]]
+  - title: "使用组合缓存"
+    detail: "脚本按层拼接旧张量，模型把该层旧值交给后端。检查层产生索引。"
+    cells: [["逐片段", "组合输入", "完整对照"], ["开", "关", "·"], ["关", "开", "·"], ["层内副本", "按层旧值", "·"]]
+    focus: [[2, 1], [3, 1]]
+  - title: "重新完整计算"
+    detail: "两项开关都关闭，普通前向不使用检查层选出来的工作集。"
+    cells: [["逐片段", "组合输入", "完整对照"], ["开", "关", "关"], ["关", "开", "关"], ["层内副本", "按层旧值", "完整计算"]]
+    focus: [[1, 2], [2, 2]]
+{{< /stateboard >}}
 
-`cache_fuse_metadata` 是 CacheBlend 的核心配置字典，定义在 `LlamaModel` 类中：
+## 按创建和使用时机读字段
 
-```python
-# 文件: vllm_blend/vllm/model_executor/models/llama.py
-# 位置: LlamaModel.__init__() 第 300-310 行
+| 字段 | 谁写 | 谁读、读到什么 |
+|---|---|---|
+| `check_layers` | 模型初始化 | 层循环按零起点索引判断。默认 `[1]` 对应第二个解码层 |
+| `recomp_ratio` | 模型配置，初值 0.16 | 后端乘以候选长度取整，得到文档名额 |
+| `suffix_len` | 调用脚本在检查前赋值 | 末尾多少位置直接保留。演示脚本传 1，[不能直接解释成整个问题](./06-xformers-backend.md) |
+| `org_pos` | 模型进入融合预填充时 | 完整组合序列的位置，用于旋转旧 K |
+| `fake_q` | 首次需要旋转旧 K 的注意力层 | 为双输入旋转接口提供形状匹配的占位查询，其输出不进入注意力 |
+| `imp_indices` | 检查层后端 | 选中的文档位置加必留后缀。用于裁剪残差、位置和更新旧缓存 |
+| `attn_bias` | 检查层后端 | 后续计算使用的右下对齐偏置 |
 
-self.cache_fuse_metadata = {
-    # === 控制标志 ===
-    "check": False,              # 是否启用 CacheBlend 融合
-    "collect": False,            # 是否收集当前层的 KV（用于初始化）
+[模型初始化](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/model_executor/models/llama.py#L300-L312)和[前向准备](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/model_executor/models/llama.py#L330-L345)有不同的执行时机。调试时先在检查前确认上次的索引已经清空，再到[后端赋值点](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/attention/backends/xformers.py#L204-L222)看本次结果。
 
-    # === HKVD 相关配置 ===
-    "check_layers": [1],         # 哪些层执行 HKVD 选择（通常是第 1 层）
-    "recomp_ratio": 0.16,        # 重计算比例（默认 16%）
-    "recomp_ratios": [0.16],     # 每层的比例列表
-
-    # === 临时数据 ===
-    "fake_q": None,              # 用于旋转旧 K 的虚拟 query
-    "org_pos": None,             # 组合输入在筛选前的完整位置向量
-    "org_seq_len": None,         # 原始序列长度
-
-    # === 缓存和索引 ===
-    "original_slot_mapping": None,  # 原始 slot 映射
-    "our_slot_mapping": None,       # 更新后的 slot 映射
-    "imp_indices": None,            # HKVD token 的索引
-    "attn_bias": None,              # 注意力掩码
-    "kv_cache_dtype": None,         # KV Cache 数据类型
-}
-```
-
-```mermaid
-graph TB
-    subgraph "cache_fuse_metadata 结构"
-        subgraph "控制标志"
-            Check["check: bool<br>启用融合"]
-            Collect["collect: bool<br>收集 KV"]
-        end
-
-        subgraph "HKVD 配置"
-            Layers["check_layers: [1]<br>检查层"]
-            Ratio["recomp_ratio: 0.16<br>重计算比例"]
-        end
-
-        subgraph "临时数据"
-            FakeQ["fake_q: Tensor<br>虚拟 Query"]
-            OrgPos["org_pos: Tensor<br>原始位置"]
-            OrgLen["org_seq_len: int<br>序列长度"]
-        end
-
-        subgraph "索引和掩码"
-            Imp["imp_indices: Tensor<br>HKVD 索引"]
-            Bias["attn_bias: Mask<br>注意力掩码"]
-        end
-    end
-```
-
-## 字段详细说明
-
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `check` | bool | 主开关，True 时启用 CacheBlend 融合模式 |
-| `collect` | bool | 收集模式，True 时在每层保存新计算的 KV 到 `hack_kv` |
-| `check_layers` | List[int] | 执行 HKVD 选择的层索引列表，默认 [1] |
-| `recomp_ratio` | float | 重计算 token 的比例，默认 0.16 (16%) |
-| `fake_q` | Tensor | 用于旋转旧 K 向量的虚拟 Query，任意值即可 |
-| `org_pos` | Tensor | 组合输入在筛选前的完整位置向量，用于正确旋转旧 KV |
-| `org_seq_len` | int | 原始输入序列长度 |
-| `imp_indices` | Tensor | 选定的 HKVD token 索引 |
-| `attn_bias` | AttentionBias | 特殊的注意力掩码（LowerTriangularFromBottomRightMask） |
-| `suffix_len` | int | 后缀长度（新增 token 数量），用于计算时保护后缀 |
-
-## old_kvs 管理
-
-`old_kvs` 存储预计算的 KV Cache，每层一个 [K, V] 对：
-
-```python
-# 文件: vllm_blend/vllm/model_executor/models/llama.py
-# 位置: LlamaModel.__init__() 第 312 行
-
-self.old_kvs = [[None, None]] * len(self.layers)  # [K, V] 对列表
-```
-
-**结构**：
-```
-old_kvs[layer_idx] = [K_tensor, V_tensor]
-  - K_tensor: [seq_len, kv_size]
-  - V_tensor: [seq_len, kv_size]
-```
-
-## hack_kv 机制
-
-`hack_kv` 是 `LlamaAttention` 类的属性，用于在 `collect` 模式下保存当前层计算的 KV：
-
-```python
-# 文件: vllm_blend/vllm/model_executor/models/llama.py
-# 位置: LlamaAttention.__init__() 第 156 行
-
-self.hack_kv = []  # 临时存储 [K, V]
-```
-
-**用途**：
-1. 在 `collect=True` 时，每次 forward 后保存 `[k.clone(), v.clone()]`
-2. 外部代码可以读取这些值来构建 `old_kvs`
-
----
-
-**上一步**: [项目结构](./01-project-structure.md)
-
-**下一步**: [状态机实现](./03-state-machine.md)
+以 A、B、C、D、Q 五个位置为例，若要得到 1、4 这一组索引，需要显式使用教学比例 0.25 和单位置后缀。默认 0.16 乘四再取整为零。沿[三种前向的状态表](./03-state-machine.md)看这组值能用多久。

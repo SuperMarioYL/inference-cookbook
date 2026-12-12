@@ -6,4 +6,4 @@ description: >
   Mooncake 整体架构设计、请求交接、共享存储与 Conductor 前缀索引
 ---
 
-同一份 KV 可以从 P 直接交给 D，也能先写入共享 Store。先看两条路径中各个组件的职责，接着看上层路由器怎样利用 Conductor 的前缀索引。[数据流对照](./02-request-lifecycle.md) · [Conductor](./03-conductor-scheduler.md)
+同一个请求可以[直接交接源块与目标槽](/mooncake/02-architecture/02-request-lifecycle/)。需要跨请求复用时，再看[对象查询与副本读取](/mooncake/02-architecture/01-system-architecture/)。若正在研究给请求选择实例，单独看 [Conductor](/mooncake/02-architecture/03-conductor-scheduler/) 能提供哪些位置信息。

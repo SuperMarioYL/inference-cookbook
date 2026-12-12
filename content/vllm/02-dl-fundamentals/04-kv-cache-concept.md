@@ -1,101 +1,14 @@
 ---
 title: "KV Cache 概念"
 weight: 4
+description: "固定模型和精度，逐轮数新增投影、已写位置与缓存字节，理解分块分配前的容量上限。"
 ---
 
-输入已有 100 个 token 时，第 101 个位置会读取前 100 个位置的 K 和 V。对固定模型的因果自注意力，后续追加的 token 不会改变前面的位置表示，已有的 K 和 V 可以直接留下来供下一轮读取。
+同一请求先输入 a、b，再生成 x。下一次前向只需为 x 计算新的一组键和值。此前 a、b 的结果保留在 KV Cache 里，每层注意力按需读取。
 
-## 1. 为什么需要 KV Cache
+这里假定模型权重、位置和上下文不变，使用普通因果注意力。历史位置看不到后来追加的 x，所以它们的表示不因 x 改变。若把另一段话插到 a 之前，原来的推导就不再成立。
 
-### 1.1 自回归生成的特点
-
-LLM 生成文本是**自回归**的：每次只生成一个 token，然后将其加入输入，继续生成下一个。
-
-```mermaid
-sequenceDiagram
-    participant User as 用户
-    participant LLM as LLM
-
-    User->>LLM: "今天天气"
-    LLM-->>LLM: 计算所有 token 的 Attention
-    LLM->>User: "很"
-
-    User->>LLM: "今天天气很"
-    LLM-->>LLM: 重新计算所有 token 的 Attention?
-    LLM->>User: "好"
-
-    User->>LLM: "今天天气很好"
-    LLM-->>LLM: 又重新计算所有?
-    LLM->>User: "。"
-```
-
-### 1.2 没有 KV Cache 时的重复计算
-
-在注意力计算中，每个 token 需要：
-1. 计算自己的 Q（Query）
-2. 计算自己的 K（Key）和 V（Value）
-3. 用 Q 与**所有** K 计算注意力
-4. 用注意力加权**所有** V
-
-**问题**：历史 token 的 K 和 V 每次都要重新计算！
-
-```mermaid
-flowchart TD
-    subgraph step1["Step 1 - 处理 'Hello'"]
-        A1[Hello] --> K1["计算 K₁"]
-        A1 --> V1["计算 V₁"]
-        A1 --> Q1["计算 Q₁"]
-    end
-
-    subgraph step2["Step 2 - 处理 'Hello World'"]
-        B1[Hello] --> K1_2["重新计算 K₁"]
-        B1 --> V1_2["重新计算 V₁"]
-        B2[World] --> K2["计算 K₂"]
-        B2 --> V2["计算 V₂"]
-        B2 --> Q2["计算 Q₂"]
-    end
-
-    subgraph step3["Step 3 - 处理 'Hello World !'"]
-        C1[Hello] --> K1_3["再次计算 K₁"]
-        C1 --> V1_3["再次计算 V₁"]
-        C2[World] --> K2_3["再次计算 K₂"]
-        C2 --> V2_3["再次计算 V₂"]
-        C3[!] --> K3["计算 K₃"]
-        C3 --> V3["计算 V₃"]
-        C3 --> Q3["计算 Q₃"]
-    end
-
-    style K1_2 fill:#ffcdd2
-    style V1_2 fill:#ffcdd2
-    style K1_3 fill:#ffcdd2
-    style V1_3 fill:#ffcdd2
-    style K2_3 fill:#ffcdd2
-    style V2_3 fill:#ffcdd2
-```
-
-### 1.3 计算量分析
-
-生成 N 个 token，不使用 KV Cache：
-
-| Step | 需要计算的 K/V | 累计 K/V 计算次数 |
-|------|---------------|------------------|
-| 1 | 1 | 1 |
-| 2 | 2（重新计算 1 + 新的 1） | 1 + 2 = 3 |
-| 3 | 3（重新计算 2 + 新的 1） | 3 + 3 = 6 |
-| ... | ... | ... |
-| N | N | 1 + 2 + ... + N = N(N+1)/2 |
-
-**K/V 投影的 token 次数**为 $N(N+1)/2$。
-
----
-
-## 2. KV Cache 工作原理
-
-### 2.1 核心思想
-
-**观察**：在自回归生成中，历史 token 的 K 和 V 不会改变。
-
-**解决方案**：计算一次后缓存起来，后续直接使用。
+## 第二轮省下了什么
 
 {{< stateboard >}}
 title: 第二轮能省下哪些 K 和 V
@@ -111,342 +24,74 @@ steps:
     focus: [[0, 0], [1, 0]]
   - title: "再做一步"
     detail: "x 在位置 2 进入模型，复用前两处的 KV，只补上当前位置。"
-    cells: [["KV(a)"], ["KV(b)"], ["KV(x)"]]
+    cells: [["读 KV(a)"], ["读 KV(b)"], ["写 KV(x)"]]
     focus: [[2, 0]]
 {{< /stateboard >}}
 
-### 2.2 计算量对比
+| 前向输入 | 未保留历史时需投影的位置 | 保留历史时新增位置 | 本轮查询可用的 KV |
+|---|---|---|---|
+| a、b | a、b | a、b | a、b，按因果关系读取 |
+| x | a、b、x | x | a、b、x |
+| y | a、b、x、y | y | a、b、x、y |
 
-使用 KV Cache 后：
+三轮一共从 2＋3＋4＝9 个位置的 K/V 投影降到 2＋1＋1＝4 个。最后一个查询仍要结合四个位置。省去投影并不会让读历史的开销消失。历史查询 Q 在本轮已经完成了自己的输出，下一轮只会用新查询，因此不需要像 K/V 一样保留。
 
-| Step | 需要计算的 K/V | 累计 K/V 计算次数 |
-|------|---------------|------------------|
-| 1 | 1 | 1 |
-| 2 | 1（只计算新的） | 1 + 1 = 2 |
-| 3 | 1（只计算新的） | 2 + 1 = 3 |
-| ... | ... | ... |
-| N | 1 | N |
+## 已经写入几个位置
 
-**K/V 投影的 token 次数**降到 $N$。
+以 10 个输入开始，普通自回归每次前向采样一个输出。第 1 次前向是预填充，第 n 次前向结束时共有 `10 + n − 1` 个位置写入缓存。这里数的是有效内容，分配器可能已经预留了更多空间。
 
-取 N = 1,000，两种做法分别要投影 500,500 和 1,000 个位置。用上缓存后，新查询仍要读取可见历史，对整段生成的注意力运算和用时要另外计算。
+{{< stateboard >}}
+title: "前向次数与已写 KV 的关系"
+rows: ["前向次数", "输入", "已写位置", "刚采样"]
+steps:
+  - title: "预填充"
+    detail: "提示词的 10 个位置已写入，A 还没有经过模型。"
+    cells: [["1"], ["提示词"], ["10"], ["A"]]
+    focus: [[2, 0], [3, 0]]
+  - title: "第一次解码"
+    detail: "输入 A，新增一个位置。B 刚被选出。"
+    cells: [["2"], ["A"], ["11"], ["B"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "第二次解码"
+    detail: "若此时结束，C 不需要再送回模型。"
+    cells: [["3"], ["B"], ["12"], ["C"]]
+    focus: [[2, 0], [3, 0]]
+{{< /stateboard >}}
 
-### 2.3 图解对比
+## 一个位置要占多少空间
 
-```mermaid
-graph TD
-    subgraph no_kv_cache["无 KV Cache"]
-        A1[Token 1] --> C1["计算全部 K,V"]
-        A2["Token 1,2"] --> C2["计算全部 K,V"]
-        A3["Token 1,2,3"] --> C3["计算全部 K,V"]
-        A4["Token 1,2,3,4"] --> C4["计算全部 K,V"]
-        style A1 fill:#ffcdd2
-        style A2 fill:#ffcdd2
-        style A3 fill:#ffcdd2
-        style A4 fill:#ffcdd2
-    end
+普通全注意力缓存每层都为每个 KV 头保存 K 和 V。每个向量有 D 个元素。可以按下面的乘法从最小单位算起，不计分配器、对齐及量化元数据。
 
-    subgraph with_kv_cache["有 KV Cache"]
-        B1[Token 1] --> D1["计算 K₁,V₁ + 缓存"]
-        B2[Token 2] --> D2["计算 K₂,V₂ + 读缓存"]
-        B3[Token 3] --> D3["计算 K₃,V₃ + 读缓存"]
-        B4[Token 4] --> D4["计算 K₄,V₄ + 读缓存"]
-        D1 --> Cache[(KV Cache)]
-        D2 --> Cache
-        D3 --> Cache
-        D4 --> Cache
-        Cache --> D2
-        Cache --> D3
-        Cache --> D4
-        style B1 fill:#c8e6c9
-        style B2 fill:#c8e6c9
-        style B3 fill:#c8e6c9
-        style B4 fill:#c8e6c9
-    end
-```
+$$
+\text{bytes per token} = 2 \times L \times H_{KV} \times D \times b
+$$
 
----
+L 是层数，b 是每个元素的字节数。用 LLaMA-2-7B 的 32 层、32 个 KV 头、128 维、FP16 每元素 2 字节计算，每位置 524288 字节，即 512 KiB。
 
-## 3. KV Cache 的数据结构
+| 活跃序列 | 每条位置数 | 合计有效 KV | 模型权重 |
+|---:|---:|---:|---|
+| 1 | 512 | 256 MiB | 同一份 |
+| 1 | 2048 | 1 GiB | 同一份 |
+| 1 | 4096 | 2 GiB | 同一份 |
+| 32 | 2048 | 32 GiB | 同一份 |
 
-### 3.1 基本形状
-
-KV Cache 需要存储每层的 K 和 V：
+这些序列互不共享历史。长度不同时，把每条实际位置数求和即可。权重取决于模型与精度，激活和工作区峰值需要另测。1 MiB 是 2²⁰ 字节，1 GiB 是 2³⁰ 字节。
 
 ```python
-# KV Cache 形状
-k_cache = torch.zeros(num_layers, batch_size, num_heads, max_seq_len, head_dim)
-v_cache = torch.zeros(num_layers, batch_size, num_heads, max_seq_len, head_dim)
+def kv_bytes(layers, kv_heads, head_dim, item_bytes, positions):
+    return 2 * layers * kv_heads * head_dim * item_bytes * positions
 
-kv_cache = torch.zeros(num_layers, 2, batch_size, num_heads, max_seq_len, head_dim)
-# kv_cache[:, 1, ...] 是 V
+assert kv_bytes(32, 32, 128, 2, 2048) == 2**30
+assert kv_bytes(80, 8, 128, 2, 4096) == 1280 * 2**20
+assert kv_bytes(80, 64, 128, 2, 4096) == 10 * 2**30
 ```
 
-### 3.2 维度解释
+后两行演示 GQA。80 层模型有 64 个查询头、8 个 KV 头，4096 个位置只要 1.25 GiB。如果每个查询头单独保留一对 KV，则为 10 GiB。跨卡时还要按本卡持有的层和 KV 头重新计数，尤其要留意复制的头。
 
-| 维度 | 含义 | 示例值 |
-|------|------|--------|
-| num_layers | Transformer 层数 | 32 |
-| 2 | K 和 V | 2 |
-| batch_size | 批次大小 | 1-64 |
-| num_heads | 注意力头数（或 KV heads） | 32 或 8 |
-| max_seq_len | 最大序列长度 | 4096 |
-| head_dim | 每个头的维度 | 128 |
+## 有效载荷和分配容量
 
-### 3.3 给同一位置写入两层缓存
+一条请求上限 4096，实际只用 100 个位置。按上限预留是 2048 MiB，实际数据 50 MiB。若按 16 个位置分成一块，需要向上取整到 7 块，分配 56 MiB，最后一块余 12 格。两种方案都保存了同样的 100 个位置。
 
-下面的 CPU 示例给两个注意力层各留 16 个位置。调用方指定位置，两层都写在第 4 个位置上。同一个 token 穿过两层后，序列长度仍然是 4。
+还可能遇到另一种浪费。一个 8 GiB 池被四条各占 2 GiB 的请求顺序占满，第二条和第四条释放后，总共空出 4 GiB，但最大的连续区只有 2 GiB。要求连续的 3 GiB 申请会失败。[分页寻址](/vllm/03-core-modules/01-paged-attention/)让同一条请求可以使用分散的块。先看[生成循环](/vllm/02-dl-fundamentals/05-llm-generation-process/)，弄清每一步什么时候还需要一格。
 
-```python
-import torch
-
-# 层、K/V、KV 头、序列位置、头维度
-cache = torch.zeros(2, 2, 1, 16, 4)
-position = 3
-for layer in range(2):
-    new_k = torch.full((1, 4), float(layer + 1))
-    new_v = new_k + 10
-    cache[layer, 0, :, position] = new_k
-    cache[layer, 1, :, position] = new_v
-
-assert cache[1, 0, 0, :position + 1, 0].tolist() == [0, 0, 0, 2]
-```
-
-在真实模型里，`new_k` 与 `new_v` 来自各层自己的投影权重。这里用常量便于看出每层写入了哪里。
-
-## 4. 显存占用详细计算
-
-### 4.1 计算公式
-
-```
-KV Cache 显存 = 2 × num_layers × num_kv_heads × head_dim × seq_len × batch_size × bytes_per_element
-```
-
-当 `num_kv_heads × head_dim = hidden_dim` 时，可以写成：
-
-```
-KV Cache 显存 = 2 × num_layers × hidden_dim × seq_len × batch_size × bytes_per_element
-```
-
-注意：如果使用 GQA，num_kv_heads 可能小于 num_attention_heads。
-
-### 4.2 LLaMA-2-7B 示例
-
-**模型参数**：
-- num_layers: 32
-- hidden_dim: 4096
-- num_kv_heads: 32（MHA）
-- head_dim: 128
-- 精度: FP16（2 bytes）
-
-**单个请求不同序列长度的 KV Cache**：
-
-| 序列长度 | 计算 | 大小 |
-|---------|------|------|
-| 512 | 2 × 32 × 4096 × 512 × 2 | 256 MiB |
-| 1024 | 2 × 32 × 4096 × 1024 × 2 | 512 MiB |
-| 2048 | 2 × 32 × 4096 × 2048 × 2 | 1 GiB |
-| 4096 | 2 × 32 × 4096 × 4096 × 2 | 2 GiB |
-
-
-### 4.3 LLaMA-2-70B 示例（使用 GQA）
-
-**模型参数**：
-- num_layers: 80
-- hidden_dim: 8192
-- num_kv_heads: 8（GQA，原本是 64 个 attention heads）
-- head_dim: 128
-- 精度: FP16
-
-**单个请求 4096 序列长度**：
-
-```
-KV Cache = 2 × 80 × 8 × 128 × 4096 × 2 = 1.34 GB
-```
-
-对比 MHA（如果 kv_heads = 64）：
-```
-KV Cache = 2 × 80 × 64 × 128 × 4096 × 2 = 10.7 GB
-```
-
-在这个例子中，8 个 KV 头的缓存占用是 64 个 KV 头的 1/8。
-
-### 4.4 显存占用可视化
-
-```mermaid
-pie title 7B 模型显存分布（单请求 2048 tokens）
-    "模型权重 (14GB)" : 14
-    "KV Cache (1GB)" : 1
-    "激活值等 (1GB)" : 1
-```
-
-```mermaid
-pie title 7B 模型显存分布（32 并发 × 2048 tokens）
-    "模型权重 (14GB)" : 14
-    "KV Cache (32GB)" : 32
-    "激活值等 (2GB)" : 2
-```
-
----
-
-## 5. KV Cache 管理的挑战
-
-### 5.1 动态序列长度
-
-KV Cache 的大小随着生成过程动态增长：
-
-```mermaid
-graph LR
-    subgraph gen_process["生成过程"]
-        S1["Step 1<br/>KV: 10 tokens"]
-        S2["Step 2<br/>KV: 11 tokens"]
-        S3["Step 3<br/>KV: 12 tokens"]
-        SN["Step N<br/>KV: N+10 tokens"]
-        S1 --> S2 --> S3 --> SN
-    end
-```
-
-**问题**：在请求开始时，我们不知道最终会生成多少 token！
-
-### 5.2 预分配策略的问题
-
-**传统方案**：预分配最大可能长度（如 4096 tokens）
-
-```
-预分配: 4096 tokens × 每token 0.5MB = 2GB
-实际使用: 100 tokens × 0.5MB = 50MB
-浪费: 1.95GB (97.5%)
-```
-
-```mermaid
-graph TB
-    subgraph prealloc_waste["预分配的浪费"]
-        Alloc["预分配 2GB"]
-        Used["实际使用 50MB"]
-        Waste["浪费 1.95GB"]
-        Alloc --> Used
-        Alloc --> Waste
-    end
-
-    style Waste fill:#ffcdd2
-```
-
-### 5.3 显存碎片化
-
-当多个请求同时运行时，问题更加严重：
-
-```
-显存状态：
-+--------+--------+--------+--------+--------+
-| Req A  | Req B  | Req C  | Req D  | 空闲   |
-| 2GB    | 2GB    | 2GB    | 2GB    | 碎片   |
-| 用50MB | 用100MB| 用30MB | 用200MB|        |
-+--------+--------+--------+--------+--------+
-
-实际使用: 380MB
-预分配: 8GB
-浪费: 7.62GB (95%!)
-```
-
-### 5.4 把分配单位缩小到块
-
-传统方案的问题：
-1. **预分配浪费**：每个请求预留最大空间
-2. **内部碎片**：实际使用远小于预分配
-3. **外部碎片**：释放后的空间不连续
-
-PagedAttention 的解决方案（下一部分详细介绍）：
-1. **按需分配**：用多少分配多少
-2. **分块管理**：固定大小的块，减少碎片
-3. **非连续存储**：块可以不连续
-
----
-
-## 6. Prefill 和 Decode 中的 KV Cache
-
-### 6.1 Prefill 阶段
-
-处理输入 prompt，一次性计算所有输入 token 的 K、V：
-
-```mermaid
-flowchart LR
-    subgraph prefill_stage["Prefill"]
-        I["输入: 'Hello, how are you?'<br/>5 tokens"]
-        C["并行计算 K₁...K₅, V₁...V₅"]
-        S["存入 KV Cache"]
-        I --> C --> S
-    end
-```
-
-**特点**：
-- 批量计算，效率高
-- 计算密集型
-- KV Cache 从 0 增长到输入长度
-
-### 6.2 Decode 阶段
-
-逐个生成 token，每次只计算新 token 的 K、V：
-
-```mermaid
-flowchart TD
-    subgraph decode_loop["Decode 循环"]
-        R["读取 KV Cache"]
-        N["新 token"]
-        C["计算 K_new, V_new"]
-        A["Attention: Q_new x [K_cache; K_new]"]
-        U["更新 KV Cache"]
-        O["输出 token"]
-
-        R --> A
-        N --> C --> A
-        A --> U --> O
-        O -.->|下一轮| N
-    end
-```
-
-**特点**：
-- 增量计算，每次只算 1 个
-- 内存密集型（需要读取整个 KV Cache）
-- KV Cache 每步增长 1
-
-### 6.3 两阶段的 KV Cache 操作对比
-
-| 操作 | Prefill | Decode |
-|------|---------|--------|
-| K/V 计算 | 批量（N 个） | 单个（1 个） |
-| KV Cache 读取 | 无 | 全部 |
-| KV Cache 写入 | N 个 | 1 个 |
-| 计算/访存比 | 高 | 低 |
-
----
-
-## 7. vLLM 中的 KV Cache 相关代码
-
-### 7.1 关键文件位置
-
-| 功能 | 文件 |
-|------|------|
-| KV Cache 管理 | `vllm/v1/core/kv_cache_manager.py` |
-| 块池 | `vllm/v1/core/block_pool.py` |
-| 块表 | `vllm/v1/worker/block_table.py` |
-| KV Cache 接口 | `vllm/v1/kv_cache_interface.py` |
-
-### 7.2 跟踪一个块的两个属性
-
-在 `KVCacheBlock` 看 `block_id` 和 `ref_cnt`。两个请求复用同一个前缀时，物理编号相同，引用计数随请求进入和退出而变化。[分步观察共享块](../03-core-modules/03-block-pool.md) · [0.33.0 块定义](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/core/kv_cache_utils.py)
-
-## KV 占用量的计算式
-
-```
-KV Cache = 2 × num_layers × num_kv_heads × head_dim × seq_len × bytes
-```
-
-## 思考题
-
-1. 如果一个模型使用 GQA，KV heads 是 attention heads 的 1/8，KV Cache 显存会减少多少？
-2. 为什么 Decode 阶段是"内存密集型"而不是"计算密集型"？
-3. 如果 vLLM 要支持无限长度的上下文，KV Cache 管理会面临什么额外挑战？
-
----
-
-[从 prefill 跟到下一个输出 token](05-llm-generation-process.md)
+[0.33.0 的缓存块与规格](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/core/kv_cache_utils.py)

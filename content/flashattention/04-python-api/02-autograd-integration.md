@@ -1,7 +1,10 @@
 ---
 title: "Autograd 集成与编译支持"
+description: "从 FA2 稠密前向保留的张量出发，区分反向读取、额外分配与编译期形状推导。"
 weight: 2
 ---
+
+反向需要计算输入的梯度，却不必从显存读回完整概率矩阵。前向保留的行统计配合 Q、K 就能恢复当前块的概率。这里跟踪 [FA2 v2.8.3.post2 的包装函数](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/flash_attn/flash_attn_interface.py)。
 
 ## 目录
 
@@ -46,53 +49,13 @@ Flash Attention 的 Python API 通过 `torch.autograd.Function` 将 CUDA 内核�
 
 Flash Attention 定义了 6 个 `torch.autograd.Function` 子类，与 6 个训练 API 一一对应：
 
-```mermaid
-graph TD
-    subgraph api["用户 API 层"]
-        F1["flash_attn_func"]
-        F2["flash_attn_qkvpacked_func"]
-        F3["flash_attn_kvpacked_func"]
-        F4["flash_attn_varlen_func"]
-        F5["flash_attn_varlen_qkvpacked_func"]
-        F6["flash_attn_varlen_kvpacked_func"]
-    end
+| 布局 | 等长 Function | 变长 Function |
+| --- | --- | --- |
+| 分开的 Q、K、V | FlashAttnFunc | FlashAttnVarlenFunc |
+| 合并 KV | FlashAttnKVPackedFunc | FlashAttnVarlenKVPackedFunc |
+| 合并 QKV | FlashAttnQKVPackedFunc | FlashAttnVarlenQKVPackedFunc |
 
-    subgraph autograd["Autograd Function 层"]
-        A1["FlashAttnFunc"]
-        A2["FlashAttnQKVPackedFunc"]
-        A3["FlashAttnKVPackedFunc"]
-        A4["FlashAttnVarlenFunc"]
-        A5["FlashAttnVarlenQKVPackedFunc"]
-        A6["FlashAttnVarlenKVPackedFunc"]
-    end
-
-    subgraph cuda["CUDA Custom Op 层"]
-        C1["_wrapped_flash_attn_forward"]
-        C2["_wrapped_flash_attn_backward"]
-        C3["_wrapped_flash_attn_varlen_forward"]
-        C4["_wrapped_flash_attn_varlen_backward"]
-    end
-
-    F1 --> A1
-    F2 --> A2
-    F3 --> A3
-    F4 --> A4
-    F5 --> A5
-    F6 --> A6
-
-    A1 --> C1
-    A1 --> C2
-    A2 --> C1
-    A2 --> C2
-    A3 --> C1
-    A3 --> C2
-    A4 --> C3
-    A4 --> C4
-    A5 --> C3
-    A5 --> C4
-    A6 --> C3
-    A6 --> C4
-```
+按[公开接口表](/flashattention/04-python-api/01-api-reference/)选定布局后，先查对应的 apply，再看是否要传累计长度。
 
 ### 2.2 标准 vs Varlen 分支
 
@@ -221,29 +184,17 @@ def backward(ctx, dout, *args):
 
 ### 3.3 前向与反向的内存占用对比
 
-{{< trace >}}
-title: "前向保存什么，反向何时再读"
-actors: ["调用者", "FA2 前向", "Autograd", "反向内核"]
-steps:
-  - from: 0
-    to: 1
-    label: "传入 Q、K、V"
-    detail: "这个例子开启梯度记录，且至少一个输入需要梯度。"
-  - from: 1
-    to: 2
-    label: "保存中间量"
-    detail: "普通稠密路径保存 Q、K、V、O、行 LSE 与 RNG 状态。"
-  - from: 2
-    to: 3
-    label: "收到上游 dO"
-    detail: "反向调用从上下文取出数据，按块重建概率并计算输入梯度。"
-  - from: 3
-    to: 0
-    label: "交付梯度"
-    detail: "dQ、dK、dV 对应需要它们的输入；整张 N×N 概率矩阵无需保存在显存中。"
-{{< /trace >}}
+以等长、同头数的 FP16 前向为例，B=1、S=4096、H=1、D=128。假设末维无需补齐。保存引用会延长原来的生存期，并不等同于另分配一份数据。
 
-> **内存分析**：Flash Attention 不保存 $O(N^2)$ 的 attention 矩阵 P，仅保存输入 Q/K/V（共 $O(N \cdot d)$）、输出 O（$O(N \cdot d)$）和 LSE（$O(N)$）。反向时通过重计算 P 来获取梯度。详见 [反向传播算法](/flashattention/02-core-algorithm/04-backward-pass/)。
+| 对象 | 本例逻辑大小 | 保留到反向的原因 |
+| --- | --- | --- |
+| Q、K、V | 各 1 MiB | 输入已存在，重建打分和梯度要用 |
+| O | 1 MiB | 逐行点积需要前向输出 |
+| FP32 LSE | 16 KiB | 按行恢复概率 |
+| 随机状态 | 依配置 | 启用 dropout 时复原相同掩码 |
+| 完整 FP16 概率 | 若存一张则为 32 MiB | 普通训练路径按块重建，无需完整保留 |
+
+实际峰值还包括布局转换、梯度与临时缓冲。反向收到 dO 时，由包装层取回上下文，再交给[反向内核](/flashattention/03-cuda-kernel/04-backward-kernel-impl/)。
 
 ---
 
@@ -337,7 +288,9 @@ if is_grad:
 
 Flash Attention 通过 PyTorch 2.4+ 的 `torch.library.custom_op` 和 `torch.library.register_fake` API 实现对 `torch.compile()` 的兼容。这是因为 `torch.compile` 需要通过符号追踪（symbolic tracing）来分析计算图，但原生的 CUDA 扩展函数对编译器是不透明的。
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 # flash_attn/flash_attn_interface.py:53-73
 # 版本兼容处理
 if torch.__version__ >= "2.4.0":
@@ -357,7 +310,9 @@ else:
 
 每个 CUDA 函数注册两个实现——真实实现和 Fake 实现：
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 # 真实实现：在 CUDA 上执行的实际操作
 @_torch_custom_op_wrapper(
     "flash_attn::_flash_attn_forward",
@@ -392,7 +347,9 @@ def _flash_attn_forward_fake(q, k, v, dropout_p, softmax_scale, ...):
 
 反向函数声明了 `mutates_args`，告知编译器哪些参数会被原地修改：
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 @_torch_custom_op_wrapper(
     "flash_attn::_flash_attn_backward",
     mutates_args=("dq", "dk", "dv"),   # 声明原地修改
@@ -422,23 +379,16 @@ else:
 ### 5.5 完整调用链
 
 ```mermaid
-graph TB
-    subgraph compile["torch.compile 模式"]
-        User["用户代码"] --> Compile["torch.compile()"]
-        Compile --> Trace["符号追踪"]
-        Trace --> Fake["_flash_attn_forward_fake<br/>形状推导"]
-        Fake --> Graph["编译计算图"]
-        Graph --> Run["运行时执行"]
-        Run --> Real["_flash_attn_forward<br/>真实 CUDA 调用"]
-    end
-
-    subgraph eager["Eager 模式"]
-        User2["用户代码"] --> API["flash_attn_func"]
-        API --> Apply["FlashAttnFunc.apply"]
-        Apply --> Wrapped["_wrapped_flash_attn_forward"]
-        Wrapped --> CUDA["flash_attn_gpu.fwd"]
-    end
+flowchart TD
+    X["调用 FA2"] --> A{"进入哪一阶段？"}
+    A -->|"追踪"| B["fake 实现推导输出元数据"]
+    B --> G["图中保留算子调用"]
+    G -->|"运行时"| R["实际前向实现"]
+    A -->|"eager 执行"| R
+    R --> E["CUDA 扩展 fwd"]
 ```
+
+形状推导阶段不读取真实分数，也不能用它证明设备计算成功。
 
 ### 5.6 使用示例
 
@@ -628,7 +578,9 @@ if head_size_og % 8 != 0:
 
 QKVPacked 变体的梯度天然是连续的：
 
-```python
+以下为函数内部的源码摘录，需要所在的调用上下文。
+
+```text
 # FlashAttnQKVPackedFunc.backward
 dqkv = torch.empty(qkv_shape, dtype=q.dtype, device=q.device)
 # dqkv[:, :, 0] = dQ
@@ -643,7 +595,9 @@ return dqkv, None, None, ...  # dqkv 对应输入参数 qkv
 
 Varlen 变体的梯度形状为 `(total, H, D)` 而非 `(B, S, H, D)`。`cu_seqlens_q` 和 `cu_seqlens_k` 作为辅助索引张量，虽然通过 `save_for_backward` 保存，但不需要梯度：
 
-```python
+以下为函数内部的源码摘录，需要所在的调用上下文。
+
+```text
 # FlashAttnVarlenFunc.backward 返回 17 个值
 return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None, None, None, None
 #      q   k   v   cu_q cu_k maxq maxk drop  scale causal win  scap alibi det  ret  block grad

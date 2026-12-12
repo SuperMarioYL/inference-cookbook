@@ -1,5 +1,6 @@
 ---
 title: "数学推导"
+description: "推导旋转修正，构造偏差排序与输出误差不同的两项反例，并说明因果遮蔽对稀疏度分母的影响。"
 weight: 3
 ---
 
@@ -9,9 +10,9 @@ weight: 3
 
 ## RoPE 位置编码的相对位置不变性证明
 
-**定理**: RoPE（Rotary Position Embedding，旋转位置编码）保持相对位置不变性，即两个 token 之间的注意力分数中的位置因子只取决于相对位置差。
+在频率固定的旋转位置编码（RoPE）中，两个 token 之间的注意力分数中的位置因子只取决于相对位置差。
 
-**证明**:
+### 推导
 
 设 $q_m$ 和 $k_n$ 分别是位置 $m$ 和 $n$ 的 Query 和 Key 向量。RoPE 对它们进行旋转编码：
 
@@ -71,10 +72,10 @@ $$
 
 ### 问题定义
 
-给定：
+先固定同一文档位置范围和查询。
 - 旧 KV Cache: $K_{old}, V_{old} \in \mathbb{R}^{n \times d}$
 - 新 KV Cache: $K_{new}, V_{new} \in \mathbb{R}^{n \times d}$
-- 重计算预算: $k$ 个 token（$k << n$）
+- 重计算预算为 $k$ 个 token（$k \ll n$）
 
 目标：选择 $k$ 个 token 进行重计算，使注意力输出偏差最小化。
 
@@ -91,57 +92,33 @@ K_{old}[i] & \text{otherwise}
 \end{aligned}
 $$
 
-目标是最小化注意力输出偏差：
+V 在同样的位置取新值，其余位置沿用旧值。固定 Q 后，可以用下面的输出误差比较不同的选择集合。
 
 $$
 \min_{|S|=k} \| \text{Attention}(Q, K_{fused}, V_{fused}) - \text{Attention}(Q, K_{new}, V_{new}) \|
 $$
 
-### 近似解
 
-直接优化上述目标是 NP-hard 的。CacheBlend 使用了一个贪婪近似：选择 KV 偏差最大的 token。
+### 选择最大偏差项的局限
 
-$$
-S = \text{TopK}_i \left( \| V_{new}[i] - V_{old}[i] \|_2^2 \right)
-$$
+[作者的原型](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/attention/backends/xformers.py#L204-L217)按 V 的偏差平方和取前 k 个位置。这是用于挑候选的近似。即使固定 Q 与 K，选中偏差最大的 V 也未必让注意力输出最接近参考。
 
-### 为什么这个近似有效？
+假设只有一个查询，两个位置的权重为 0.9、0.1，旧 V 均为 0，完整重算后的 V 分别为 1 和 2。完整输出是 $0.9\times1+0.1\times2=1.1$。只允许重算一个位置时有两种结果。
 
-1. **KV 偏差与注意力偏差的相关性**: 实验表明，KV 偏差大的 token 更可能导致较大的注意力偏差
-2. **注意力稀疏性**: 大多数 token 的注意力权重很小，因此它们的 KV 偏差对输出影响有限
-3. **层间相关性**: 第一层选择的 HKVD tokens 在后续层仍然是高偏差的
+| 更新哪一项 | 该项的 V 偏差平方 | 融合后的输出 | 距完整输出的绝对误差 |
+|---|---:|---:|---:|
+| 第一项 | 1 | 0.9 | 0.2 |
+| 第二项 | 4 | 0.2 | 0.9 |
 
----
+最大偏差分会选第二项，第一项却能留下更小的输出误差。真实模型中 K 也会变化，权重还可能重新分配。判断近似是否有效，需要看[论文实验的层间相关性与任务质量](../02-theory/02-mathematical-foundations.md)。
 
-## 注意力稀疏性的量化分析
+## 计算稀疏度时要说明分母
 
-### 定义
+对于四个位置的因果自注意力，共有 16 格，其中 6 格因未来位置被遮蔽。假设每行在可见列上均匀分配权重。取阈值 0.01，所有可见项都高于这个阈值。
 
-对于注意力权重矩阵 $A \in \mathbb{R}^{n \times n}$，稀疏度定义为：
+- 对全部 16 格计数，含 6 个遮蔽产生的零，低于阈值的比例是 37.5%。
+- 只对 10 个允许访问的位置计数，低于阈值的比例是 0%。
 
-$$
-\text{Sparsity}(A, \epsilon) = \frac{|\{(i,j): A_{ij} < \epsilon\}|}{n^2}
-$$
+同一张矩阵就能得到不同的稀疏度。跨层比较要先说明阈值、掩码、层与头的聚合方式。这个比例也不能直接决定重算预算。
 
-### 实验观察
-
-在 Mistral-7B 上的测量结果：
-
-| 层 | 稀疏度 ($\epsilon=0.01$) | 稀疏度 ($\epsilon=0.001$) |
-|---|---|---|
-| Layer 1 | 92.3% | 87.5% |
-| Layer 8 | 94.1% | 89.2% |
-| Layer 16 | 95.7% | 91.8% |
-| Layer 24 | 96.3% | 93.1% |
-| Layer 32 | 97.2% | 94.5% |
-
-### 结论
-
-深层的注意力更加稀疏，这解释了为什么选择少量 HKVD tokens 就能恢复大部分 Cross-Attention。
-
----
-
-## 参考文献
-
-1. CacheBlend 论文: https://arxiv.org/abs/2405.16444
-2. RoFormer: Enhanced Transformer with Rotary Position Embedding
+[CacheBlend 论文](https://arxiv.org/abs/2405.16444v3) · [RoPE 的两个保存时点](../05-algorithms/01-rope-recovery.md)

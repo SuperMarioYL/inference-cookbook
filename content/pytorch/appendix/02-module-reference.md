@@ -1,9 +1,17 @@
 ---
 title: "主题索引"
+description: "从常见 API 区分入门、内部机制与调试入口。"
 weight: 2
 ---
 
-按现在的章节目录查找具体文章。若从一个函数名出发，请转到[源码地图](/pytorch/appendix/04-code-map/)。
+同一主题分散在不同深度的文章里。下表按手头的 API 横向检索，下面按章节列出完整目录。从文件或符号名查起，见[代码地图](/pytorch/appendix/04-code-map/)。
+
+| 入口 | 先学用法 | 再看内部机制 | 定位问题 |
+| --- | --- | --- | --- |
+| Tensor | [形状与视图](/pytorch/01-introduction/01-tensor-basics-tutorial/) | [存储](/pytorch/02-fundamentals/02-storage-and-allocator/) | [张量创建](/pytorch/02-fundamentals/04-tensor-creation-codepath/) |
+| backward | [求导](/pytorch/01-introduction/02-autograd-basics-tutorial/) | [引擎](/pytorch/02-fundamentals/06-engine-execution/) | [调试反向](/pytorch/04-code-walkthrough/01-backward-codepath-debug/) |
+| nn.Module | [参数遍历](/pytorch/01-introduction/03-nn-module-tutorial/) | [注册](/pytorch/03-core-modules/01-module-core-mechanism/) | [保存和加载](/pytorch/04-code-walkthrough/05-module-serialization/) |
+| torch.compile | [图捕获](/pytorch/05-advanced-topics/01-compiler-stack-overview/) | [字节码](/pytorch/05-advanced-topics/05-bytecode-analysis/) | [复用与失配](/pytorch/05-advanced-topics/06-guard-mechanism/) |
 
 ## 架构与源码入口
 

@@ -1,5 +1,6 @@
 ---
 title: "Optimizer 教程"
+description: "分清前向记录的损失、反向累加的梯度与 step 写回的新权重。"
 weight: 4
 ---
 
@@ -174,7 +175,7 @@ scheduler = SequentialLR(optimizer, schedulers=[warmup, cosine], milestones=[10]
 
 ## 6. 标准训练循环
 
-下面是一个完整的 PyTorch 训练循环，展示了优化器与调度器的标准使用模式。
+在 CPU 上训练一个双类别线性分类器。这里只用一个合成批次，便于分清按批更新、按轮调度。
 
 ```python
 import torch
@@ -183,7 +184,10 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
 # 1. 初始化
-model = MyModel()
+torch.manual_seed(0)
+model = nn.Linear(4, 2)
+num_epochs = 2
+train_loader = [(torch.randn(8, 4), torch.arange(8) % 2)]
 criterion = nn.CrossEntropyLoss()
 optimizer = AdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
 scheduler = CosineAnnealingLR(optimizer, T_max=100)
@@ -218,7 +222,7 @@ for epoch in range(num_epochs):
 
 {{< stateboard >}}
 title: "一步 SGD 更新一个权重"
-rows: ["权重 w", "损失 L", "梯度"]
+rows: ["当前权重", "最近一次前向的损失", "保留的梯度"]
 steps:
   - title: "清除旧梯度"
     detail: "令 w=2，学习率为 0.1，采用没有动量和权重衰减的 SGD。zero_grad(set_to_none=True) 重置梯度。"
@@ -236,6 +240,10 @@ steps:
     detail: "optimizer.step() 计算 2−0.1×4=1.6；已有梯度在下一次清零前仍留在参数上。"
     cells: [["1.6"], ["4"], ["4"]]
     focus: [[0, 0]]
+  - title: "重新计算损失"
+    detail: "再次执行前向，1.6 的平方约为 2.56。还没有清零或再次反向，梯度仍是旧的 4。"
+    cells: [["1.6"], ["2.56"], ["4"]]
+    focus: [[1, 0]]
 {{< /stateboard >}}
 
 ### 6.2 各步骤详解
@@ -249,7 +257,7 @@ steps:
 | 参数更新 | `optimizer.step()` | 根据梯度和优化策略更新参数 |
 | 学习率调整 | `scheduler.step()` | 按预定策略调整下一轮的学习率 |
 
-**为什么需要 `zero_grad()`？** PyTorch 的梯度默认是**累加**的。如果不清零，上一次 `backward()` 计算出的梯度会和本次的梯度叠加，导致参数更新方向错误。
+默认情况下反向贡献会累加。每批独立更新时，先清除上一轮的梯度。若希望多个微批共同决定一次更新，可在这一组开始前清零，按目标损失调整各批权重，全部反向结束后再调用 step。[运行这个标量例子](/pytorch/00-overview/04-execution-flow-overview/)。
 
 ## 7. 模型保存与恢复
 
@@ -295,3 +303,5 @@ optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
 | LR Scheduler | `torch/optim/lr_scheduler.py` |
 
 后续文章将深入分析这些源码的实现细节。
+
+核对 [Optimizer.zero_grad](https://docs.pytorch.org/docs/2.15/generated/torch.optim.Optimizer.zero_grad.html) 对 None 与零梯度的区分。

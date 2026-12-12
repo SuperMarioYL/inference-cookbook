@@ -1,5 +1,6 @@
 ---
 title: "训练集成"
+description: "用两个 FA2 前置归一化 Block 验证残差的流向、输出形状与输入梯度。"
 weight: 2
 ---
 
@@ -24,22 +25,17 @@ Flash Attention 在训练中的集成方式主要有两种：
 2. **模块式集成**：使用 `MHA`、`Block` 等预构建模块，开箱即用
 
 ```mermaid
-graph TD
-    subgraph functional["函数式集成"]
-        F1["自定义 QKV 投影"] --> F2["flash_attn_func"]
-        F2 --> F3["自定义输出投影"]
-    end
-
-    subgraph modular["模块式集成"]
-        M1["MHA 模块<br/>（包含投影 + Flash Attention）"]
-        M2["Block 模块<br/>（包含 MHA + MLP + LayerNorm）"]
-        M1 --> M2
-    end
-
-    subgraph full["完整模型"]
-        M2 --> L["N × Block 堆叠<br/>= Transformer"]
-    end
+flowchart TD
+    X["输入序列"] --> A["第一层 · MHA 与 MLP"]
+    A --> H["新分支 hidden"]
+    A --> R["保留 residual"]
+    H --> B["第二层起点相加并归一化"]
+    R --> B
+    B --> C["第二层的分支与残差"]
+    C --> N["完成最后一次相加和归一化"]
 ```
+
+图示使用前置归一化且关闭 dropout。第 3.3 节只搭两层，能逐次验证两条支路的形状。
 
 ---
 
@@ -48,8 +44,10 @@ graph TD
 ### 2.1 基础 Self-Attention
 
 ```python
+import torch
 from flash_attn.modules.mha import MHA
 
+batch_size, seqlen = 2, 16
 # 创建 MHA 模块
 mha = MHA(
     embed_dim=768,       # 总嵌入维度
@@ -94,43 +92,39 @@ MHA 模块内部自动创建不同维度的投影层：Q 投影输出 `num_heads
 
 ### 2.4 交叉注意力
 
-```python
-mha = MHA(
-    embed_dim=768,
-    num_heads=12,
-    cross_attn=True,       # 启用交叉注意力
-    use_flash_attn=True,
-)
+下面两组例子延续第 2.1 节的 BF16 CUDA 环境。交叉注意力可以让查询和键值来自不同序列。
 
-# encoder_output 作为 KV 源
-out = mha(decoder_input, x_kv=encoder_output)
+```python
+cross = MHA(embed_dim=768, num_heads=12, cross_attn=True,
+            use_flash_attn=True, device="cuda", dtype=torch.bfloat16)
+out = cross(x[:, :4].contiguous(), x_kv=x)
+assert out.shape == (2, 4, 768)
 ```
 
 ### 2.5 使用 Padding Mask
 
+[FA2 v2.8.3.post2 的 MHA.forward](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/flash_attn/modules/mha.py) 在开启 FlashAttention 时要求 `key_padding_mask` 为空。要跳过填充，先自行去掉补位，传入累计长度，最后按索引放回。这里不启用旋转和深度卷积。
+
 ```python
-# key_padding_mask: (batch_size, seqlen), bool, True 表示保留
-key_padding_mask = torch.ones(batch_size, seqlen, dtype=torch.bool, device='cuda')
-key_padding_mask[:, 100:] = False  # 后面是 padding
+from flash_attn.bert_padding import unpad_input, pad_input
 
-out = mha(x, key_padding_mask=key_padding_mask)
+layer = MHA(embed_dim=768, num_heads=12, use_flash_attn=True,
+            device="cuda", dtype=torch.bfloat16)
+mask = torch.arange(16, device="cuda")[None, :] < torch.tensor([[16], [9]], device="cuda")
+flat, idx, cu, longest, _ = unpad_input(x, mask)
+assert cu.tolist() == [0, 16, 25]
+flat_out = layer(flat, cu_seqlens=cu, max_seqlen=longest)
+out = pad_input(flat_out, idx, 2, 16)
+assert out.shape == x.shape
 ```
-
-MHA 模块内部调用 `unpad_input` 将 padded 输入转为变长格式，利用 `flash_attn_varlen_func` 跳过 padding 计算，然后用 `pad_input` 恢复原始形状。
 
 ### 2.6 返回残差
 
 ```python
-mha = MHA(
-    embed_dim=768,
-    num_heads=12,
-    return_residual=True,   # 返回残差用于后续 Add+LN
-    use_flash_attn=True,
-)
-
+mha = MHA(embed_dim=768, num_heads=12, return_residual=True,
+          use_flash_attn=True, device="cuda", dtype=torch.bfloat16)
 out, residual = mha(x)
-# out: 注意力输出
-# residual: 输入 x（用于残差连接）
+torch.testing.assert_close(residual, x)
 ```
 
 ---
@@ -194,42 +188,45 @@ parallel_block = ParallelBlock(
 
 ### 3.3 堆叠完整 Transformer
 
+以下例子需要安装 FA2 和可用的 CUDA 半精度环境。先关闭融合的归一化与随机丢弃，避免把额外扩展和随机性引入第一次验证。参见 [Block 实现](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/flash_attn/modules/block.py)。
+
 ```python
-import torch.nn as nn
+from functools import partial
+import torch
+from torch import nn
+from flash_attn.modules.block import Block
+from flash_attn.modules.mha import MHA
+from flash_attn.modules.mlp import Mlp
 
 class FlashTransformer(nn.Module):
-    def __init__(self, num_layers, dim, num_heads, mlp_ratio=4):
+    def __init__(self, num_layers=2, dim=128, num_heads=2):
         super().__init__()
-        mixer_cls = partial(MHA, num_heads=num_heads, causal=True, use_flash_attn=True)
-        mlp_cls = partial(Mlp, hidden_features=dim * mlp_ratio)
-
         self.layers = nn.ModuleList([
-            Block(
-                dim=dim,
-                mixer_cls=mixer_cls,
-                mlp_cls=mlp_cls,
-                prenorm=True,
-                fused_dropout_add_ln=True,
-                residual_in_fp32=True,
-            )
+            Block(dim=dim,
+                  mixer_cls=partial(MHA, num_heads=num_heads, causal=True, use_flash_attn=True),
+                  mlp_cls=partial(Mlp, hidden_features=4 * dim),
+                  prenorm=True, fused_dropout_add_ln=False, residual_in_fp32=False,
+                  resid_dropout1=0.0, resid_dropout2=0.0)
             for _ in range(num_layers)
         ])
         self.norm = nn.LayerNorm(dim)
 
     def forward(self, x):
-        residual = None
+        hidden, residual = x, None
         for layer in self.layers:
-            x, residual = layer(x, residual)
-        # 最后一层的归一化
-        x = self.norm(residual + x) if residual is not None else self.norm(x)
-        return x
+            hidden, residual = layer(hidden, residual)
+            assert hidden.shape == residual.shape == x.shape
+        return self.norm(hidden + residual)
 
-model = FlashTransformer(
-    num_layers=12,
-    dim=768,
-    num_heads=12,
-).cuda().to(torch.bfloat16)
+model = FlashTransformer().to(device="cuda", dtype=torch.float16)
+x = torch.randn(2, 16, 128, device="cuda", dtype=torch.float16, requires_grad=True)
+out = model(x)
+assert out.shape == x.shape
+out[:, 0, 0].float().sum().backward()
+assert x.grad is not None and torch.isfinite(x.grad).all()
 ```
+
+这里验证的是两层 Block，未加入词嵌入和语言模型输出头。若开启 dropout 或保留 FP32 残差，需要按整网结构处理最后一次丢弃与类型转换。
 
 ### 3.4 Stochastic Depth
 
@@ -306,18 +303,17 @@ rotary = RotaryEmbedding(
 
 ### 5.1 混合精度训练
 
-Flash Attention 原生支持 BF16/FP16，与 PyTorch AMP 无缝配合：
+在支持 BF16 的 GPU 上，直接使用底层函数时，让三份张量采用一致的精度。模块级训练则可以让参数保持 FP32，在前向启用 autocast。下段接第 3.3 节。
 
 ```python
-from torch.amp import autocast
-
-# 方式一：直接使用 BF16 输入
-q = q.to(torch.bfloat16)
+from flash_attn import flash_attn_func
+q, k, v = [torch.randn(2, 16, 2, 64, device="cuda", dtype=torch.bfloat16)
+           for _ in range(3)]
 out = flash_attn_func(q, k, v)
-
-# 方式二：使用 AMP autocast
-with autocast(device_type="cuda", dtype=torch.bfloat16):
-    out = model(x)
+amp_model = FlashTransformer().cuda()
+with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+    hidden = amp_model(x.float())
+assert hidden.shape == x.shape
 ```
 
 ### 5.2 FP32 残差连接
@@ -351,10 +347,10 @@ mha = MHA(
 ```python
 from torch.utils.checkpoint import checkpoint
 
-def custom_forward(x):
+def custom_forward(q, k, v):
     return flash_attn_func(q, k, v, causal=True)
 
-out = checkpoint(custom_forward, x, use_reentrant=False)
+out = checkpoint(custom_forward, q, k, v, use_reentrant=False)
 ```
 
 > **注意**：Flash Attention 本身已经不存储完整的注意力矩阵（$O(N^2)$），所以梯度检查点的收益主要来自不存储 Q、K、V 投影的中间结果。
@@ -398,21 +394,7 @@ block = Block(
 
 ### 6.3 与 FSDP / DeepSpeed 兼容
 
-Flash Attention 与 PyTorch FSDP 和 DeepSpeed ZeRO 完全兼容。只需确保：
-
-1. Flash Attention 的参数被正确包裹
-2. BF16 混合精度配置一致
-3. 梯度检查点策略与 Flash Attention 的重计算不冲突
-
-```python
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-
-model = FlashTransformer(num_layers=24, dim=1024, num_heads=16)
-model = FSDP(model, mixed_precision=MixedPrecision(
-    param_dtype=torch.bfloat16,
-    reduce_dtype=torch.float32,
-))
-```
+先在单进程验证前向与梯度，再按所用分布式版本检查每层的分片边界、输入精度和激活重算。整个模型的并行策略还会决定参数何时可用，参见[两个 rank 的 FSDP 示例](/pytorch/05-advanced-topics/10-ddp-fsdp/)。使用其他运行时前要单独核对扩展与通信配置。
 
 ---
 
@@ -420,23 +402,21 @@ model = FSDP(model, mixed_precision=MixedPrecision(
 
 ### 7.1 基本用法
 
-Flash Attention 通过 `torch.library.custom_op` 和 `register_fake` 支持 `torch.compile`：
+沿用第 3.3 节的模型和输入，比较相同权重、相同精度的前向输出。
 
 ```python
-model = FlashTransformer(num_layers=12, dim=768, num_heads=12).cuda()
-
-# 编译模型
-compiled_model = torch.compile(model, mode='reduce-overhead')
-
-# 正常使用
-out = compiled_model(x)
+model.eval()
+compiled_model = torch.compile(model)
+with torch.no_grad():
+    actual = compiled_model(x)
+    torch.testing.assert_close(actual, model(x), atol=0.005, rtol=0.005)
 ```
 
 ### 7.2 工作原理
 
 Flash Attention 的 autograd 函数使用 `@torch.library.custom_op` 注册，并通过 `register_fake` 提供形状推断：
 
-```python
+```text
 # flash_attn/flash_attn_interface.py（简化）
 @torch.library.custom_op("flash_attn::_flash_attn_forward", mutates_args=())
 def _flash_attn_forward(q, k, v, ...) -> Tuple[Tensor, Tensor, Tensor]:

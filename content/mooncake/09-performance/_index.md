@@ -6,4 +6,4 @@ description: >
   基准测试、性能监控与系统调优指南
 ---
 
-把端到端 TTFT、有效请求容量、外部缓存命中率与某条传输链路的带宽分别测量。比较前要固定输入长度、并发、数据路径和硬件条件。上游将 [vLLM 共享 Store 实验](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/performance/vllm/vllm-v1-mooncake-store.md)与 [P/D 直传实验](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/performance/vllm/vllm-v1-pd-performance.md)分开记录。
+[链路基准](/mooncake/09-performance/01-benchmarking/)记录每秒完成多少有效字节。[Store 指标](/mooncake/09-performance/02-monitoring/)观察对象命中、读回耗时和容量。要判断用户是否更快看到首字，还要在相同提示长度、到达率与模型配置下测 TTFT。先定位等待所在的层，再读[调优步骤](/mooncake/09-performance/03-tuning-guide/)。

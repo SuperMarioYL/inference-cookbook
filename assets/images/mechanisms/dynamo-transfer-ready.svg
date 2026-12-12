@@ -1,41 +1,96 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 472 248" role="img" aria-labelledby="dynamo-transfer-ready-title">
-  <title id="dynamo-transfer-ready-title">两份地址空间中的一次 KV 交接</title>
-  <desc>以 vLLM 与 NixlConnector 为例。上方传递交接信息，下方传输模型所需的 KV。</desc>
-  <text x="16" y="29" class="diagram-title" text-anchor="start">两份地址空间中的一次 KV 交接</text>
-  <text x="80" y="72" class="label" text-anchor="middle">Prefill GPU</text>
-  <text x="390" y="72" class="label" text-anchor="middle">Decode GPU</text>
-  <path d="M143 101 L324 101" class="edge"/>
-  <path d="M143 163 L324 163" class="edge"/>
-  <text x="235" y="92" class="note" text-anchor="middle">交接信息</text>
-  <text x="235" y="153" class="note" text-anchor="middle">KV 数据</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 304" role="img" aria-labelledby="dynamo-transfer-ready-title">
+  <title id="dynamo-transfer-ready-title">描述已到达，KV 可以读了吗</title>
+  <desc>两个设备有独立块表。上方是请求 R 的交接描述，下面是两块实际 KV。</desc>
+  <text class="diagram-title" x="14" y="28" text-anchor="start">描述已到达，KV 可以读了吗</text>
+  <text class="subhead" x="75" y="62" text-anchor="middle">预填充 P</text>
+  <text class="subhead" x="366" y="62" text-anchor="middle">解码 D</text>
+  <rect class="idle" x="12" y="75" width="125" height="34" rx="5"/>
+  <text class="label" x="74" y="98" text-anchor="middle">R 的描述</text>
+  <rect class="stored" x="12" y="136" width="125" height="36" rx="5"/>
+  <text class="label" x="74" y="160" text-anchor="middle">源块 7</text>
+  <rect class="stored" x="12" y="196" width="125" height="36" rx="5"/>
+  <text class="label" x="74" y="220" text-anchor="middle">源块 9</text>
   <g data-frame="0">
-    <title>P 完成预填充</title>
-    <desc>源端块 7、9 存着请求 R 的前缀 KV。目的端的本地块号属于另一地址空间。</desc>
-    <rect x="12" y="84" width="130" height="39" rx="5" class="stored"/><text x="77.0" y="108.5" class="label" text-anchor="middle">块 7、9</text>
-    <rect x="325" y="84" width="132" height="39" rx="5" class="idle"/><text x="391.0" y="108.5" class="label" text-anchor="middle">槽未就绪</text>
-    <text x="236" y="220" class="number" text-anchor="middle">R 的 KV 位于 P</text>
+    <title>源块已经生成</title>
+    <desc>P 的源块 7 和 9 保存请求 R 的 KV，D 尚未取得交接参数。</desc>
+    <rect class="idle" x="300" y="75" width="128" height="34" rx="5"/>
+    <text class="label" x="364" y="98" text-anchor="middle">待描述</text>
+    <text class="note" x="218" y="82" text-anchor="middle">控制信息</text>
+    <path class="edge" d="M138 94 L297 94" stroke-dasharray="5 4"/>
+    <path class="edge" d="M290 89 L297 94 L290 99"/>
+    <rect class="idle" x="300" y="136" width="128" height="36" rx="5"/>
+    <text class="label" x="364" y="160" text-anchor="middle">未分配</text>
+    <text class="note" x="218" y="144" text-anchor="middle">待传输</text>
+    <rect class="idle" x="300" y="196" width="128" height="36" rx="5"/>
+    <text class="label" x="364" y="220" text-anchor="middle">未分配</text>
+    <text class="note" x="218" y="204" text-anchor="middle">待传输</text>
+    <rect class="idle" x="12" y="254" width="416" height="35" rx="5"/>
+    <text class="number" x="220" y="277" text-anchor="middle">D 等待交接描述</text>
   </g>
   <g data-frame="1" display="none">
-    <title>D 获得描述</title>
-    <desc>P 给出此次请求的交接参数，D 借此标识远端引擎和块并协调本地目的空间。</desc>
-    <rect x="12" y="84" width="130" height="39" rx="5" class="stored"/><text x="77.0" y="108.5" class="label" text-anchor="middle">块 7、9</text>
-    <rect x="325" y="84" width="132" height="39" rx="5" class="fresh"/><text x="391.0" y="108.5" class="label" text-anchor="middle">槽 2、4</text>
-    <text x="236" y="220" class="number" text-anchor="middle">描述信息抵达 D</text>
-    <circle cx="317" cy="101" r="4" class="packet" data-dx="-154" data-dy="0"/>
+    <title>接收描述并预留目标</title>
+    <desc>交接描述包含识别远端引擎与块的信息。D 的槽 2、4 属于自己的地址空间。</desc>
+    <rect class="fresh" x="300" y="75" width="128" height="34" rx="5"/>
+    <text class="label" x="364" y="98" text-anchor="middle">已收到</text>
+    <text class="note" x="218" y="82" text-anchor="middle">控制信息</text>
+    <path class="edge" d="M138 94 L297 94" stroke-dasharray="5 4"/>
+    <path class="edge" d="M290 89 L297 94 L290 99"/>
+    <circle class="packet" cx="288" cy="94" r="4.5" data-dx="-150" data-dy="0"/>
+    <rect class="idle" x="300" y="136" width="128" height="36" rx="5"/>
+    <text class="label" x="364" y="160" text-anchor="middle">槽 2 · 预留</text>
+    <path class="edge" d="M138 154 L297 154" stroke-dasharray="5 4"/>
+    <path class="edge" d="M290 149 L297 154 L290 159"/>
+    <text class="note" x="218" y="144" text-anchor="middle">待传输</text>
+    <rect class="idle" x="300" y="196" width="128" height="36" rx="5"/>
+    <text class="label" x="364" y="220" text-anchor="middle">槽 4 · 预留</text>
+    <path class="edge" d="M138 214 L297 214" stroke-dasharray="5 4"/>
+    <path class="edge" d="M290 209 L297 214 L290 219"/>
+    <text class="note" x="218" y="204" text-anchor="middle">待传输</text>
+    <rect class="idle" x="12" y="254" width="416" height="35" rx="5"/>
+    <text class="number" x="220" y="277" text-anchor="middle">已分配目的槽，尚无可读数据</text>
   </g>
   <g data-frame="2" display="none">
-    <title>传输进行中</title>
-    <desc>连接器把这两块的 KV 写向 D 的本地槽 2、4。此时已有描述，数据尚在传送。</desc>
-    <rect x="12" y="84" width="130" height="39" rx="5" class="stored"/><text x="77.0" y="108.5" class="label" text-anchor="middle">块 7、9</text>
-    <rect x="325" y="84" width="132" height="39" rx="5" class="fresh"/><text x="391.0" y="108.5" class="label" text-anchor="middle">写入中</text>
-    <text x="236" y="220" class="number" text-anchor="middle">R 等待所需 KV</text>
-    <circle cx="317" cy="163" r="4" class="packet" data-dx="-154" data-dy="0"/>
+    <title>两块数据在传</title>
+    <desc>示意数据从 P 移到 D，箭头只表示数据方向，连接器负责发起操作和确认。</desc>
+    <rect class="idle" x="300" y="75" width="128" height="34" rx="5"/>
+    <text class="label" x="364" y="98" text-anchor="middle">已收到</text>
+    <text class="note" x="218" y="82" text-anchor="middle">控制信息</text>
+    <path class="edge" d="M138 94 L297 94" stroke-dasharray="5 4"/>
+    <path class="edge" d="M290 89 L297 94 L290 99"/>
+    <rect class="fresh" x="300" y="136" width="128" height="36" rx="5"/>
+    <text class="label" x="364" y="160" text-anchor="middle">槽 2 · 写入</text>
+    <path class="edge" d="M138 154 L297 154"/>
+    <path class="edge" d="M290 149 L297 154 L290 159"/>
+    <circle class="packet" cx="288" cy="154" r="4.5" data-dx="-150" data-dy="0"/>
+    <text class="note" x="218" y="144" text-anchor="middle">KV 字节</text>
+    <rect class="fresh" x="300" y="196" width="128" height="36" rx="5"/>
+    <text class="label" x="364" y="220" text-anchor="middle">槽 4 · 写入</text>
+    <path class="edge" d="M138 214 L297 214"/>
+    <path class="edge" d="M290 209 L297 214 L290 219"/>
+    <circle class="packet" cx="288" cy="214" r="4.5" data-dx="-150" data-dy="0"/>
+    <text class="note" x="218" y="204" text-anchor="middle">KV 字节</text>
+    <rect class="idle" x="12" y="254" width="416" height="35" rx="5"/>
+    <text class="number" x="220" y="277" text-anchor="middle">D 仍需等待完成通知</text>
   </g>
   <g data-frame="3" display="none">
-    <title>所需 KV 已就绪</title>
-    <desc>传输完成后，D 使用本地已就绪的缓存继续解码。源端归还资源按后端的完成协议处理。</desc>
-    <rect x="12" y="84" width="130" height="39" rx="5" class="stored"/><text x="77.0" y="108.5" class="label" text-anchor="middle">源端状态</text>
-    <rect x="325" y="84" width="132" height="39" rx="5" class="stored"/><text x="391.0" y="108.5" class="label" text-anchor="middle">块 2、4</text>
-    <text x="236" y="220" class="number" text-anchor="middle">D 可以生成下一 token</text>
+    <title>所需目标都已就绪</title>
+    <desc>D 检查本次所需的传输和就绪条件后才读槽 2、4。P 按后端完成协议释放源端引用。</desc>
+    <rect class="idle" x="300" y="75" width="128" height="34" rx="5"/>
+    <text class="label" x="364" y="98" text-anchor="middle">已收到</text>
+    <text class="note" x="218" y="82" text-anchor="middle">控制信息</text>
+    <path class="edge" d="M138 94 L297 94" stroke-dasharray="5 4"/>
+    <path class="edge" d="M290 89 L297 94 L290 99"/>
+    <rect class="stored" x="300" y="136" width="128" height="36" rx="5"/>
+    <text class="label" x="364" y="160" text-anchor="middle">槽 2 · 就绪</text>
+    <path class="edge" d="M138 154 L297 154"/>
+    <path class="edge" d="M290 149 L297 154 L290 159"/>
+    <text class="note" x="218" y="144" text-anchor="middle">KV 字节</text>
+    <rect class="stored" x="300" y="196" width="128" height="36" rx="5"/>
+    <text class="label" x="364" y="220" text-anchor="middle">槽 4 · 就绪</text>
+    <path class="edge" d="M138 214 L297 214"/>
+    <path class="edge" d="M290 209 L297 214 L290 219"/>
+    <text class="note" x="218" y="204" text-anchor="middle">KV 字节</text>
+    <rect class="stored" x="12" y="254" width="416" height="35" rx="5"/>
+    <text class="number" x="220" y="277" text-anchor="middle">D 可读 2、4，P 按协议释放</text>
   </g>
 </svg>

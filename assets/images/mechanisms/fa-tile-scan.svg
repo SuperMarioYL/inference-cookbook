@@ -1,180 +1,158 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 472 265" role="img" aria-labelledby="fa-tile-scan-title">
-  <title id="fa-tile-scan-title">固定一个 Q 块，遍历 KV 块</title>
-  <desc>分数矩阵有 4 行、6 列，每个 tile 覆盖 2 行、2 列。</desc>
-<defs><marker id="fa-tile-scan-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 Z" class="arrowhead"/></marker></defs>
-<text x="14" y="28" class="diagram-title" text-anchor="start">固定一个 Q 块，遍历 KV 块</text>
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 454 266" role="img" aria-labelledby="fa-tile-scan-title">
+  <title id="fa-tile-scan-title">固定两行 Q，扫描三块 KV</title>
+  <desc>每块覆盖两行两列，右边保留逐行统计。</desc>
+  <text x="15" y="29" class="diagram-title" text-anchor="start">固定两行 Q，扫描三块 KV</text>
+  <text x="16" y="58" class="number" text-anchor="start">Q 行</text>
+  <text x="168" y="58" class="label" text-anchor="middle">K 的位置</text>
+  <text x="362" y="58" class="number" text-anchor="middle">片上保留</text>
+  <text x="78" y="83" class="label" text-anchor="middle">0</text>
+  <text x="114" y="83" class="label" text-anchor="middle">1</text>
+  <text x="150" y="83" class="label" text-anchor="middle">2</text>
+  <text x="186" y="83" class="label" text-anchor="middle">3</text>
+  <text x="222" y="83" class="label" text-anchor="middle">4</text>
+  <text x="258" y="83" class="label" text-anchor="middle">5</text>
   <g data-frame="0">
-    <title>读取 KV0</title>
-    <desc>对 Q 的第 0、1 行处理第一个 2×2 分数块。</desc>
-    <text x="17" y="66" class="label" text-anchor="start">Q 行</text>
-    <text x="154" y="57" class="label" text-anchor="start">K / V 列</text>
-    <text x="341" y="87" class="subhead" text-anchor="start">当前块</text>
-    <text x="341" y="122" class="number" text-anchor="start">KV0</text>
-    <text x="98" y="82" class="note" text-anchor="middle">0</text>
-    <text x="137" y="82" class="note" text-anchor="middle">1</text>
-    <text x="176" y="82" class="note" text-anchor="middle">2</text>
-    <text x="215" y="82" class="note" text-anchor="middle">3</text>
-    <text x="254" y="82" class="note" text-anchor="middle">4</text>
-    <text x="293" y="82" class="note" text-anchor="middle">5</text>
-    <text x="48" y="109" class="note" text-anchor="middle">0</text>
-    <rect x="80" y="89" width="35" height="25" rx="4" class="fresh"/><text x="97.5" y="106.5" class="label" text-anchor="middle">•</text>
-    <rect x="119" y="89" width="35" height="25" rx="4" class="fresh"/><text x="136.5" y="106.5" class="label" text-anchor="middle">•</text>
-    <rect x="158" y="89" width="35" height="25" rx="4" class="idle"/>
-    <rect x="197" y="89" width="35" height="25" rx="4" class="idle"/>
-    <rect x="236" y="89" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="89" width="35" height="25" rx="4" class="idle"/>
-    <text x="48" y="138" class="note" text-anchor="middle">1</text>
-    <rect x="80" y="118" width="35" height="25" rx="4" class="fresh"/><text x="97.5" y="135.5" class="label" text-anchor="middle">•</text>
-    <rect x="119" y="118" width="35" height="25" rx="4" class="fresh"/><text x="136.5" y="135.5" class="label" text-anchor="middle">•</text>
-    <rect x="158" y="118" width="35" height="25" rx="4" class="idle"/>
-    <rect x="197" y="118" width="35" height="25" rx="4" class="idle"/>
-    <rect x="236" y="118" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="118" width="35" height="25" rx="4" class="idle"/>
-    <text x="48" y="167" class="note" text-anchor="middle">2</text>
-    <rect x="80" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="119" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="158" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="197" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="236" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="147" width="35" height="25" rx="4" class="idle"/>
-    <text x="48" y="196" class="note" text-anchor="middle">3</text>
-    <rect x="80" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="119" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="158" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="197" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="236" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="176" width="35" height="25" rx="4" class="idle"/>
-    <text x="17" y="239" class="note" text-anchor="start">Q0、Q1 与 K0、K1 打分</text>
+    <title>读入 KV0</title>
+    <desc>固定 Q 的第 0、1 行，计算 K0、K1 对应的分数。</desc>
+    <text x="32" y="109" class="label" text-anchor="middle">0</text>
+    <rect x="62" y="89" width="32" height="29" rx="4" class="fresh"/><text x="78.0" y="108.5" class="label" text-anchor="middle">•</text>
+    <rect x="98" y="89" width="32" height="29" rx="4" class="fresh"/><text x="114.0" y="108.5" class="label" text-anchor="middle">•</text>
+    <rect x="134" y="89" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="89" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="89" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="89" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="108.5" class="label" text-anchor="middle"></text>
+    <text x="32" y="142" class="label" text-anchor="middle">1</text>
+    <rect x="62" y="122" width="32" height="29" rx="4" class="fresh"/><text x="78.0" y="141.5" class="label" text-anchor="middle">•</text>
+    <rect x="98" y="122" width="32" height="29" rx="4" class="fresh"/><text x="114.0" y="141.5" class="label" text-anchor="middle">•</text>
+    <rect x="134" y="122" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="122" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="122" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="122" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="141.5" class="label" text-anchor="middle"></text>
+    <text x="32" y="175" class="label" text-anchor="middle">2</text>
+    <rect x="62" y="155" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="155" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="155" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="155" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="155" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="155" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="174.5" class="label" text-anchor="middle"></text>
+    <text x="32" y="208" class="label" text-anchor="middle">3</text>
+    <rect x="62" y="188" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="188" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="188" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="188" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="188" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="188" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="292" y="83" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="107.0" class="label" text-anchor="middle">m · 行最大值</text>
+    <rect x="292" y="129" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="153.0" class="label" text-anchor="middle">ℓ · 指数和</text>
+    <rect x="292" y="175" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="199.0" class="label" text-anchor="middle">u · 加权和</text>
+    <text x="226" y="246" class="number" text-anchor="middle">只暂存高亮区域的分数</text>
   </g>
   <g data-frame="1" display="none">
     <title>移至 KV1</title>
-    <desc>行最大值、归一化和与输出累加器接续上一块。</desc>
-    <text x="17" y="66" class="label" text-anchor="start">Q 行</text>
-    <text x="154" y="57" class="label" text-anchor="start">K / V 列</text>
-    <text x="341" y="87" class="subhead" text-anchor="start">当前块</text>
-    <text x="341" y="122" class="number" text-anchor="start">KV1</text>
-    <text x="98" y="82" class="note" text-anchor="middle">0</text>
-    <text x="137" y="82" class="note" text-anchor="middle">1</text>
-    <text x="176" y="82" class="note" text-anchor="middle">2</text>
-    <text x="215" y="82" class="note" text-anchor="middle">3</text>
-    <text x="254" y="82" class="note" text-anchor="middle">4</text>
-    <text x="293" y="82" class="note" text-anchor="middle">5</text>
-    <text x="48" y="109" class="note" text-anchor="middle">0</text>
-    <rect x="80" y="89" width="35" height="25" rx="4" class="stored"/><text x="97.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="119" y="89" width="35" height="25" rx="4" class="stored"/><text x="136.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="158" y="89" width="35" height="25" rx="4" class="fresh"/><text x="175.5" y="106.5" class="label" text-anchor="middle">•</text>
-    <rect x="197" y="89" width="35" height="25" rx="4" class="fresh"/><text x="214.5" y="106.5" class="label" text-anchor="middle">•</text>
-    <rect x="236" y="89" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="89" width="35" height="25" rx="4" class="idle"/>
-    <text x="48" y="138" class="note" text-anchor="middle">1</text>
-    <rect x="80" y="118" width="35" height="25" rx="4" class="stored"/><text x="97.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="119" y="118" width="35" height="25" rx="4" class="stored"/><text x="136.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="158" y="118" width="35" height="25" rx="4" class="fresh"/><text x="175.5" y="135.5" class="label" text-anchor="middle">•</text>
-    <rect x="197" y="118" width="35" height="25" rx="4" class="fresh"/><text x="214.5" y="135.5" class="label" text-anchor="middle">•</text>
-    <rect x="236" y="118" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="118" width="35" height="25" rx="4" class="idle"/>
-    <text x="48" y="167" class="note" text-anchor="middle">2</text>
-    <rect x="80" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="119" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="158" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="197" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="236" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="147" width="35" height="25" rx="4" class="idle"/>
-    <text x="48" y="196" class="note" text-anchor="middle">3</text>
-    <rect x="80" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="119" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="158" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="197" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="236" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="176" width="35" height="25" rx="4" class="idle"/>
-    <text x="17" y="239" class="note" text-anchor="start">同一对 Q 行继续处理 K2、K3</text>
+    <desc>旧分数格已清空。用 K2、K3 的分数和 V 更新 m、ℓ 与 u。</desc>
+    <text x="32" y="109" class="label" text-anchor="middle">0</text>
+    <rect x="62" y="89" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="89" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="89" width="32" height="29" rx="4" class="fresh"/><text x="150.0" y="108.5" class="label" text-anchor="middle">•</text>
+    <rect x="170" y="89" width="32" height="29" rx="4" class="fresh"/><text x="186.0" y="108.5" class="label" text-anchor="middle">•</text>
+    <rect x="206" y="89" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="89" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="108.5" class="label" text-anchor="middle"></text>
+    <text x="32" y="142" class="label" text-anchor="middle">1</text>
+    <rect x="62" y="122" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="122" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="122" width="32" height="29" rx="4" class="fresh"/><text x="150.0" y="141.5" class="label" text-anchor="middle">•</text>
+    <rect x="170" y="122" width="32" height="29" rx="4" class="fresh"/><text x="186.0" y="141.5" class="label" text-anchor="middle">•</text>
+    <rect x="206" y="122" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="122" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="141.5" class="label" text-anchor="middle"></text>
+    <text x="32" y="175" class="label" text-anchor="middle">2</text>
+    <rect x="62" y="155" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="155" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="155" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="155" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="155" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="155" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="174.5" class="label" text-anchor="middle"></text>
+    <text x="32" y="208" class="label" text-anchor="middle">3</text>
+    <rect x="62" y="188" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="188" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="188" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="188" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="188" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="188" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="292" y="83" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="107.0" class="label" text-anchor="middle">m · 行最大值</text>
+    <rect x="292" y="129" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="153.0" class="label" text-anchor="middle">ℓ · 指数和</text>
+    <rect x="292" y="175" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="199.0" class="label" text-anchor="middle">u · 加权和</text>
+    <text x="226" y="246" class="number" text-anchor="middle">只暂存高亮区域的分数</text>
   </g>
   <g data-frame="2" display="none">
     <title>移至 KV2</title>
-    <desc>消费最后两列，不需要把整张分数矩阵写回 HBM。</desc>
-    <text x="17" y="66" class="label" text-anchor="start">Q 行</text>
-    <text x="154" y="57" class="label" text-anchor="start">K / V 列</text>
-    <text x="341" y="87" class="subhead" text-anchor="start">当前块</text>
-    <text x="341" y="122" class="number" text-anchor="start">KV2</text>
-    <text x="98" y="82" class="note" text-anchor="middle">0</text>
-    <text x="137" y="82" class="note" text-anchor="middle">1</text>
-    <text x="176" y="82" class="note" text-anchor="middle">2</text>
-    <text x="215" y="82" class="note" text-anchor="middle">3</text>
-    <text x="254" y="82" class="note" text-anchor="middle">4</text>
-    <text x="293" y="82" class="note" text-anchor="middle">5</text>
-    <text x="48" y="109" class="note" text-anchor="middle">0</text>
-    <rect x="80" y="89" width="35" height="25" rx="4" class="stored"/><text x="97.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="119" y="89" width="35" height="25" rx="4" class="stored"/><text x="136.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="158" y="89" width="35" height="25" rx="4" class="stored"/><text x="175.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="197" y="89" width="35" height="25" rx="4" class="stored"/><text x="214.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="236" y="89" width="35" height="25" rx="4" class="fresh"/><text x="253.5" y="106.5" class="label" text-anchor="middle">•</text>
-    <rect x="275" y="89" width="35" height="25" rx="4" class="fresh"/><text x="292.5" y="106.5" class="label" text-anchor="middle">•</text>
-    <text x="48" y="138" class="note" text-anchor="middle">1</text>
-    <rect x="80" y="118" width="35" height="25" rx="4" class="stored"/><text x="97.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="119" y="118" width="35" height="25" rx="4" class="stored"/><text x="136.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="158" y="118" width="35" height="25" rx="4" class="stored"/><text x="175.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="197" y="118" width="35" height="25" rx="4" class="stored"/><text x="214.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="236" y="118" width="35" height="25" rx="4" class="fresh"/><text x="253.5" y="135.5" class="label" text-anchor="middle">•</text>
-    <rect x="275" y="118" width="35" height="25" rx="4" class="fresh"/><text x="292.5" y="135.5" class="label" text-anchor="middle">•</text>
-    <text x="48" y="167" class="note" text-anchor="middle">2</text>
-    <rect x="80" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="119" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="158" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="197" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="236" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="147" width="35" height="25" rx="4" class="idle"/>
-    <text x="48" y="196" class="note" text-anchor="middle">3</text>
-    <rect x="80" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="119" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="158" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="197" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="236" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="176" width="35" height="25" rx="4" class="idle"/>
-    <text x="17" y="239" class="note" text-anchor="start">最后处理 K4、K5</text>
+    <desc>用最后两列继续更新，之前的分数不再需要。</desc>
+    <text x="32" y="109" class="label" text-anchor="middle">0</text>
+    <rect x="62" y="89" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="89" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="89" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="89" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="89" width="32" height="29" rx="4" class="fresh"/><text x="222.0" y="108.5" class="label" text-anchor="middle">•</text>
+    <rect x="242" y="89" width="32" height="29" rx="4" class="fresh"/><text x="258.0" y="108.5" class="label" text-anchor="middle">•</text>
+    <text x="32" y="142" class="label" text-anchor="middle">1</text>
+    <rect x="62" y="122" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="122" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="122" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="122" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="122" width="32" height="29" rx="4" class="fresh"/><text x="222.0" y="141.5" class="label" text-anchor="middle">•</text>
+    <rect x="242" y="122" width="32" height="29" rx="4" class="fresh"/><text x="258.0" y="141.5" class="label" text-anchor="middle">•</text>
+    <text x="32" y="175" class="label" text-anchor="middle">2</text>
+    <rect x="62" y="155" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="155" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="155" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="155" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="155" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="155" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="174.5" class="label" text-anchor="middle"></text>
+    <text x="32" y="208" class="label" text-anchor="middle">3</text>
+    <rect x="62" y="188" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="188" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="188" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="188" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="188" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="188" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="292" y="83" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="107.0" class="label" text-anchor="middle">m · 行最大值</text>
+    <rect x="292" y="129" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="153.0" class="label" text-anchor="middle">ℓ · 指数和</text>
+    <rect x="292" y="175" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="199.0" class="label" text-anchor="middle">u · 加权和</text>
+    <text x="226" y="246" class="number" text-anchor="middle">只暂存高亮区域的分数</text>
   </g>
   <g data-frame="3" display="none">
-    <title>写回结果</title>
-    <desc>两行分别归一化并写回。下一组 Q 行同样遍历可见的 KV。</desc>
-    <text x="17" y="66" class="label" text-anchor="start">Q 行</text>
-    <text x="154" y="57" class="label" text-anchor="start">K / V 列</text>
-    <text x="341" y="87" class="subhead" text-anchor="start">当前输出</text>
-    <text x="341" y="122" class="number" text-anchor="start">第 0、1 行</text>
-    <text x="98" y="82" class="note" text-anchor="middle">0</text>
-    <text x="137" y="82" class="note" text-anchor="middle">1</text>
-    <text x="176" y="82" class="note" text-anchor="middle">2</text>
-    <text x="215" y="82" class="note" text-anchor="middle">3</text>
-    <text x="254" y="82" class="note" text-anchor="middle">4</text>
-    <text x="293" y="82" class="note" text-anchor="middle">5</text>
-    <text x="48" y="109" class="note" text-anchor="middle">0</text>
-    <rect x="80" y="89" width="35" height="25" rx="4" class="stored"/><text x="97.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="119" y="89" width="35" height="25" rx="4" class="stored"/><text x="136.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="158" y="89" width="35" height="25" rx="4" class="stored"/><text x="175.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="197" y="89" width="35" height="25" rx="4" class="stored"/><text x="214.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="236" y="89" width="35" height="25" rx="4" class="stored"/><text x="253.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <rect x="275" y="89" width="35" height="25" rx="4" class="stored"/><text x="292.5" y="106.5" class="label" text-anchor="middle">✓</text>
-    <text x="48" y="138" class="note" text-anchor="middle">1</text>
-    <rect x="80" y="118" width="35" height="25" rx="4" class="stored"/><text x="97.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="119" y="118" width="35" height="25" rx="4" class="stored"/><text x="136.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="158" y="118" width="35" height="25" rx="4" class="stored"/><text x="175.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="197" y="118" width="35" height="25" rx="4" class="stored"/><text x="214.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="236" y="118" width="35" height="25" rx="4" class="stored"/><text x="253.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <rect x="275" y="118" width="35" height="25" rx="4" class="stored"/><text x="292.5" y="135.5" class="label" text-anchor="middle">✓</text>
-    <text x="48" y="167" class="note" text-anchor="middle">2</text>
-    <rect x="80" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="119" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="158" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="197" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="236" y="147" width="35" height="25" rx="4" class="idle"/>
-    <rect x="275" y="147" width="35" height="25" rx="4" class="idle"/>
-    <text x="48" y="196" class="note" text-anchor="middle">3</text>
-    <rect x="80" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="119" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="158" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="197" y="176" width="35" height="25" rx="4" class="idle"/>
-    <rect x="236" y="176" width="35" height="25" rx="4" class="idle"/>
-    <text x="341" y="155" class="number" text-anchor="start">O0、O1</text>
-    <rect x="275" y="176" width="35" height="25" rx="4" class="idle"/>
-    <text x="17" y="239" class="note" text-anchor="start">这两行的所有列已计入输出</text>
+    <title>写回 O0、O1</title>
+    <desc>每行的加权和除以指数和得到输出，后两行由其他任务处理。</desc>
+    <text x="32" y="109" class="label" text-anchor="middle">0</text>
+    <rect x="62" y="89" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="89" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="89" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="89" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="89" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="108.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="89" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="108.5" class="label" text-anchor="middle"></text>
+    <text x="32" y="142" class="label" text-anchor="middle">1</text>
+    <rect x="62" y="122" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="122" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="122" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="122" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="122" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="141.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="122" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="141.5" class="label" text-anchor="middle"></text>
+    <text x="32" y="175" class="label" text-anchor="middle">2</text>
+    <rect x="62" y="155" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="155" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="155" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="155" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="155" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="174.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="155" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="174.5" class="label" text-anchor="middle"></text>
+    <text x="32" y="208" class="label" text-anchor="middle">3</text>
+    <rect x="62" y="188" width="32" height="29" rx="4" class="idle"/><text x="78.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="98" y="188" width="32" height="29" rx="4" class="idle"/><text x="114.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="134" y="188" width="32" height="29" rx="4" class="idle"/><text x="150.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="170" y="188" width="32" height="29" rx="4" class="idle"/><text x="186.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="206" y="188" width="32" height="29" rx="4" class="idle"/><text x="222.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="242" y="188" width="32" height="29" rx="4" class="idle"/><text x="258.0" y="207.5" class="label" text-anchor="middle"></text>
+    <rect x="292" y="83" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="107.0" class="label" text-anchor="middle">O = u / ℓ</text>
+    <rect x="292" y="129" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="153.0" class="label" text-anchor="middle">第 0、1 行</text>
+    <rect x="292" y="175" width="146" height="38" rx="4" class="stored"/><text x="365.0" y="199.0" class="label" text-anchor="middle">写回 HBM</text>
+    <text x="226" y="246" class="number" text-anchor="middle">分数块已释放，输出保留</text>
   </g>
 </svg>

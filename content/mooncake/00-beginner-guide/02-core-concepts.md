@@ -1,320 +1,98 @@
 ---
 title: "核心概念详解"
 weight: 2
+description: "从两次提问理解直传与共享，估算 32K 提示的 KV 容量和部分命中后的工作量。"
 ---
 
-一块 KV 在设备上算出来，可以直接交给解码端，也可以写进 Store 等下一次读取。两条路径分别涉及传输引擎、存储节点和元数据。
+同一份手册有两次使用机会。第一次，预填充实例 P 已经读完手册，解码实例 D 要继续回答。第二次，另一位用户带着相同的手册来问新问题。第一种情况需要交接当前请求，第二种情况要让算好的状态在第一次请求结束后仍然可找、可读。
 
----
+## 一次前向留下了什么
 
-## 1. KVCache 通俗解读
-
-### 1.1 为什么需要 KVCache
-
-在 Transformer 架构中，Self-Attention 机制需要计算每个 Token 与之前所有 Token 之间的关系。如果没有缓存，每生成一个新 Token，都需要对所有历史 Token 重新计算 Key 和 Value 向量 -- 这意味着生成 100 个 Token，第 100 个 Token 需要对前 99 个 Token 全部重新计算一遍。
-
-**KVCache 的作用**就是将已经计算过的 Key 和 Value 向量缓存下来，后续生成新 Token 时直接复用，避免重复计算。
+Transformer 的每层注意力为输入位置计算键 K 和值 V。生成下一项时还要访问以前的位置，因此引擎会保留这些张量，合称 KV Cache。用 P0、P1 代表手册中的两个输入位置，T 代表首次采样结果。
 
 {{< stateboard >}}
 title: "生成下一词时，旧 KV 留在什么位置"
-rows: ["历史位置", "本步新词", "读写"]
+rows: ["位置", "本轮输入", "已存 KV", "本轮访问"]
 steps:
-  - title: "读入提示"
-    detail: "P0 与 P1 形成提示，prefill 为它们留下 KV。"
-    cells:
-      - ["P0", "P1", "·"]
-      - ["·", "·", "·"]
-      - ["写", "写", "·"]
+  - title: "读提示"
+    detail: "P0 与 P1 各写一份 KV。完成预填充后可以采样出 T。"
+    cells: [["0", "1", "2"], ["P0", "P1", "·"], ["P0", "P1", "·"], ["写", "写", "·"]]
     focus: [[2, 0], [2, 1]]
-  - title: "输入新 token"
-    detail: "生成 T 后，下一步用 T 当作输入，读取已有的 P0、P1。"
-    cells:
-      - ["P0", "P1", "·"]
-      - ["·", "·", "T"]
-      - ["读", "读", "·"]
-    focus: [[2, 0], [2, 1]]
-  - title: "追加本步 KV"
-    detail: "本次前向为 T 产生新 K/V，追加到缓存供后续步骤使用。"
-    cells:
-      - ["P0", "P1", "T"]
-      - ["·", "·", "T"]
-      - ["读", "读", "写"]
-    focus: [[2, 2]]
+  - title: "T 成为输入"
+    detail: "上一轮输出的 T 进入本轮，查询还需要读取两个历史位置。"
+    cells: [["0", "1", "2"], ["·", "·", "T"], ["P0", "P1", "·"], ["读", "读", "·"]]
+    focus: [[1, 2], [3, 0], [3, 1]]
+  - title: "写入当前位置"
+    detail: "T 的 KV 追加到位置 2。现在有三个已写位置，下一轮可以继续复用。"
+    cells: [["0", "1", "2"], ["·", "·", "T"], ["P0", "P1", "T"], ["读", "读", "写"]]
+    focus: [[2, 2], [3, 2]]
 {{< /stateboard >}}
 
-### 1.2 KVCache 有多大
-
-以 LLaMA3-70B 模型为例，我们来具体计算 KVCache 的大小：
-
-| 参数 | 值 |
-|------|------|
-| 模型层数 (num_layers) | 80 |
-| 注意力头数 (num_kv_heads) | 8 (GQA) |
-| 每头维度 (head_dim) | 128 |
-| 数据精度 | FP16 (2 bytes) |
-
-**单个 Token 的 KVCache 大小**:
-
-```
-= num_layers x num_kv_heads x head_dim x 2(K+V) x 2(FP16)
-= 80 x 8 x 128 x 2 x 2
-= 327,680 bytes ≈ 320 KB
-```
-
-**不同上下文长度对应的 KVCache 总大小**:
-
-| 上下文长度 | KVCache 大小 | 相当于 |
-|-----------|-------------|--------|
-| 4K tokens | 1.25 GB | 一块中端显卡的 1/10 显存 |
-| 32K tokens | 10 GB | 一块 A100 (40GB) 的 1/4 |
-| 128K tokens | 40 GB | 一块 A100 (40GB) 的全部显存 |
-| 1M tokens | 320 GB | 需要 4 块 A100 (80GB) |
-
-上下文越长，各层要保留的 K、V 越多。Mooncake 可以把仍有复用机会的数据放到集群 DRAM 或 SSD，设备空间留给当前执行的请求。
-
----
-
-## 2. Prefill vs Decode 阶段对比
-
-LLM 推理过程分为两个截然不同的阶段，理解它们的差异是理解 P/D 分离架构的关键。
-
-### 2.1 Prefill 阶段（预填充）
-
-- **输入**: 用户的完整 Prompt（可能包含数千到数十万个 Token）
-- **过程**: 一次性并行处理所有输入 Token，计算每一层的 Key 和 Value
-- **输出**: 完整的 KVCache + 第一个生成的 Token
-- **特点**: **计算密集型** -- GPU 算力被充分利用，显存带宽不是瓶颈
-
-### 2.2 Decode 阶段（解码）
-
-- **输入**: 上一步生成的 Token + 已有的 KVCache
-- **过程**: 每次仅处理 1 个新 Token，但需要读取完整 KVCache
-- **输出**: 下一个 Token
-- **特点**: **内存密集型** -- 每步计算量小，但需要从显存读取大量 KVCache 数据
-
-### 2.3 特性对比表
-
-| 维度 | Prefill 阶段 | Decode 阶段 |
-|------|-------------|------------|
-| 处理 Token 数量 | 成百上千（批量） | 每次仅 1 个 |
-| 计算强度 | 高（矩阵乘法为主） | 低（向量-矩阵乘法） |
-| 显存访问模式 | 计算密集，高算术强度 | 内存密集，低算术强度 |
-| GPU 利用率 | 高（接近峰值算力） | 低（受限于显存带宽） |
-| 延迟特征 | 单次耗时长，但只需执行一次 | 单次耗时短，但需执行上百次 |
-| SLO 约束 | TTFT（首 Token 延迟） | TBT（Token 间延迟） |
-| 资源瓶颈 | GPU FLOPs | GPU 显存带宽 |
-
-### 2.4 为什么混合部署有问题
-
-当 Prefill 和 Decode 在同一 GPU 上混合运行时：
-
-- Prefill 的大量矩阵计算会**抢占** GPU 算力，导致同一 GPU 上的 Decode 任务延迟增加
-- Decode 需要大量显存存放 KVCache，**挤压**了 Prefill 可用的 Batch Size
-- 两种任务的显存访问模式冲突，导致**缓存命中率下降**
-
-这就像在一条车道上同时跑大型货车（Prefill）和小轿车（Decode），互相干扰导致整体效率低下。
-
----
-
-## 3. P/D 分离架构
-
-### 3.1 核心思想
-
-P/D 分离（Prefill/Decode Disaggregation）的核心思想很简单：**让 Prefill 和 Decode 运行在不同的 GPU 节点上**。
-
-- **Prefill 节点**: 配备高算力 GPU，专注于处理输入 Prompt 并生成 KVCache
-- **Decode 节点**: 配备大显存 GPU，专注于利用 KVCache 逐个生成输出 Token
-
-```mermaid
-graph TB
-    subgraph before["传统耦合架构"]
-        G1["GPU 节点 1"]
-        G1 --- P1["Prefill 任务 A"]
-        G1 --- D1["Decode 任务 B"]
-        G1 --- P2["Prefill 任务 C"]
-        G1 --- D2["Decode 任务 D"]
-        G1 --- CONFLICT["相互干扰"]
-    end
-
-    subgraph after["P/D 分离架构"]
-        subgraph prefill_pool["Prefill 节点池"]
-            PG1["Prefill GPU 1"]
-            PG2["Prefill GPU 2"]
-        end
-        subgraph decode_pool["Decode 节点池"]
-            DG1["Decode GPU 1"]
-            DG2["Decode GPU 2"]
-        end
-        subgraph store["Mooncake Store"]
-            KV["分布式 KVCache 池"]
-        end
-        PG1 -->|"写入 KVCache"| KV
-        PG2 -->|"写入 KVCache"| KV
-        KV -->|"读取 KVCache"| DG1
-        KV -->|"读取 KVCache"| DG2
-    end
-```
-
-### 3.2 P/D 分离的关键挑战
-
-分离架构带来的核心挑战是：**如何在 Prefill 完成后，将 KVCache 高效地传输到 Decode 节点？**
-
-以 LLaMA3-70B、32K 上下文为例：
-- KVCache 大小约 10GB
-- 如果使用普通 TCP 网络（25Gbps），传输需要 **3.2 秒** -- 这比用户能容忍的首 Token 延迟要长得多
-- 如果使用 RDMA 网络（200Gbps），传输仅需 **0.4 秒** -- 可以满足生产要求
-
-这正是 Mooncake Transfer Engine 要解决的问题。
-
-### 3.3 分离带来的收益
-
-| 收益 | 说明 |
-|------|------|
-| 消除资源干扰 | Prefill 和 Decode 独立运行，互不影响 |
-| 独立弹性伸缩 | 可以根据流量特征独立调整 Prefill/Decode 节点数量 |
-| 异构硬件适配 | Prefill 节点可以用高算力卡，Decode 节点可以用大显存卡 |
-| KVCache 复用 | 不同请求的公共前缀 KVCache 可以跨节点共享 |
-
----
-
-## 4. Transfer Engine 功能概述
-
-Transfer Engine 是 Mooncake 的高性能数据传输引擎，负责在集群节点之间搬运 KVCache 和其他数据。
-
-### 4.1 核心能力
-
-- **高速传输**: 支持 RDMA（InfiniBand / RoCE）和 TCP 协议，单节点可达 200Gbps+ 吞吐
-- **零拷贝**: 通过 RDMA 实现 GPU 显存到远程节点的直接数据传输，无需经过 CPU
-- **拓扑感知**: 自动发现网络拓扑（RDMA 网卡与 GPU 的亲和性），选择最优传输路径
-- **多协议支持**: 同时支持 RDMA 和 TCP，可在不同网络环境中灵活使用
-- **内存注册管理**: 自动管理 RDMA Memory Region 的注册与生命周期
-
-### 4.2 在系统中的角色
-
-Transfer Engine 是整个 Mooncake 系统的"血管"，所有 KVCache 数据的跨节点流动都依赖它：
-
-- Prefill 节点完成计算后，通过 Transfer Engine 将 KVCache 写入 Mooncake Store
-- Decode 节点开始工作前，通过 Transfer Engine 从 Mooncake Store 拉取 KVCache
-- 节点之间的点对点数据传输也通过 Transfer Engine 完成
-
-### 4.3 传输方式对比
-
-| 传输方式 | 带宽 | 延迟 | CPU 开销 | 适用场景 |
-|----------|------|------|---------|---------|
-| TCP | 10-25 Gbps | 较高 | 高 | 开发测试、无 RDMA 环境 |
-| RDMA (RoCE) | 100-200 Gbps | 极低 | 极低 | 生产环境、以太网数据中心 |
-| RDMA (InfiniBand) | 200-400 Gbps | 极低 | 极低 | 高性能计算集群 |
-
----
-
-## 5. Mooncake Store 功能概述
-
-Mooncake Store 是 Mooncake 的分布式 KVCache 存储引擎，它将集群中所有节点的 CPU DRAM 和 NVMe SSD 汇聚成一个统一的 KVCache 缓存池。
-
-### 5.1 核心能力
-
-- **分布式存储**: 跨节点统一管理 KVCache，容量可达 PB 级
-- **多层存储**: 支持 GPU HBM、CPU DRAM、NVMe SSD 三级存储层次
-- **KV 语义感知**: 理解 KVCache 的结构（按层、按 Token 组织），支持细粒度缓存管理
-- **缓存策略**: 基于 LRU 等策略自动淘汰过期 KVCache
-- **前缀匹配**: 支持高效的 KVCache 前缀匹配，最大化缓存命中率
-
-### 5.2 存储层次
-
-```mermaid
-graph TB
-    subgraph pyramid["存储层次金字塔"]
-        L1["GPU HBM"]
-        L2["CPU DRAM"]
-        L3["NVMe SSD"]
-    end
-
-    L1 --- S1["容量 - 40-80 GB/卡"]
-    L1 --- B1["带宽 - 2-3 TB/s"]
-    L1 --- C1["特点 - 速度最快，容量最小，成本最高"]
-
-    L2 --- S2["容量 - 256 GB - 2 TB/节点"]
-    L2 --- B2["带宽 - 100-200 GB/s"]
-    L2 --- C2["特点 - 容量适中，速度较快，Mooncake 主要缓存层"]
-
-    L3 --- S3["容量 - 数 TB - 数十 TB/节点"]
-    L3 --- B3["带宽 - 3-7 GB/s"]
-    L3 --- C3["特点 - 容量最大，成本最低，用于冷数据"]
-
-    L1 --> L2
-    L2 --> L3
-
-    style L1 fill:#ff6b6b,color:#fff
-    style L2 fill:#4ecdc4,color:#fff
-    style L3 fill:#45b7d1,color:#fff
-```
-
-### 5.3 使用模式
-
-Mooncake Store 提供简洁的 Key-Value 接口：
-
-- **Put(key, value)**: 将 KVCache 数据写入存储池
-- **Get(key)**: 从存储池中读取 KVCache 数据
-- **前缀查询**: 查找与请求 Prompt 具有最长公共前缀的已缓存 KVCache
-
----
-
-## 6. 分布式缓存心智模型
-
-### 6.1 类比 CDN
-
-如果你熟悉 Web 开发中的 CDN（内容分发网络），那么理解 Mooncake Store 就会很直观：
-
-| CDN 概念 | Mooncake Store 对应 |
-|----------|-------------------|
-| 源站（Origin Server） | Prefill 节点（计算并生成 KVCache） |
-| CDN 边缘节点 | 各节点的 DRAM / SSD 缓存 |
-| 缓存内容 | KVCache 数据 |
-| 缓存 Key | Prompt 的 Token 序列前缀 |
-| Cache Hit | 请求的 Prompt 前缀命中已缓存的 KVCache |
-| Cache Miss | 需要 Prefill 节点重新计算 KVCache |
-| 缓存淘汰 | LRU 策略自动清理不常用的 KVCache |
-
-### 6.2 核心理念
-
-就像 CDN 让全球用户都能快速获取静态资源一样，Mooncake Store 让集群中的任何 Decode 节点都能快速获取所需的 KVCache：
-
-1. **首次计算**: 用户发送一个新的 Prompt，Prefill 节点计算 KVCache 并存入 Mooncake Store
-2. **缓存命中**: 后续分词后相同的连续前缀的请求，直接从 Mooncake Store 获取已有的 KVCache，跳过重复计算
-3. **就近获取**: KVCache 可以缓存在距离 Decode 节点最近的内存中，最小化传输延迟
-4. **自动淘汰**: 存储压力升高时，按实际配置和租约状态选择可驱逐副本
-
-### 6.3 Conductor 的角色
-
-v0.3.14 的 Conductor 从推理引擎和 Store 订阅事件，告诉路由器哪台实例的哪一层缓存覆盖了多长的前缀。路由器可以再结合队列选择实例。对象何时驱逐由存储或引擎处理，随后发布事件反映到索引。[Conductor 的组件和查询](../02-architecture/03-conductor-scheduler.md)
-
-## 概念关系总结
-
-在使用共享池的路径中，路由器选择 P/D 实例，Store 保存可复用数据，Transfer Engine 搬运字节。
-
-```mermaid
-graph LR
-    subgraph request["用户请求处理流程"]
-        REQ["用户请求"] --> COND["路由器查询 Conductor"]
-        COND -->|"Cache Miss"| PF["Prefill 节点"]
-        COND -->|"Cache Hit"| DC["Decode 节点"]
-        PF -->|"生成 KVCache"| TE1["Transfer Engine"]
-        TE1 -->|"写入"| MS["Mooncake Store"]
-        MS -->|"读取"| TE2["Transfer Engine"]
-        TE2 -->|"传输 KVCache"| DC
-        DC -->|"流式返回"| RESP["生成结果"]
-    end
-
-    subgraph storage["存储层次"]
-        MS --> HBM["GPU HBM"]
-        MS --> DRAM["CPU DRAM"]
-        MS --> SSD["NVMe SSD"]
-    end
-```
-
----
-
-## 下一步
-
-
-> [下一篇: 快速上手教程](03-quick-start-tutorial.md) -- 安装 Mooncake，在本机通过 TCP 建立 Store 连接并验证读回。
+## 把位置数换算成字节
+
+假设 80 层都保留完整历史，每层 8 个 KV 头、头维度 128，每个元素按 FP16 占 2 字节。每个 token 要保存两份张量，总量为 `80 × 8 × 128 × 2 × 2 = 327680` 字节，即 320 KiB。表中按一条请求、全模型计算，不包括权重、页尾空位和元数据。
+
+| 输入位置数 | KV 有效载荷 |
+|---:|---:|
+| 4096 | 1.25 GiB |
+| 32768 | 10 GiB |
+| 131072 | 40 GiB |
+| 1048576 | 320 GiB |
+
+1 GiB 是 2 的 30 次方字节。网络线速一般按十进制给出。若 D 缺少全部 32768 个位置，在 200 Gbit/s 链路上，即便全部带宽都用于这次 10 GiB 的复制，传输也要约 `10 × 2³⁰ × 8 ÷ (200 × 10⁹) = 0.429` 秒。若 D 已经有一半且两端允许只交接余下部分，理论下界减半。协议开销、排队和设备同步还会影响实际时间，不能仅凭线速承诺首 token 延迟。
+
+## 同样两张卡，怎样安排两个请求
+
+聚合部署可以让两名 worker 分别完成 A 和 B，每个请求的两阶段都留在各自的卡上。分离部署也可以只用这两张卡，一张做 P，一张做 D。下面假设预填充各用 6 个时间单位，交接各用 2 个单位，解码各用 8 个单位，D 一次只能处理一个请求。数字只用来展示重叠。
+
+{{< timeline >}}
+title: "B 预填充时，A 已能开始解码"
+unit: "单位"
+ticks: [0, 6, 8, 12, 14, 16, 24]
+tracks:
+  - name: "P"
+    bars: [[0, 6, "A"], [6, 12, "B"]]
+  - name: "交接"
+    bars: [[6, 8, "A"], [12, 14, "B"]]
+  - name: "D"
+    bars: [[8, 16, "A"], [16, 24, "B"]]
+steps:
+  - title: "第一段提示算完"
+    detail: "A 开始交接，P 在具备资源时继续处理 B。"
+    at: 6
+  - title: "A 到达 D"
+    detail: "数据就绪后 D 解码 A，P 仍在处理 B。"
+    at: 8
+  - title: "B 交接结束"
+    detail: "D 还要用两个时间单位处理 A。B 等待的是执行位置。"
+    at: 14
+  - title: "轮到 B"
+    detail: "两次交接都成功，但第二条仍有排队时间。"
+    at: 16
+{{< /timeline >}}
+
+这条直传路径中，connector 决定哪些块要移动，以及何时可以消费。Transfer Engine（TE）按给定的地址与长度搬运数据。是否还要共享 Store，取决于下一次请求需要找回什么。
+
+## 下一次提问只命中一部分
+
+Mooncake Store 的 Master 保存对象位置，字节由贡献内存或其他存储介质的持有者提供。路由器还可向 Conductor 查询各实例的前缀覆盖情况。假定同模型、同租户，输入共 256 个位置，每格 64 个。以下假设选中的实例在设备上有第一格，另两格可从共享存储拿到，均能按整块复用。
+
+{{< stateboard >}}
+title: "命中 192 个位置后还要计算多少"
+rows: ["位置段", "设备已有", "可从池读", "尚需计算"]
+steps:
+  - title: "先看连续覆盖"
+    detail: "索引提示前三格可用。执行时仍要查实际副本，最后一格是新问题。"
+    cells: [["0–63", "64–127", "128–191", "192–255"], ["有", "·", "·", "·"], ["·", "有", "有", "·"], ["·", "·", "·", "64"]]
+    focus: [[1, 0], [2, 1], [2, 2], [3, 3]]
+  - title: "分配并回填"
+    detail: "第二和第三格在设备上已有目标位置，正在复制，不能提前读。"
+    cells: [["0–63", "64–127", "128–191", "192–255"], ["有", "写入中", "写入中", "·"], ["·", "有", "有", "·"], ["·", "·", "·", "64"]]
+    focus: [[1, 1], [1, 2]]
+  - title: "补算新问题"
+    detail: "前三格可用后，P 还需处理最后 64 个输入位置，才得到本次请求的完整上下文。"
+    cells: [["0–63", "64–127", "128–191", "192–255"], ["有", "有", "有", "新算"], ["·", "有", "有", "·"], ["·", "·", "·", "0"]]
+    focus: [[1, 3], [3, 3]]
+{{< /stateboard >}}
+
+设备命中不必再搬，共享池命中还要付出回填成本，磁盘副本则要考虑读取和提升时间。三种命中没有通用的固定时延。接下来可以先在 CPU 上[读回一份对象](/mooncake/00-beginner-guide/03-quick-start-tutorial/)，再看[前缀索引如何按层累计](/mooncake/02-architecture/03-conductor-scheduler/)以及[引擎如何安排回填](/mooncake/12-code-walkthrough/03-kvcache-lifecycle/)。

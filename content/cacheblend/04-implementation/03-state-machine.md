@@ -1,95 +1,58 @@
 ---
 title: "状态机"
+description: "用三层对照表解释普通解码、完整预填充、检查层与后续重算层分别做什么。"
 weight: 3
 ---
 
-`LlamaModel` 用 `temp_status` 告诉每层该执行完整 prefill、检查偏差还是只更新入选位置。普通 decode 另走状态 −1。
+模型从提示中选出少数位置后，后面的层怎样知道该算哪几行？作者原型把当前层的计算方式放在 `temp_status` 中，把具体行号放在 `imp_indices` 中。二者分别回答“做什么”和“在哪些位置做”。
 
-## temp_status 状态定义
+## 三层之间发生了什么
 
-CacheBlend 使用 `temp_status` 变量控制每层的处理模式：
-
-| 状态值 | 名称 | 说明 |
-|--------|------|------|
-| -1 | Decode | 解码阶段，仅使用缓存 |
-| 0 | Full Prefill | 完整预填充，计算所有 token |
-| 1 | Check | 检查层，执行 HKVD 选择 + 计算差异 |
-| 2 | After Check | 检查后层，使用选定的 HKVD token 更新 KV |
+以[默认检查层配置](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/model_executor/models/llama.py#L300-L310) `check_layers=[1]` 为例。索引从 0 开始，所以检查发生在第二个解码层。沿用四个文档位置和一个问题，假设本次筛选保留文档 B 和问题 Q。
 
 {{< stateboard >}}
-title: "一次融合前向的层状态"
-rows: ["步骤", "状态", "处理位置"]
+title: "同一组层，三种前向路径"
+rows: ["层索引", "融合状态", "普通预填充", "普通解码"]
 steps:
-  - title: "完整前向"
-    detail: "进入融合前向时，较早层仍按整段序列处理。"
-    cells:
-      - ["早期层", "检查层", "后续层"]
-      - ["0", "·", "·"]
-      - ["全部", "·", "·"]
+  - title: "处理完整输入"
+    detail: "普通预填充与融合预填充都先处理五行。普通解码在本例只传入刚采样的一个 token。"
+    cells: [["0", "1", "2"], ["0", "·", "·"], ["0", "·", "·"], ["−1", "·", "·"]]
     focus: [[1, 0]]
-  - title: "检查层"
-    detail: "到达 check_layers 中的层，后端比较新旧 V 并选出位置。"
-    cells:
-      - ["早期层", "检查层", "后续层"]
-      - ["0", "1", "·"]
-      - ["全部", "筛选", "·"]
-    focus: [[1, 1], [2, 1]]
-  - title: "后续层"
-    detail: "状态切换为 2，后端只更新入选位置，其他位置沿用旧 KV。"
-    cells:
-      - ["早期层", "检查层", "后续层"]
-      - ["0", "1", "2"]
-      - ["全部", "筛选", "更新"]
-    focus: [[1, 2], [2, 2]]
+  - title: "检查层选位置"
+    detail: "状态 1 的层从完整输入产生新值，筛选后只有 B、Q 两行查询。普通路径不做这次筛选。"
+    cells: [["0", "1", "2"], ["0", "1", "·"], ["0", "0", "·"], ["−1", "−1", "·"]]
+    focus: [[1, 1]]
+  - title: "后续层写回"
+    detail: "状态 2 沿用下标 1、4。普通预填充仍算五行，普通解码仍投影当前输入，读取历史并追加 KV。"
+    cells: [["0", "1", "2"], ["0", "1", "2"], ["0", "0", "0"], ["−1", "−1", "−1"]]
+    focus: [[1, 2], [3, 2]]
 {{< /stateboard >}}
 
-## 状态转换逻辑
+每一行是一次独立的执行情形。`−1` 表示普通解码的路径，当前输入仍需经过每层的 Q、K、V 投影。把它理解成“只读缓存”会漏掉新位置的计算。
+
+| 状态 | 本层做的事 | 读代码时看什么 |
+|---|---|---|
+| 0 | 完整预填充 | 每个输入位置都参加计算，是否另外保存数据由 `collect` 控制 |
+| 1 | 比较新旧 V，留下查询行 | `imp_indices` 包含入选文档位置和指定的后缀 |
+| 2 | 计算保留行并更新旧缓存 | 新 KV 只有两行，写回目标仍保留五个位置 |
+| −1 | 按普通解码路径处理新输入 | 检查历史长度、当前输入和本轮写入位置 |
+
+## 在代码里核对状态
+
+[模型循环](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/model_executor/models/llama.py#L330-L376)先按是否有预填充元数据设置初值，再在开启 `check` 时按层号切换。下面的 Python 只演示单个检查层和普通解码，不处理混合批次。
 
 ```python
-# 文件: vllm_blend/vllm/model_executor/models/llama.py
-# 位置: LlamaModel.forward() 第 330-356 行
+def layer_states(layers, *, prefill, check_at=None):
+    if not prefill:
+        return [-1] * layers
+    if check_at is None:
+        return [0] * layers
+    return [0 if i < check_at else 1 if i == check_at else 2
+            for i in range(layers)]
 
-def forward(self, input_ids, positions, kv_caches, attn_metadata, ...):
-    # 初始状态判断
-    if attn_metadata.prefill_metadata:
-        temp_status = 0  # Full Prefill
-        if self.cache_fuse_metadata["check"]:
-            # 初始化检查模式
-            self.cache_fuse_metadata["org_seq_len"] = input_ids.shape[0]
-            self.cache_fuse_metadata["fake_q"] = None
-            self.cache_fuse_metadata["attn_bias"] = None
-            self.cache_fuse_metadata["imp_indices"] = None
-            self.cache_fuse_metadata['org_pos'] = positions[:]
-    else:
-        temp_status = -1  # Decode
-
-    # 层循环中的状态转换
-    for i in range(len(self.layers)):
-        if self.cache_fuse_metadata["check"]:
-            if i in self.cache_fuse_metadata["check_layers"]:
-                temp_status = 1  # Check 层
-            elif i > self.cache_fuse_metadata["check_layers"][0]:
-                temp_status = 2  # After Check
-
-        # 执行该层
-        hidden_states, residual = layer(
-            ...,
-            status=temp_status,
-            cache_fuse_metadata=self.cache_fuse_metadata,
-            old_kv=self.old_kvs[i]
-        )
-
-        # Check 层后更新 positions
-        if temp_status == 1:
-            positions = positions[self.cache_fuse_metadata["imp_indices"]]
+assert layer_states(3, prefill=True, check_at=1) == [0, 1, 2]
+assert layer_states(3, prefill=True) == [0, 0, 0]
+assert layer_states(3, prefill=False) == [-1, -1, -1]
 ```
 
-## 状态转换流程图
-
-普通 decode 使用 `-1`。融合 prefill 从 `0` 进入检查层的 `1`，随后用 `2` 处理较少的位置；未启用检查的完整 prefill 则沿 `0` 继续。
-
----
-
-**上一步**: [核心数据结构](./02-data-structures.md)
-
-**下一步**: [LlamaModel 实现](./04-llama-model.md)
+在[模型循环](./04-llama-model.md)观察层号和输入行数，再到[后端](./06-xformers-backend.md)看分数与候选如何改变下一层。

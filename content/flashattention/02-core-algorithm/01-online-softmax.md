@@ -1,7 +1,10 @@
 ---
 title: "Online Softmax 算法详解"
+description: "从两块数据手算 2.375，追踪旧权重缩放、输出归一化和反向所需的 LSE。"
 weight: 1
 ---
+
+第二块若带来更大的分数，第一块留下的分母和加权和都要乘上同一个校正因子。下面的两个块分别把最大值推到 ln 2 和 ln 4。先用纸笔核对 `19/8 = 2.375`，再看内核为何分开保存行最大值与指数和。
 
 ## 目录
 
@@ -18,7 +21,7 @@ weight: 1
 
 ## 1. 从理论到实现 - 回顾与动机
 
-在 [Flash Attention 核心理论](/flashattention/01-theory/03-flash-attention-theory/) 中，我们推导了 Online Softmax 的递推公式。处理到第 $j$ 个 K/V 块后，状态 $(m^{(j)}, l^{(j)}, O^{(j)})$ 通过以下递推关系更新：
+在 [Flash Attention 核心理论](/flashattention/01-theory/03-flash-attention-theory/) 中，我们推导了 Online Softmax 的递推公式。处理到第 $j$ 个 K/V 块后，状态 $(m^{(j)}, l^{(j)}, u^{(j)})$ 通过以下递推关系更新：
 
 $$
 m^{(j)} = \max\left(m^{(j-1)},\; \text{rowmax}(S_{ij})\right)
@@ -29,19 +32,20 @@ l^{(j)} = \exp\left(m^{(j-1)} - m^{(j)}\right) \cdot l^{(j-1)} + \text{rowsum}\l
 $$
 
 $$
-O^{(j)} = \exp\left(m^{(j-1)} - m^{(j)}\right) \cdot O^{(j-1)} + \exp\left(S_{ij} - m^{(j)}\right) \cdot V_j
+u^{(j)} = \exp\left(m^{(j-1)} - m^{(j)}\right) \cdot u^{(j-1)} + \exp\left(S_{ij} - m^{(j)}\right) \cdot V_j
 $$
+
+上述公式中的 S 已包含缩放，u 暂未除以 ℓ。后面的实现也可以先保存原始点积和未缩放的最大值，在计算指数时再统一缩放。
 
 在 Hopper 前向中，每个线程只持有分数块的一部分。实现需要决定何时做跨线程归约、何时重标定输出，以及以哪种精度把权重交给 PV。
 
 1. **`exp` 函数的效率**：GPU 上 `expf(x)` 不是最快的指数函数，如何优化？
-2. **跨线程归约**：GPU 的 Tensor Core 以 warp（32 线程）为单位计算，`row_max` 和 `row_sum` 如何跨线程高效归约？
+2. **跨线程归约**：一个 warp 含 32 个线程，`row_max` 和 `row_sum` 如何跨线程高效归约？
 3. **归一化时机**：在主循环中每步都归一化还是延迟到最后？
 4. **FP8 转换**：行最大值平移后的未归一化指数权重最大为 1，小权重转 E4M3 时如何避免下溢？
 5. **反向传播的 LSE**：如何高效计算 $\text{LSE} = \log(\sum \exp)$ 供反向传播使用？
 
 ---
-
 
 ### 一行注意力，两块数据
 
@@ -71,7 +75,7 @@ Pass 3: softmax(x_i) = exp(x_i - m) / l        // 计算结果
 ```
 
 - **优点**：简单，数值稳定
-- **缺点**：需要三次遍历数据，每次都需要从 HBM 加载
+- **缺点**：需要三次逻辑扫描。若整行已在片上，扫描不必每次都回到 HBM
 
 ### 2.2 方案二：Online Softmax 两遍扫描（Milakov & Gimelshein, 2018）
 
@@ -89,7 +93,7 @@ Pass 2 (compute result):
   softmax(x_i) = exp(x_i - m) / l
 ```
 
-- **优点**：减少一次 HBM 遍历
+- **优点**：减少一次对分数的逻辑扫描
 - **缺点**：仍需两次遍历
 
 ### 2.3 方案三：Flash Attention 单遍融合（本文核心）
@@ -98,51 +102,32 @@ Flash Attention 进一步将 Softmax 与矩阵乘法（$P \cdot V$）融合，�
 
 ```
 Pass 1 (fused max + sum + PV):
-  m = -∞, l = 0, O = 0
+  m = -∞, l = 0, u = 0
   for j = 1 to T_c:
-    S_ij = Q_i @ K_j^T                         // GEMM
+    S_ij = Q_i @ K_j^T / sqrt(d)               // 计入缩放
     m_new = max(m, rowmax(S_ij))                // 更新最大值
-    O = exp(m - m_new) * O                      // 校正历史累加器
+    u = exp(m - m_new) * u                      // 校正历史累加器
     P_ij = exp(S_ij - m_new)                    // 局部 softmax
     l = exp(m - m_new) * l + rowsum(P_ij)       // 更新归一化因子
-    O += P_ij @ V_j                             // GEMM + 累加
+    u += P_ij @ V_j                             // GEMM + 累加
     m = m_new
 
 Finalize:
-  O = O / l                                     // 一次性归一化
+  O = u / l                                     // 一次性归一化
 ```
 
-- **优点**：只需一次遍历 K/V 数据，且与 GEMM 完全融合
+- **优点**：固定当前 Q 行块时，只需一次遍历可见的 K/V 块
 - **缺点**：需要维护额外的校正状态
 
 ### 2.4 三种方案对比
 
-```mermaid
-graph TB
-    subgraph safe["方案一 - 标准三遍扫描"]
-        S1["Pass 1 - 求 max"]
-        S2["Pass 2 - 求 sum(exp)"]
-        S3["Pass 3 - 计算结果"]
-        S1 -->|"HBM 读"| S2
-        S2 -->|"HBM 读"| S3
-    end
+| 策略 | 逻辑上怎样扫描一行 | 何时得到输出 |
+| --- | --- | --- |
+| 分步求概率 | 先求最大值，再求指数和，最后归一化 | 得到各项概率后再乘 V |
+| 在线求归一化量 | 一次扫描更新最大值和指数和，再求概率 | 仍需取得各项归一化权重 |
+| 融合注意力 | 每块同时更新最大值、指数和和加权和 | 所有块结束后一次除法 |
 
-    subgraph online["方案二 - Online 两遍扫描"]
-        O1["Pass 1 - 融合 max + sum"]
-        O2["Pass 2 - 计算结果"]
-        O1 -->|"HBM 读"| O2
-    end
-
-    subgraph flash["方案三 - Flash Attention 单遍融合"]
-        F1["Pass 1 - 融合 max + sum + PV GEMM"]
-        F2["Finalize - 一次归一化"]
-        F1 -->|"SRAM 内完成"| F2
-    end
-
-    safe -->|"HBM 读取 3N 次"| perf1["性能瓶颈 - IO bound"]
-    online -->|"HBM 读取 2N 次"| perf2["部分改善"]
-    flash -->|"HBM 读取 N 次"| perf3["最优 - 所有计算在 SRAM"]
-```
+这里的扫描次数属于算法描述。分数是否驻留片上、其他查询块是否再次读取 K 和 V，都影响真实 HBM 流量。
 
 读到一个 K/V 分块，内核就用它更新当前 Q 分块的最大值、归一化和与输出累加量。完整的分数和概率矩阵因此无需写回 HBM。
 
@@ -194,37 +179,27 @@ auto scores_scale = softmax.finalize();
 softmax.rescale_o(acc_o, scores_scale);
 ```
 
-```mermaid
-sequenceDiagram
-    participant Main as 主循环
-    participant Softmax as Softmax 结构体
-    participant MMA as GMMA 引擎
-
-    Note over Main: 初始化 softmax(scale_log2)
-
-    loop 遍历 K/V 块 (j = 1..T_c)
-        Main->>MMA: GEMM: S = Q @ K^T
-        MMA-->>Main: acc_s (分数矩阵)
-
-        Main->>Main: apply_mask(acc_s)
-
-        Main->>Softmax: max_get_scale(acc_s)
-        Softmax-->>Main: scores_scale (校正因子)
-
-        Main->>Softmax: online_softmax(acc_s)
-        Note over Softmax: acc_s 变为 exp(S - max)<br/>累加到 row_sum
-
-        Main->>Softmax: rescale_o(acc_o, scores_scale)
-        Note over Softmax: acc_o *= scores_scale
-
-        Main->>MMA: GEMM: O += P @ V
-    end
-
-    Main->>Softmax: finalize()
-    Softmax-->>Main: final_scores_scale
-    Main->>Softmax: rescale_o(acc_o, final_scores_scale)
-    Note over Main: acc_o 现在是归一化的最终输出
-```
+{{< stateboard >}}
+title: "同一个 rescale_o，两个不同目的"
+rows: ["阶段", "旧乘数", "指数和 ℓ", "加权和或结果"]
+steps:
+  - title: "第一块"
+    detail: "max_get_scale 和 online_softmax 共同建立初始行状态。"
+    cells: [["块 0"], ["·"], ["1.5"], ["3.5"]]
+    focus: [[2, 0], [3, 0]]
+  - title: "第二块校正"
+    detail: "最大值从 ln 2 升为 ln 4，旧贡献都乘 1/2。图中暂不加新项。"
+    cells: [["校正"], ["1/2"], ["0.75"], ["1.75"]]
+    focus: [[1, 0], [2, 0], [3, 0]]
+  - title: "加上本块"
+    detail: "新权重 1 与 1/4 使分母增加 1.25，加权和增加 3。"
+    cells: [["累计"], ["·"], ["2"], ["4.75"]]
+    focus: [[2, 0], [3, 0]]
+  - title: "finalize"
+    detail: "用最终 1/ℓ 归一化。这次恰好也等于 1/2，原因与历史校正不同。"
+    cells: [["输出"], ["1/ℓ"], ["2"], ["2.375"]]
+    focus: [[1, 0], [3, 0]]
+{{< /stateboard >}}
 
 ### 3.3 为什么 `rescale_o` 在 `online_softmax` 之后？
 
@@ -722,8 +697,6 @@ Online Softmax 是 Flash Attention 的核心算法构件，将数值稳定的 So
 | **FP8 权重缩放** | `Max_offset=8` | 将传给 FP8 转换的未归一化权重乘以 256 |
 | **数值安全** | `-inf` / NaN 检测 | 避免 mask 导致的数值错误 |
 | **LSE 复用** | `row_sum` 存储 LSE | 零额外寄存器开销 |
-
-
 
 ---
 

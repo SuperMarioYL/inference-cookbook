@@ -1,7 +1,10 @@
 ---
 title: "GQA 与 MQA 实现"
+description: "固定四个查询头，对照共享 KV、PackGQA 行号映射与输出还原。"
 weight: 3
 ---
+
+四个查询头共享一套键和值，仍会得到四个不同的输出。共享决定要保存几份 KV，PackGQA 决定是否把同一组查询排进一个计算块。这两件事可以分别核对。
 
 ## 目录
 
@@ -29,29 +32,14 @@ weight: 3
 
 其中 $G = H / H_k$ 称为 **group size**（头组大小），每 $G$ 个 Q 头共享一组 K/V 头。
 
-```mermaid
-graph LR
-    subgraph mha["MHA - 多头注意力"]
-        Q1h1["Q₁"] --> K1h1["K₁"]
-        Q2h1["Q₂"] --> K2h1["K₂"]
-        Q3h1["Q₃"] --> K3h1["K₃"]
-        Q4h1["Q₄"] --> K4h1["K₄"]
-    end
+| 查询头 | MHA | GQA 示例 | MQA |
+| --- | --- | --- | --- |
+| Q0 | KV0 | KV0 | KV0 |
+| Q1 | KV1 | KV0 | KV0 |
+| Q2 | KV2 | KV1 | KV0 |
+| Q3 | KV3 | KV1 | KV0 |
 
-    subgraph gqa["GQA - 分组查询注意力"]
-        Q1h2["Q₁"] --> K1h2["K₁"]
-        Q2h2["Q₂"] --> K1h2
-        Q3h2["Q₃"] --> K2h2["K₂"]
-        Q4h2["Q₄"] --> K2h2
-    end
-
-    subgraph mqa["MQA - 多查询注意力"]
-        Q1h3["Q₁"] --> K1h3["K₁"]
-        Q2h3["Q₂"] --> K1h3
-        Q3h3["Q₃"] --> K1h3
-        Q4h3["Q₄"] --> K1h3
-    end
-```
+[固定四个头的逐步示例](/flashattention/01-theory/01-standard-attention/) 展示了 KV 数量变化。接下来保持共享关系不变，只调整工作分配。
 
 ### 1.2 Flash Attention 的实现策略
 
@@ -96,7 +84,7 @@ PackGQA 将同一 KV 头组下的多个 Q 头沿 M 维度堆叠到同一个 Tile
 打包模式：每个 Tile 的 M 维度 = seqlen_q × G 的一个块（G = qhead_per_khead）
 ```
 
-对单 token decode，四个 Q 头共用一个 KV 头。比较打包前每个任务的一行和打包后一个 tile 中的四行。
+单 token 解码时，若每个教学 tile 有 4 行，给四个头各分一块就只用到 4/16 行。把同组查询排在一个 tile 中，可用到 4/4 行。实际 tile 高度由内核确定。
 
 {{< mechanism "fa-pack-heads" >}}
 
@@ -118,16 +106,13 @@ $$m\_idx = \lfloor \text{idx} / G \rfloor, \quad h\_idx = \text{idx} \mod G$$
 
 这里 $G$ = `qhead_per_khead`。Flash Attention 使用 `cutlass::FastDivmod` 高效计算这个整数除法和取模运算。
 
-```
-Tile M 维度索引 (G=4, seqlen_q=8):
-idx:    0  1  2  3  4  5  6  7  8  9 10 11 ...
-h_idx:  0  1  2  3  0  1  2  3  0  1  2  3 ...
-m_idx:  0  0  0  0  1  1  1  1  2  2  2  2 ...
-
-即：行 0-3 是 seqlen_q 位置 0 的 4 个 Q 头
-    行 4-7 是 seqlen_q 位置 1 的 4 个 Q 头
-    ...
-```
+| 打包行 idx | 位置 idx 整除 4 | 组内头号 idx 对 4 取余 |
+| --- | --- | --- |
+| 0–3 | 0 | 0、1、2、3 |
+| 4–7 | 1 | 0、1、2、3 |
+| 8 | 2 | 0 |
+| 9 | 2 | 1 |
+| 10–11 | 2 | 2、3 |
 
 ---
 
@@ -181,26 +166,15 @@ for (int m = 0; m < size<1>(tQsQ); ++m) {
 ```
 
 ```mermaid
-graph TD
-    subgraph compute["指针计算流程"]
-        A["全局索引 idx = m_block × kBlockM + row"] --> B["FastDivmod 分解"]
-        B --> C["h_idx = idx mod G"]
-        B --> D["m_idx = idx / G"]
-        C --> E["定位 Q 头"]
-        D --> F["定位序列位置"]
-        E --> G["计算全局指针"]
-        F --> G
-    end
-
-    subgraph share["线程间共享"]
-        G --> H["Thread 0 计算 ptr"]
-        H --> I["__shfl_sync 广播"]
-        I --> J["Thread 0 使用 ptr"]
-        I --> K["Thread 1 使用 ptr"]
-        I --> L["Thread 2 使用 ptr"]
-        I --> M["Thread 3 使用 ptr"]
-    end
+flowchart TD
+    I["打包行 9"] --> M["序列位置 2"]
+    I --> H["组内头号 1"]
+    M --> P["结合当前 KV 组确定 Q 地址"]
+    H --> P
+    P --> S["通过线程协作分发地址"]
 ```
+
+具体线程映射见 [pack_gqa.h](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/pack_gqa.h)。
 
 ### 3.3 Q 加载流程
 
@@ -299,27 +273,7 @@ K/V: (batch, seqlen_k, num_heads_k, headdim)  // 不变
 
 ### 4.3 内存访问模式对比
 
-{{< trace >}}
-title: "四个 Q 头怎样取同一 KV 头"
-actors: ["Q 头组", "分组映射", "K/V 块", "每头输出"]
-steps:
-  - from: 0
-    to: 1
-    label: "取组内编号"
-    detail: "短序列中 Q0–Q3 属于同一 KV 头。组内编号区分四个查询向量。"
-  - from: 1
-    to: 2
-    label: "定位共享页"
-    detail: "在 B、S 与 KV 头索引相同的条件下，这些查询引用同一组 K/V 行。"
-  - from: 0
-    to: 3
-    label: "分别计算注意力"
-    detail: "每个查询独立与 K 打分、归一化并加权 V，得到本头的输出。"
-  - from: 3
-    to: 0
-    label: "按头写回"
-    detail: "结果映射回原始 Q 头编号，供输出投影使用。"
-{{< /trace >}}
+回到单 token 例子，四行分别读取同一 KV 头并各自完成归一化。写回时按原来的 Q0、Q1、Q2、Q3 恢复对应位置，不合并四个输出，也不要求使用分页缓存。
 
 这里分析的 Hopper 分支中，打包后的连续计算行可能来自不同 Q 头。加载方按实际 stride 取回各行，共用的 K/V 仍以 KV 头为单位读取。
 
@@ -492,22 +446,13 @@ inline bool get_pack_gqa(Flash_fwd_params const& params) {
 }
 ```
 
-```mermaid
-graph TD
-    A["GQA 决策入口"] --> B{"num_heads == num_heads_k?"}
-    B -->|"是"| C["MHA，不启用 PackGQA"]
-    B -->|"否"| D{"SM80/86/89?"}
-    D -->|"是"| E["强制启用 PackGQA<br/>（减少编译组合）"]
-    D -->|"否"| F{"PagedKV 非 TMA?"}
-    F -->|"是"| E
-    F -->|"否"| G{"num_splits > 1?"}
-    G -->|"是"| E
-    G -->|"否"| H{"varlen_q?"}
-    H -->|"是"| I["启用 PackGQA"]
-    H -->|"否"| J{"Tile 效率比较"}
-    J -->|"打包效率显著更高"| I
-    J -->|"相差不大"| K["不启用 PackGQA"]
-```
+| 判断位置 | 要核对的条件 |
+| --- | --- |
+| 本变体的强制路径 | 设备、分页加载方式和 split 配置 |
+| 未强制时 | 查询头与 KV 头是否已相等 |
+| 其余候选 | 变长条件和两种布局的有效行占比 |
+
+上表仅说明此处源码分支。运行前按 [Hopper 扩展入口](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/flash_api.cpp) 确认当前版本如何处理显式参数。
 
 ### 7.4 用户手动控制
 
@@ -526,7 +471,7 @@ out = flash_attn_func(q, k, v, causal=True, pack_gqa=True)
 out = flash_attn_func(q, k, v, causal=True, pack_gqa=False)
 ```
 
-如果编译时指定了 `FLASH_ATTENTION_DISABLE_PACKGQA=TRUE`，则 PackGQA 功能会在二进制中被完全移除，减小库的体积。
+在 [Hopper 的构建脚本](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/setup.py#L571) 中，`FLASH_ATTENTION_DISABLE_PACKGQA=TRUE` 会排除带 `_packgqa` 后缀的编译候选。运行时变量不能改变已经生成的扩展。
 
 ### 7.5 编译模板组合
 

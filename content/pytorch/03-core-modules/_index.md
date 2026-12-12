@@ -6,4 +6,8 @@ description: >
   探索 PyTorch 核心系统：nn.Module、Optimizer 和算子分发机制
 ---
 
-跟踪模块如何管理参数、优化器如何更新它们，再观察 Dispatcher 如何为算子选择内核。调用时的 dispatch key 集合与注册时的 schema、实现是两份不同的信息。[Dispatcher](https://github.com/pytorch/pytorch/blob/v2.15.0/aten/src/ATen/core/dispatch/Dispatcher.h)
+| 观察现象 | 由谁维护 | 从哪里查 |
+| --- | --- | --- |
+| self.proj 没出现在模型里 | [模块注册表](/pytorch/03-core-modules/01-module-core-mechanism/) | named_modules 与 named_parameters |
+| 优化器没有更新权重 | [参数组和状态](/pytorch/03-core-modules/03-optimizer-base-class/) | param_groups 及参数的 grad |
+| mm 缺少设备实现 | [算子注册表](/pytorch/03-core-modules/08-operator-registration/) | 算子 schema 和派发键 |

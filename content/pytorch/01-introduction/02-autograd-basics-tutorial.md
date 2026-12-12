@@ -1,5 +1,6 @@
 ---
 title: "Autograd 基础教程"
+description: "从 z=xw+b 手算三份梯度，对比传播中的梯度和叶子上实际保留的 .grad。"
 weight: 2
 ---
 
@@ -66,9 +67,11 @@ PyTorch 采用**动态计算图** (Define-by-Run) 策略：计算图在每次前
 
 ## 3. 计算图可视化
 
-下面通过一个简单的线性运算 `z = x * w + b` 来理解计算图的结构。
+考虑 `y=x*w` 和 `z=y+b`。用同一组数沿两个方向走。前向得到 7，反向从标量种子 1 出发。中间经过某个梯度，与把它保存在属性里是两件事。
 
 ```python
+import torch
+
 x = torch.tensor(2.0, requires_grad=True)
 w = torch.tensor(3.0, requires_grad=True)
 b = torch.tensor(1.0, requires_grad=True)
@@ -78,50 +81,34 @@ z = y + b       # z = 7.0
 ```
 
 ```mermaid
-graph LR
-    subgraph fwd["前向传播"]
-        x["x = 2.0"] --> mul["Mul"]
-        w["w = 3.0"] --> mul
-        mul --> y["y = 6.0"]
-        y --> add["Add"]
-        b["b = 1.0"] --> add
-        add --> z["z = 7.0"]
-    end
-
-    subgraph bwd["反向传播计算图"]
-        z_grad["grad_output = 1.0"] --> AddBack["AddBackward0"]
-        AddBack -->|"grad = 1.0"| MulBack["MulBackward0"]
-        AddBack -->|"grad = 1.0"| AccB["AccumulateGrad(b)"]
-        MulBack -->|"grad = w = 3.0"| AccX["AccumulateGrad(x)"]
-        MulBack -->|"grad = x = 2.0"| AccW["AccumulateGrad(w)"]
-    end
-
-    style fwd fill:#e8f4fd,stroke:#2196F3
-    style bwd fill:#fff3e0,stroke:#FF9800
+flowchart TD
+    A["x=2，w=3"] --> M["y=xw=6"]
+    M --> S["z=y+b=7，b=1"]
+    S -->|"从 1 开始"| D["加法反向"]
+    D --> B["db=1"]
+    D -->|"dy=1"| R["乘法反向"]
+    R --> X["dx=3"]
+    R --> W["dw=2"]
 ```
 
 ### 前向与反向传播对比
 
 {{< stateboard >}}
 title: "一次标量反向传播"
-rows: ["变量", "前向值", "梯度"]
+rows: ["变量", "前向值", "传回梯度", "保存到 .grad"]
 steps:
-  - title: "记录乘法"
-    detail: "输入 x=2、w=3、b=1，先算 p=x*w。"
-    cells: [["x", "w", "b", "p", "z"], ["2", "3", "1", "6", "·"], ["·", "·", "·", "·", "·"]]
-    focus: [[1, 3]]
-  - title: "得到输出"
-    detail: "z=p+b=7，从标量 z 开始 backward，初始梯度为 1。"
-    cells: [["x", "w", "b", "p", "z"], ["2", "3", "1", "6", "7"], ["·", "·", "·", "·", "1"]]
-    focus: [[1, 4], [2, 4]]
+  - title: "前向结束"
+    detail: "y 是乘法结果，z 为最终标量。"
+    cells: [["x", "w", "b", "y", "z"], ["2", "3", "1", "6", "7"], ["·", "·", "·", "·", "·"], ["·", "·", "·", "·", "·"]]
+    focus: [[1, 3], [1, 4]]
   - title: "通过加法"
-    detail: "加法把上游 1 分给 p 和 b。图中显示反向传播的局部梯度，并不要求非叶张量保留 .grad。"
-    cells: [["x", "w", "b", "p", "z"], ["2", "3", "1", "6", "7"], ["·", "·", "1", "1", "1"]]
+    detail: "从 z 传入 1，y 和 b 分别收到 1。"
+    cells: [["x", "w", "b", "y", "z"], ["2", "3", "1", "6", "7"], ["·", "·", "1", "1", "1"], ["·", "·", "1", "·", "·"]]
     focus: [[2, 2], [2, 3]]
   - title: "通过乘法"
-    detail: "dx=dp*w=3，dw=dp*x=2，三个叶张量各自收到梯度。"
-    cells: [["x", "w", "b", "p", "z"], ["2", "3", "1", "6", "7"], ["3", "2", "1", "1", "1"]]
-    focus: [[2, 0], [2, 1]]
+    detail: "默认只给参与求导的叶张量累加到 .grad。若要保留 y 的梯度，须在反向前调用 y.retain_grad()。"
+    cells: [["x", "w", "b", "y", "z"], ["2", "3", "1", "6", "7"], ["3", "2", "1", "1", "1"], ["3", "2", "1", "·", "·"]]
+    focus: [[3, 0], [3, 1], [3, 2]]
 {{< /stateboard >}}
 
 ## 4. 反向传播基本用法
@@ -287,3 +274,5 @@ y = x.detach()  # y 与 x 共享数据，但不追踪梯度
 | 非叶子张量 | 运算产生、有 `grad_fn`、默认不保留梯度 |
 
 要查看一次反向传播经过哪些节点，可以从输出张量的 `grad_fn` 开始，沿 `next_functions` 追到叶子参数。
+
+用 [计算图中的反向边](/pytorch/02-fundamentals/05-computational-graph/) 核对叶张量与累加器的区别。

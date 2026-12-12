@@ -1,5 +1,6 @@
 ---
 title: "符号化形状推导"
+description: "分别代入 3×4 和 5×4，理解符号整数、形状约束与已有编译结果的复用。"
 weight: 7
 ---
 
@@ -16,6 +17,8 @@ weight: 7
 考虑一个简单的函数和它的编译过程：
 
 ```python
+import torch
+
 @torch.compile
 def f(x):
     return x.sum(dim=0)
@@ -25,7 +28,12 @@ def f(x):
 
 但如果我们希望编译后的代码也能处理 `f(torch.randn(5, 4))` 或 `f(torch.randn(7, 4))`（第一维动态），就不能把形状硬编码为 `(3, 4)`。我们需要一种方式表示"第一维是某个正整数，第二维固定为 4"。
 
-这就是符号化形状的核心需求：**在编译期用符号变量替代具体的维度大小，生成对一组形状都有效的代码，并在运行时通过 Guard 验证输入是否满足约束。**
+把第一维记为 s₀，第二维固定为 4。下表假定其他输入属性相同，展示两组可能的条件。具体程序产生的条件要看日志。
+
+| 条件 | 输入 (3,4) | 输入 (5,4) |
+| --- | --- | --- |
+| s₀=3 且第二维为 4 | 通过 | 失配 |
+| s₀≥2 且第二维为 4 | 通过 | 通过 |
 
 ### 1.2 设计目标
 
@@ -75,43 +83,11 @@ static bool check_range(int64_t i) {
 
 ### 2.2 决策树 - SymInt 的取值路径
 
-```mermaid
-graph TD
-    START["SymInt(value)"]
-    START --> CHECK{"value > MAX_UNREPRESENTABLE_INT?"}
-
-    CHECK -->|"Yes"| INLINE["内联存储: data_ = value"]
-    INLINE --> FAST["快速路径 - 零开销"]
-    FAST --> EX1["示例: SymInt(42) - data_ = 42"]
-    FAST --> EX2["示例: SymInt(-1) - data_ = -1"]
-
-    CHECK -->|"No (极大负数)"| HEAP1["堆分配: 封装为 SymNode"]
-    HEAP1 --> SLOW1["ConstantSymNodeImpl 包装"]
-
-    START2["SymInt(SymNode)"]
-    START2 --> HEAP2["堆分配: data_ = 编码后的指针"]
-    HEAP2 --> SYM_CHECK{"SymNode 是常量?"}
-    SYM_CHECK -->|"constant_int() 有值"| CONST["常量符号节点"]
-    SYM_CHECK -->|"无常量值"| SYMBOLIC["真正的符号值"]
-    SYMBOLIC --> EXPR["表达式节点 - s0, s0+1, s0*s1, ..."]
-
-    subgraph fast_path["快速路径 (Eager 模式)"]
-        INLINE
-        FAST
-        EX1
-        EX2
-    end
-
-    subgraph slow_path["慢速路径 (Compile 模式)"]
-        HEAP1
-        HEAP2
-        SLOW1
-        SYM_CHECK
-        CONST
-        SYMBOLIC
-        EXPR
-    end
-```
+| 来源 | 表示示例 | 可以立刻获得具体值吗 |
+| --- | --- | --- |
+| 能内联的整数 | 42、−1 | 可以 |
+| 超出内联范围的常量 | 常量节点 | 可以读取常量 |
+| 符号计算结果 | s₀+1 | 视当前符号约束而定 |
 
 ### 2.3 快速路径与慢速路径
 
@@ -320,43 +296,16 @@ class ShapeEnv:
 ### 5.2 符号化形状的生命周期
 
 ```mermaid
-graph TD
-    subgraph trace["Dynamo Tracing 阶段"]
-        A1["用户调用 f(x) 其中 x.shape = (3, 4)"]
-        A1 --> A2["ShapeEnv 创建符号变量 s0=3, s1=4"]
-        A2 --> A3["创建符号化 FakeTensor, sizes=(s0, s1)"]
-        A3 --> A4["Trace 函数体, 收集操作和形状约束"]
-        A4 --> A5["记录 Guard - s0 == 3, s1 == 4 (static)"]
-        A4 --> A5b["或 Guard - s0 >= 2, s1 == 4 (dynamic)"]
-    end
-
-    subgraph compile["编译阶段"]
-        B1["FX Graph 包含符号化的形状信息"]
-        B1 --> B2["Inductor 用符号表达式生成 kernel 代码"]
-        B2 --> B3["生成的代码中形状参数化"]
-    end
-
-    subgraph runtime["运行时阶段"]
-        C1["新输入到达, x.shape = (5, 4)"]
-        C1 --> C2{"检查 Guard"}
-        C2 -->|"Guard 通过"| C3["复用编译后的代码"]
-        C2 -->|"Guard 失败"| C4["重新编译 (recompile)"]
-    end
-
-    A5 --> B1
-    A5b --> B1
-    B3 --> C1
+flowchart TD
+    A["输入 5×4"] --> B{"已有条目的条件"}
+    B -->|"s₀ 必须为 3"| C["不满足，检查其他条目"]
+    B -->|"s₀ 至少为 2"| D["通过这项形状检查"]
+    D --> E["其余条件也满足才可复用"]
 ```
 
 ### 5.3 Dynamic 模式下的形状处理
 
-当用 `torch.compile(dynamic=True)` 时，Dynamo 对形状采取更宽松的策略：
-
-1. **首次 trace**：为每个维度创建符号变量（如 `s0`、`s1`）
-2. **约束推导**：根据操作自动推导约束（如 `s0 >= 1`）
-3. **Guard 生成**：只生成必要的 Guard（如 `s1 == 4`，对静态维度），而动态维度只检查范围
-
-这意味着编译后的 kernel 能够处理任意的 `s0` 值，只要它满足推导出的约束。
+`dynamic=True` 会尝试使用动态形状，但运算本身可以约束维度。某个条目检查失败时还有机会命中另一份结果，见[编译缓存实例](/pytorch/05-advanced-topics/06-guard-mechanism/)。
 
 ### 5.4 Guard 的生成
 
@@ -444,3 +393,5 @@ def f(x):
 
 1. 普通小整数可以直接编码在 `SymInt` 中，取值时走整数路径。
 2. 符号值关联 `SymNode`，形状运算生成表达式，必要时记录运行时要检查的约束。
+
+[动态形状的接口说明](https://docs.pytorch.org/docs/2.15/generated/torch.compile.html) 中的 dynamic 参数决定初始捕获策略。

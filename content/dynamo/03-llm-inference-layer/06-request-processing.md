@@ -1,331 +1,81 @@
 ---
 title: "请求处理流程"
 weight: 6
+description: "从模板与采样选项跟踪到模型输出、字符缓冲、SSE 增量和停止条件。"
 ---
 
-## 追踪 HTTP 请求而非固定进程数
+客户端送来一条消息，worker 已经产出若干 token ID，HTTP 连接却还没有显示一个字。一次模型输出与一次网络写回不必一一对应。要定位停顿，先分清模板和分词、模型执行、增量解码这三个环节。
 
-从一次短请求开始，关联前端模板与分词、选择 worker、后端执行、输出解码和客户端接收的时间。不同后端与输入形式下预处理所在位置可能变化，客户端的请求标识和返回格式仍是观察入口。 [请求处理架构](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/docs/fern/pages/developer-guide/knowledge-base/concepts/system-architecture/architecture.md)
+## 请求如何被组织成输入
 
-## 1. 处理流程概览
+假设沿用[单机示例](/dynamo/06-python-sdk/05-cli-tools/)中的 Qwen 模型，`messages` 只含一句“你好”，`max_tokens` 设成 16，`stream` 为 true。不同集成可以把预处理放在不同进程里。下面按数据依赖画，不要求它们按图中位置运行在独立进程里。
 
 ```mermaid
-graph TB
-    subgraph flow["请求处理流程"]
-        HTTP["1. HTTP Server"]
-        PREPROC["2. Preprocessor"]
-        ROUTER["3. KV-Aware Router"]
-        BACKEND["4. Backend"]
-        ENGINE["5. LLM Engine"]
-        DECODER["6. Decoder"]
-        RESPONSE["7. HTTP Response"]
-    end
-
-    HTTP --> PREPROC --> ROUTER --> BACKEND --> ENGINE --> DECODER --> RESPONSE
+flowchart TB
+    M["消息与角色"] --> T["聊天模板"]
+    T --> I["输入 ID"]
+    P["请求参数"] --> S["采样和停止选项"]
+    I --> B["后端输入"]
+    S --> B
+    B --> W["选中的 worker"]
 ```
 
----
+模型模板还可能加入系统文本、特殊标记和角色分隔符。要判断能否复用前缀，应比对实际输入 ID。`max_tokens` 限制本次生成的长度，`stream` 决定客户端怎样收到结果。模型支持的采样选项以当前后端为准。
 
-## 2. Tokenization
+## 从 token ID 到第一段文字
 
-### 2.1 Tokenizer 接口
+下面用三个字节 `E4 BD A0` 表示 UTF-8 字符“你”，假设解码器分两次拿到这些字节。它们是说明字符边界的字节，不能据此反推该模型的实际分词 ID。
 
-```rust
-pub trait Tokenizer: Send + Sync {
-    fn encode(&self, text: &str) -> Result<Vec<u32>>;
-    fn decode(&self, ids: &[u32]) -> Result<String>;
-    fn vocab_size(&self) -> usize;
-    fn eos_token_id(&self) -> Option<u32>;
-    fn bos_token_id(&self) -> Option<u32>;
-}
-```
+{{< stateboard >}}
+title: "增量解码只发新增文字"
+rows: ["新字节", "暂存", "本次发送", "客户端累计"]
+steps:
+  - title: "第一段还不完整"
+    detail: "E4 BD 还缺一个字节，立即输出会产生错误的字符。"
+    cells: [["E4 BD"], ["E4 BD"], ["·"], ["·"]]
+    focus: [[1, 0]]
+  - title: "补齐字符"
+    detail: "收到 A0 后可以解出“你”，此前暂存的字节随之消费。"
+    cells: [["A0"], ["·"], ["你"], ["你"]]
+    focus: [[2, 0], [3, 0]]
+  - title: "继续下一字"
+    detail: "E5 A5 BD 对应“好”。累计文本是“你好”，本次只发送新出现的“好”。"
+    cells: [["E5 A5 BD"], ["·"], ["好"], ["你好"]]
+    focus: [[2, 0], [3, 0]]
+{{< /stateboard >}}
 
-### 2.2 增量解码
+若设置了自定义停止串，还要考虑跨片段匹配。例如终止串是 `END`，当前只看见 `EN` 时，无法断定下一项会不会补成完整终止串。是否保留停止串及由哪一层检查，须核对所用的引擎和参数。
 
-```rust
-pub struct DecodeStream {
-    tokenizer: Arc<dyn Tokenizer>,
-    ids: Vec<u32>,      // 累积的 token IDs
-    prefix: String,     // 已解码的文本前缀
-}
-
-impl DecodeStream {
-    /// 添加新 token 并返回增量文本
-    pub fn add_tokens(&mut self, new_ids: &[u32]) -> Result<String> {
-        self.ids.extend(new_ids);
-
-        // 解码完整序列
-        let full_text = self.tokenizer.decode(&self.ids)?;
-
-        // 返回增量部分
-        let delta = &full_text[self.prefix.len()..];
-        self.prefix = full_text;
-
-        Ok(delta.to_string())
-    }
-}
-```
-
-### 2.3 增量解码流程
+## 返回同一条连接
 
 {{< trace >}}
-title: 增量解码只发新增文字
-actors: ["引擎", "解码状态", "客户端"]
+title: "模型完成和客户端结束不是同一时刻"
+actors: ["引擎", "解码阶段", "前端", "客户端"]
 steps:
   - from: 0
     to: 1
-    label: "第一个片段"
-    detail: "收到第一个输出 ID，对应可显示的 Hello。"
-  - from: 1
-    to: 2
-    label: "发送 Hello"
-    detail: "记录已经送出的文本边界。"
+    label: "输出第一批 ID"
+    detail: "解码阶段可能先积累暂时不可见的字符片段。"
   - from: 0
     to: 1
-    label: "第二个片段"
-    detail: "新 ID 解码后，完整可见文本变为 Hello world。"
+    label: "补齐 ID"
+    detail: "累计内容现在已有可发送文本。"
   - from: 1
     to: 2
-    label: "发送空格与 world"
-    detail: "这次只发上次边界之后的部分，客户端拼接得到 Hello world。"
+    label: "只送新增文本"
+    detail: "将尚未写过的部分送回前端，不重复此前的可见片段。"
+  - from: 2
+    to: 3
+    label: "写 SSE 事件"
+    detail: "外部连接的事件可能还要经过缓冲与网络拆分。"
+  - from: 0
+    to: 2
+    label: "转交结束原因"
+    detail: "示意省略中间适配层。模型可能自然停止或达到生成上限。"
+  - from: 2
+    to: 3
+    label: "终止响应"
+    detail: "前端结束本次流。检查终止前是否已有错误帧。"
 {{< /trace >}}
 
----
-
-## 3. Preprocessor
-
-### 3.1 处理流程
-
-```mermaid
-flowchart LR
-    subgraph preproc["Preprocessor"]
-        CHAT["Chat Template<br/>渲染"]
-        TOKEN["Tokenizer<br/>编码"]
-        SAMPLE["SamplingOptions<br/>提取"]
-        STOP["StopConditions<br/>提取"]
-    end
-
-    INPUT["OpenAI Request"] --> CHAT --> TOKEN --> SAMPLE --> STOP --> OUTPUT["BackendInput"]
-```
-
-### 3.2 Chat Template 渲染
-
-```python
-# 输入消息
-messages = [
-    {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": "Hello!"}
-]
-
-# 渲染后的 prompt (Llama 3 格式)
-prompt = """<|begin_of_text|><|start_header_id|>system<|end_header_id|>
-
-You are a helpful assistant.<|eot_id|><|start_header_id|>user<|end_header_id|>
-
-Hello!<|eot_id|><|start_header_id|>assistant<|end_header_id|>
-
-"""
-```
-
-### 3.3 BackendInput 结构
-
-```rust
-pub struct BackendInput {
-    pub token_ids: Vec<u32>,
-    pub sampling_options: SamplingOptions,
-    pub stop_conditions: StopConditions,
-    pub mdcsum: String,  // 模型卡校验和
-}
-```
-
----
-
-## 4. 采样参数
-
-### 4.1 SamplingOptions
-
-```rust
-pub struct SamplingOptions {
-    pub temperature: f32,        // 温度 (0.0-2.0)
-    pub top_p: f32,              // Top-P 采样
-    pub top_k: Option<u32>,      // Top-K 采样
-    pub max_tokens: u32,         // 最大生成长度
-    pub min_tokens: Option<u32>, // 最小生成长度
-    pub repetition_penalty: Option<f32>,
-    pub frequency_penalty: Option<f32>,
-    pub presence_penalty: Option<f32>,
-}
-```
-
-### 4.2 采样流程
-
-```mermaid
-graph LR
-    LOGITS["Logits"] --> TEMP["Temperature<br/>缩放"]
-    TEMP --> TOPK["Top-K<br/>过滤"]
-    TOPK --> TOPP["Top-P<br/>过滤"]
-    TOPP --> SAMPLE["采样"]
-    SAMPLE --> TOKEN["输出 Token"]
-```
-
----
-
-## 5. 停止条件检测
-
-### 5.1 StopConditions
-
-```rust
-pub struct StopConditions {
-    pub stop_sequences: Vec<String>,
-    pub include_stop_str_in_output: bool,
-}
-```
-
-### 5.2 检测逻辑
-
-```rust
-impl Decoder {
-    pub fn should_stop(&self, token_ids: &[u32], stop_sequences: &[String]) -> bool {
-        // 1. 检查 EOS token
-        if let Some(&last_token) = token_ids.last() {
-            if self.eos_token_ids.contains(&last_token) {
-                return true;
-            }
-        }
-
-        // 2. 检查自定义停止序列
-        for stop_seq in stop_sequences {
-            if self.tok_trie.matches_suffix(token_ids, stop_seq) {
-                return true;
-            }
-        }
-
-        false
-    }
-}
-```
-
-### 5.3 FinishReason
-
-```rust
-pub enum FinishReason {
-    EoS,            // 遇到 EOS token
-    Length,         // 达到最大长度
-    Stop,           // 匹配停止序列
-    Error(String),  // 发生错误
-    Cancelled,      // 被取消
-}
-```
-
----
-
-## 6. 完整请求处理流程
-
-```mermaid
-sequenceDiagram
-    participant Client
-    participant HTTP as HTTP Server
-    participant Preproc as Preprocessor
-    participant Router as KV Router
-    participant Backend
-    participant Engine as LLM Engine
-    participant Decoder
-
-    Client->>HTTP: POST /v1/chat/completions
-    HTTP->>Preproc: 解析请求
-
-    Note over Preproc: 1. Chat Template 渲染
-    Note over Preproc: 2. Tokenization
-    Note over Preproc: 3. 提取采样参数
-
-    Preproc->>Router: BackendInput
-
-    Note over Router: 查询 KV Index
-    Note over Router: 计算匹配分数
-    Note over Router: 选择最优 Worker
-
-    Router->>Backend: 路由请求
-    Backend->>Engine: 提交推理
-
-    loop Token 生成
-        Engine-->>Backend: LLMEngineOutput
-        Backend->>Decoder: 停止条件检测
-        Decoder->>Decoder: 增量解码
-        Backend-->>HTTP: BackendOutput
-        HTTP-->>Client: SSE Event
-    end
-
-    Engine-->>Backend: finish_reason
-    Backend-->>HTTP: [DONE]
-    HTTP-->>Client: 完成
-```
-
----
-
-## 7. HTTP 响应格式
-
-### 7.1 SSE 流式响应
-
-```
-data: {"id":"chatcmpl-123","object":"chat.completion.chunk","model":"llama","choices":[{"delta":{"content":"Hi"}}]}
-
-data: {"id":"chatcmpl-123","object":"chat.completion.chunk","model":"llama","choices":[{"delta":{"content":"!"}}]}
-
-data: {"id":"chatcmpl-123","object":"chat.completion.chunk","model":"llama","choices":[{"finish_reason":"stop"}]}
-
-data: [DONE]
-```
-
-### 7.2 非流式响应
-
-```json
-{
-  "id": "chatcmpl-123",
-  "object": "chat.completion",
-  "model": "llama",
-  "choices": [{
-    "message": {
-      "role": "assistant",
-      "content": "Hi!"
-    },
-    "finish_reason": "stop"
-  }],
-  "usage": {
-    "prompt_tokens": 10,
-    "completion_tokens": 2,
-    "total_tokens": 12
-  }
-}
-```
-
----
-
-## 8. 错误处理
-
-### 8.1 错误类型
-
-| 错误类型 | HTTP 状态码 | 说明 |
-|---------|-------------|------|
-| 模型不存在 | 404 | 请求的模型未部署 |
-| 请求格式错误 | 400 | JSON 解析失败 |
-| 超时 | 504 | 推理超时 |
-| 引擎错误 | 500 | 推理引擎内部错误 |
-| 取消 | 499 | 客户端断开连接 |
-
-### 8.2 错误响应格式
-
-```json
-{
-  "error": {
-    "type": "invalid_request_error",
-    "message": "Model 'gpt-5' not found",
-    "code": "model_not_found"
-  }
-}
-```
-
----
-
-## 下一章
-
-完成本章阅读后，建议继续阅读 [第四章：KV Cache 管理与路由](../04-kv-cache-system/README.md)，了解 Dynamo 的 KV Cache 优化技术。
+服务端若有结果而客户端无增量，请按同一调用对齐模型第一项、首次可见文本、HTTP 首次有效事件和客户端读取时刻。再读[如何处理跨分块的 SSE](/dynamo/07-http-api-layer/04-streaming-response/)与 [Dynamo 系统架构](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/docs/fern/pages/developer-guide/knowledge-base/concepts/system-architecture/architecture.md)。

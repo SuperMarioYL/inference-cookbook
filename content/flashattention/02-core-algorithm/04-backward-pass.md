@@ -1,7 +1,11 @@
 ---
 title: "反向传播算法详解"
+description: "用保存的行 LSE 重建概率，跟踪 dQ、dK、dV 的计算与跨块归并。"
 weight: 4
 ---
+
+前向没有把整张概率矩阵 P 写到显存。反向仍能恢复一小块的概率，只需要这块的分数和整行的归一化信息。先看单个位置，再看固定 KV 块时哪些梯度要等待其他任务。
+[FA3 反向主循环](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/mainloop_bwd_sm90_tma_gmma_ws.hpp) 中的具体调度取决于内核模板，下面的公式先忽略 dropout。
 
 ## 目录
 
@@ -23,7 +27,7 @@ weight: 4
 在标准 Attention 的反向传播中，我们需要计算损失函数 $L$ 对 $Q$, $K$, $V$ 三个输入的梯度。回顾前向公式：
 
 $$
-S = QK^T, \quad P = \text{softmax}(S), \quad O = PV
+S=QK^T,\quad P=\text{softmax}(aS),\quad O=PV,\quad a=1/\sqrt d
 $$
 
 要计算 $\frac{\partial L}{\partial Q}$, $\frac{\partial L}{\partial K}$, $\frac{\partial L}{\partial V}$，需要用到中间矩阵 $P$（Attention 权重矩阵）。然而 $P$ 的大小为 $N \times N$——这正是 Flash Attention 极力避免存储的东西。
@@ -32,7 +36,7 @@ $$
 
 | | 标准实现 | Flash Attention |
 |---|---|---|
-| 前向 | 存储 $P \in \mathbb{R}^{N \times N}$ | 不存储 $P$，只保存 $O$ 和 LSE |
+| 前向 | 保存 P | 保留所需输入、O 与行 LSE，不保留完整 P |
 | 反向 | 直接读取 $P$ | $P$ 不存在，必须 **重计算** |
 
 ### 1.2 重计算策略
@@ -40,23 +44,17 @@ $$
 Flash Attention 的反向传播采用 **重计算（Recomputation）** 策略：在反向传播中重新计算 $S = QK^T$，然后利用前向保存的 LSE 恢复 $P$：
 
 $$
-P_{ij} = \exp(S_{ij} \cdot \text{scale} \cdot \log_2 e - \text{LSE}_i)
+P_{ij} = \exp(aS_{ij}-\mathrm{LSE}_i)
 $$
 
-其中 $\text{LSE}_i = \log \sum_j \exp(S_{ij} \cdot \text{scale})$ 已在前向传播时保存到 HBM。
+这里 S 是尚未缩放的点积，$\mathrm{LSE}_i=\ln\sum_j\exp(aS_{ij})$。若内核使用 exp2，两项都必须转换到相同底数，即 $2^{(aS_{ij}-\mathrm{LSE}_i)\log_2 e}$。后文代码里的 `lse_scaled` 表示已换底的行统计。
 
 **重计算的代价与收益**：
 
-```
-存储 P 矩阵：
-  - 内存：O(N²) HBM 读/写 → 大序列长度时内存带宽成为瓶颈
-  - 计算：0 额外 FLOP
-
-重计算 P 矩阵：
-  - 内存：仅需 O(N) 的 LSE 向量
-  - 计算：额外 1 次 QK^T GEMM（前向已算过一次）
-  - 净效果：用 ~33% 额外计算换取 O(N²) → O(N) 的内存节省
-```
+| 选择 | 前向留下什么 | 反向新增工作 |
+| --- | --- | --- |
+| 保留完整概率 | N×N 个概率 | 读取概率 |
+| 按需重建 | 每行一个 LSE | 重算当前 QK 块并恢复概率 |
 
 这个权衡在现代 GPU 上是值得的，因为计算吞吐量的增长远快于内存带宽。
 
@@ -70,7 +68,7 @@ $$
 | $K$ | $[B, H_{\text{kv}}, N, d]$ | 重计算 $S = QK^T$ |
 | $V$ | $[B, H_{\text{kv}}, N, d]$ | 计算 $dP = dO \cdot V^T$ |
 | $O$ | $[B, H, N, d]$ | 计算 $dP_{\text{sum}}$（部分实现中） |
-| $\text{LSE}$ | $[B, H, N]$ | 恢复 $P = \exp(S - \text{LSE})$ |
+| LSE | [B,H,N] | 从已缩放分数与同一行的 LSE 恢复概率 |
 
 总内存复杂度为 $O(BHNd)$——与输入同阶，无 $O(N^2)$ 项。
 
@@ -124,23 +122,21 @@ $$
 
 #### (4) $dQ$ — 对 Q 的梯度
 
+令 dS 表示对**已缩放分数**的梯度，则
+
 $$
-S = Q \cdot K^T \implies dQ = dS \cdot K
+dQ=a\,dS K
 $$
 
-**代码对应**：每个 Q-block 新计算（`zero_init=true`），然后原子累加到全局 `dQaccum`。
+固定 KV 块的任务只能给出 dQ 的一份贡献，需要跨 KV 块合并。
 
 #### (5) $dK$ — 对 K 的梯度
 
 $$
-S = Q \cdot K^T \implies dK = dS^T \cdot Q
+dK=a\,dS^T Q
 $$
 
-最后需要乘以 `softmax_scale`：
-
-$$
-dK_{\text{final}} = dK \cdot \text{softmax\_scale}
-$$
+缩放因子 a 在两条梯度路径都要计入一次。实现可以先累计未经缩放的局部乘积，再在写回或后处理时应用它。
 
 ```cpp
 // hopper/mainloop_bwd_sm90_tma_gmma_ws.hpp:~1037
@@ -154,50 +150,14 @@ for (int i = 0; i < size(tdKrdK); ++i) {
 ### 2.2 计算流程总结
 
 ```mermaid
-graph TB
-    subgraph inputs["输入数据"]
-        dO["dO - 上游梯度"]
-        QKV["Q, K, V - 前向输入"]
-        LSE["LSE - 前向保存"]
-        dPsum["dPsum - 预计算"]
-    end
-
-    subgraph recomp["重计算阶段"]
-        S["S = Q @ K^T"]
-        P["P = exp2(S * scale * log2e - LSE)"]
-    end
-
-    subgraph grads["梯度计算阶段"]
-        dP["dP = dO @ V^T"]
-        dS["dS = P * (dP - dPsum)"]
-        dV["dV += P^T @ dO"]
-        dK["dK += dS^T @ Q"]
-        dQ["dQ = dS @ K"]
-    end
-
-    subgraph output["输出梯度"]
-        dQout["dQ → atomicAdd 到 HBM"]
-        dKout["dK * scale → TMA 写回"]
-        dVout["dV → TMA 写回"]
-    end
-
-    QKV --> S
-    LSE --> P
-    S --> P
-    dO --> dP
-    QKV --> dP
-    P --> dS
-    dP --> dS
-    dPsum --> dS
-    P --> dV
-    dO --> dV
-    dS --> dK
-    QKV --> dK
-    dS --> dQ
-    QKV --> dQ
-    dV --> dVout
-    dK --> dKout
-    dQ --> dQout
+flowchart TD
+    S["QKᵀ 乘缩放系数"] --> P["与行 LSE 重建概率 P"]
+    P --> V["dV = Pᵀ dO"]
+    P --> DS["dS = P 逐项乘以 dP − D"]
+    D["D · dO 和 O 按行点积"] --> DS
+    DP["dP = dO Vᵀ"] --> DS
+    DS --> Q["dQ · 乘 K 并缩放"]
+    DS --> K["dK · 转置后乘 Q 并缩放"]
 ```
 
 ### 2.3 FLOP 分析
@@ -222,20 +182,12 @@ graph TB
 
 Flash Attention 前向和反向使用了 **相反的循环嵌套顺序**：
 
-```
-前向传播 (Q-outer K-inner):          反向传播 (N-outer Q-inner):
-for each Q-block (m_block):          for each N-block (n_block):
-    clear(O)                             clear(dK, dV)
-    for each K/V-block (n_block):        for each Q-block (m_block):
-        S = Q @ K^T                          S = Q @ K^T
-        P = softmax(S)                       P = exp(S - LSE)
-        O += P @ V                           dP = dO @ V^T
-    finalize(O)                              dS = P * (dP - dPsum)
-    store(O, LSE)                            dV += P^T @ dO
-                                             dK += dS^T @ Q
-                                             dQ ← atomicAdd to HBM
-                                         store(dK * scale, dV)
-```
+| 比较项 | 此处前向 | 此处反向 |
+| --- | --- | --- |
+| 固定对象 | Q 行块 | KV 列块 |
+| 扫描对象 | 各列 K、V | 各行 Q 与 dO |
+| 局部累加 | 未归一化输出 u | dK、dV |
+| 归并与写回 | 归一化并写出 O | 写出 dK、dV，跨列合并 dQ |
 
 ### 3.2 为什么反向选择 N-outer
 
@@ -253,24 +205,24 @@ for each Q-block (m_block):          for each N-block (n_block):
 
 {{< stateboard >}}
 title: "固定一个 KV 块时怎样累计梯度"
-rows: ["KV 块", "当前 Q", "局部结果"]
+rows: ["当前工作", "dK、dV", "dQ 去向"]
 steps:
-  - title: "固定 KV0"
-    detail: "以普通密集反向为例，一个任务先取得 KV0；准备它的 dK、dV 累加器。"
-    cells: [["KV0"], ["·"], ["清零"]]
-    focus: [[0, 0], [2, 0]]
-  - title: "处理 Q0"
-    detail: "从该行块的 dO 与重建权重生成第一份 dK、dV 贡献。"
-    cells: [["KV0"], ["Q0"], ["贡献 0"]]
+  - title: "准备 KV0"
+    detail: "本任务始终固定 KV0。"
+    cells: [["KV0"], ["清零"], ["·"]]
+    focus: [[1, 0]]
+  - title: "读 Q0"
+    detail: "这一行对 KV0 的贡献留在本任务。Q0 的梯度还可能收到其他列块的贡献。"
+    cells: [["Q0"], ["来自 Q0"], ["送往 Q0"]]
     focus: [[1, 0], [2, 0]]
-  - title: "处理 Q1"
-    detail: "同一任务读取另一块 Q，继续累加对于 KV0 的贡献。"
-    cells: [["KV0"], ["Q1"], ["贡献 0+1"]]
+  - title: "读 Q1"
+    detail: "继续累加到同一份 dK 和 dV，另送出 dQ1 的贡献。"
+    cells: [["Q1"], ["来自两行块"], ["送往 Q1"]]
     focus: [[1, 0], [2, 0]]
-  - title: "写回 KV0 的结果"
-    detail: "负责其他 KV 块的任务也会贡献 dQ；其累加或归并方式取决于对应内核。"
-    cells: [["KV0"], ["完成"], ["写 dK、dV"]]
-    focus: [[2, 0]]
+  - title: "结束"
+    detail: "当前任务已经处理完可见查询块。"
+    cells: [["完成"], ["写回 KV0"], ["跨列合并"]]
+    focus: [[1, 0], [2, 0]]
 {{< /stateboard >}}
 
 ### 3.3 块坐标系统
@@ -341,14 +293,7 @@ using TiledMmadKV = typename CollectiveMainloop::TiledMmadKV;   // 用于 dK, dV
 
 反向内核的 Producer Warp Group (WG0) 内部有 **两个专用 Warp**：
 
-```
-Thread Block
-├── Warp Group 0 (128 threads) ── Producer
-│   ├── Warp 0: TMA 加载 Q, dO, LSE
-│   └── Warp 1: TMA 存储 dQ
-├── Warp Group 1 (128 threads) ── Consumer: MMA 计算
-└── Warp Group 2 (128 threads) ── Consumer: MMA 计算
-```
+这条使用 TMA 回写 dQ 的变体由生产组内的两个 warp 分工。Warp 0 搬入 Q、dO 和行统计，Warp 1 协助搬出 dQ，计算组处理矩阵乘。详细握手见[反向内核](/flashattention/03-cuda-kernel/04-backward-kernel-impl/)。
 
 ```cpp
 // hopper/flash_bwd_kernel_sm90.h:211-240
@@ -455,31 +400,25 @@ for (auto work_tile_info = scheduler.get_initial_work(params.scheduler); ...) {
 
 `bwd_step` 是反向传播的计算核心，对一个 $(Q_m, K_n)$ 块对执行完整的梯度计算。沿输入和中间量的依赖，可以追出五个矩阵乘及 softmax 的行校正。
 
-{{< trace >}}
+用一行已缩放分数 [0, ln 3] 和 V=[2,6]，令上游 dO=1，忽略 dropout。整行 LSE 是 ln 4，输出为 5。
+
+{{< stateboard >}}
 title: "反向时重建一个概率块"
-actors: ["Q 与 K", "行统计", "dO 与 V", "梯度"]
+rows: ["位置", "概率 P", "dP", "dS"]
 steps:
-  - from: 0
-    to: 1
-    label: "重算 QK"
-    detail: "保留的 Q、K 产生当前块的缩放分数 S。"
-  - from: 1
-    to: 2
-    label: "利用 LSE"
-    detail: "P=exp(S−LSE)，复原该位置在整行中的概率；这里省略 dropout。"
-  - from: 2
-    to: 3
-    label: "计算 dV 与 dP"
-    detail: "用 P 的转置乘 dO 累加 dV，再以 dO 乘 V 的转置计算 dP。"
-  - from: 2
-    to: 1
-    label: "校正 softmax"
-    detail: "逐行使用 sum(dO*O) 得到 dS=P*(dP−sum(dO*O))。"
-  - from: 1
-    to: 3
-    label: "更新 dQ 和 dK"
-    detail: "dS 分别乘 K 与 Q，加上前向的缩放，得到这对 Q/K 块的梯度贡献。"
-{{< /trace >}}
+  - title: "由 LSE 复原"
+    detail: "分别计算 exp(0−ln 4) 与 exp(ln 3−ln 4)。"
+    cells: [["0", "1"], ["0.25", "0.75"], ["·", "·"], ["·", "·"]]
+    focus: [[1, 0], [1, 1]]
+  - title: "计算 dP"
+    detail: "dO 为 1，因此 dP 等于两项 V，行修正 D=dO×O=5。"
+    cells: [["0", "1"], ["0.25", "0.75"], ["2", "6"], ["·", "·"]]
+    focus: [[2, 0], [2, 1]]
+  - title: "扣除行修正"
+    detail: "0.25×(2−5)=−0.75，0.75×(6−5)=0.75，两项和为 0。"
+    cells: [["0", "1"], ["0.25", "0.75"], ["2", "6"], ["−0.75", "0.75"]]
+    focus: [[3, 0], [3, 1]]
+{{< /stateboard >}}
 
 下面的源码片段跟踪分数、权重和各个梯度缓冲。
 
@@ -528,7 +467,7 @@ auto dtanh = Has_softcap ? flash::calculate_dtanh(scores) : nullptr;
 // 3b. 应用 causal/local mask
 mask_fn(tSrS, m_block);
 
-// 3c. 恢复 P = exp2(S * scale * log2e - LSE)
+// 3c. exp2 的两项均为以 2 为底的表示，lse_scaled = LSE * log2e
 for (int mi = 0; mi < size<0>(scores); ++mi) {
     float lse_scaled = tLSErLSE(mi);
     for (int ni = 0; ni < size<1>(scores); ++ni) {
@@ -672,25 +611,24 @@ if constexpr (dQacc_use_TMA) {
 
 这个策略利用了 Producer WG0 中的 **Warp 1** 作为 dQ 的 TMA 写回线程：
 
-```
-Consumer WG1                    Producer Warp 1
-    │                               │
-    ├─ 计算 dQ                      │
-    ├─ Wait(dQEmpty)                │
-    ├─ Copy dQ → smem               │
-    ├─ Signal(dQFull)  ────────►    ├─ Wait(dQFull)
-    │                               ├─ TMA Store smem → HBM (dQaccum)
-    │                               ├─ Signal(dQEmpty)  ────────►  下一轮
-    ├─ 继续下一个 Q-block            │
-```
+{{< trace >}}
+title: "dQ 共享槽的写入与归还"
+actors: ["计算组", "共享槽", "回写 warp"]
+steps:
+  - {from: 1, to: 0, label: "dQEmpty", detail: "初始槽可用，计算组可写入。"}
+  - {from: 0, to: 1, label: "写入 dQ 贡献", detail: "完成本块从寄存器到共享内存的复制。"}
+  - {from: 1, to: 2, label: "dQFull", detail: "通知回写方可以搬出这份贡献。"}
+  - {from: 2, to: 1, label: "搬出完成", detail: "到达允许覆盖的条件后，槽才可归还。"}
+  - {from: 1, to: 0, label: "再次 dQEmpty", detail: "下一块使用同一位置。"}
+{{< /trace >}}
 
 - 适用于 `headdim < 256`
 - Consumer 和 Producer 通过 Named Barrier 乒乓交换
-- **优点**：TMA 异步写回不占用 Consumer 的计算时间
+回写可以与独立操作重叠，实际等待取决于屏障与数据依赖。
 
 ### 6.4 Deterministic 模式
 
-在 GQA（Grouped Query Attention）场景中，多个 query head 共享一个 KV head。不同 query head 的 $dQ$ 累加到同一目标位置时，原子操作的顺序不确定会导致浮点结果不可复现。
+固定不同 KV 列块的任务可能向同一组 Q 行的 dQ 贡献数值。浮点加法次序会影响结果。GQA 另有一层归并，多个 Q 头对共享 KV 头的 dK、dV 贡献也需合并。
 
 Deterministic 模式通过信号量实现严格的串行化：
 
@@ -716,30 +654,7 @@ if constexpr (Deterministic) {
 
 ### 7.1 结构对比
 
-```mermaid
-graph LR
-    subgraph fwd["前向传播"]
-        direction TB
-        F1["外层循环: Q-block"]
-        F2["内层循环: K/V-block"]
-        F3["Producer: 1 个 Warp"]
-        F4["Pipeline: 1 条（K/V）"]
-        F5["累加器: O（寄存器）"]
-        F6["输出: O + LSE"]
-        F1 --- F2 --- F3 --- F4 --- F5 --- F6
-    end
-
-    subgraph bwd["反向传播"]
-        direction TB
-        B1["外层循环: N-block"]
-        B2["内层循环: Q-block"]
-        B3["Producer: 2 个 Warp"]
-        B4["Pipeline: 2 条（Q + dO）"]
-        B5["累加器: dK + dV（寄存器）+ dQ（原子/TMA）"]
-        B6["输出: dQ + dK + dV"]
-        B1 --- B2 --- B3 --- B4 --- B5 --- B6
-    end
-```
+比较前后向时，先看谁在循环中保持不动。前向保留 Q 来产生 O，反向在这里保留 K、V 来累加两份梯度。下表对应本文分析的变体。
 
 ### 7.2 详细对比表
 
@@ -755,7 +670,7 @@ graph LR
 | **Pipeline 数** | 1（或 2 含 V 转置） | 2（pipeline_q + pipeline_do） |
 | **MMA 类型** | 2（QK + PV） | 3~4（SdP + dKV + dQ, 可选 dP） |
 | **GMMA 次数/块** | 2 | 5（S, dP, dV, dK, dQ） |
-| **Softmax 方向** | 前向 Online Softmax | 反向：exp2(S - LSE) 恢复 P |
+| **Softmax** | 在线维护行统计 | 用已缩放分数和同底数行统计恢复 P |
 | **计算量** | ~$4N^2d$ | ~$10N^2d$（2.5×） |
 
 ### 7.3 为什么反向更复杂
@@ -841,15 +756,11 @@ if constexpr (ShuffleLSE) {
 
 反向内核的 Epilogue 将寄存器中的 dK, dV 写回 HBM：
 
-```
-dK/dV 在寄存器（fp32）
-    ↓ convert_type_out
-dK/dV 在寄存器（fp16/bf16）
-    ↓ copy (R2S)
-dK/dV 在共享内存
-    ↓ TMA Store
-dK/dV 在 HBM
-```
+| 阶段 | 位置 | 值 |
+| --- | --- | --- |
+| 最终累计 | 寄存器 | 较高精度 dK、dV |
+| 转换与重排 | 寄存器到共享内存 | 按目的类型和布局组织 |
+| 写回 | 目标张量 | 对应 KV 块的梯度 |
 
 对于 GQA 场景，多个 query head 的 dK/dV 需要累加到同一个 KV head 位置：
 

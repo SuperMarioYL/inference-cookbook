@@ -1,504 +1,73 @@
 ---
 title: "错误处理"
 weight: 5
+description: "结合 HTTP 状态、SSE 错误帧和请求生命周期指标，区分提前拒绝、流中失败与主动取消。"
 ---
 
-## 用失败阶段解释返回码
+一次请求失败后，第一件事是看 HTTP 响应头是否已经发出。连接还没开始返回内容时，前端可以选择合适的 HTTP 状态码。一旦流式响应已经开始，客户端可能看见 200 和一部分文本，随后才收到错误。
 
-区分请求解析失败、目标模型不可用、生成时后端报错、流中途断开。1.6.2 修正了 TensorRT-LLM prompt 超出引擎 token 预算时的状态码（400）；当 HTTP 已开始流式响应时，还要检查流内错误与后端日志。 [HTTP 错误类型](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/lib/llm/src/http/service/error.rs)
+## 按最后一个成功步骤排查
 
-## 1. 错误类型定义
+| 最后看到什么 | 接下来检查什么 |
+|---|---|
+| HTTP 错误状态和正文 | 保存请求 ID、状态和公开错误信息，核对模型、输入与限额 |
+| 200 与部分 SSE 事件 | 检查是否出现结构化错误帧，再查终止事件是否到达 |
+| 连接突然消失 | 区分用户主动中止、代理断开和后端异常，核对取消传播 |
+| 正常终止并带 length | 模型达到了长度限制，先查采样和输出预算 |
 
-### 1.1 ServiceHttpError
+[错误分类与 HTTP 映射](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/lib/llm/src/http/service/error.rs#L20-L87)由前端决定。以该版本为例，无效请求可映射为 400，未找到为 404，限流为 429，服务暂不可用为 503。容量耗尽走单独的过载状态配置 `DYN_HTTP_OVERLOAD_STATUS_CODE`，默认 529。网关和部署配置还可能改变客户端实际观察到的状态。
 
-```rust
-// lib/llm/src/http/service/error.rs
+## 200 之后的失败
 
-#[derive(Debug, Error)]
-pub enum ServiceHttpError {
-    #[error("Model not found: {0}")]
-    ModelNotFound(String),
-
-    #[error("Model already exists: {0}")]
-    ModelAlreadyExists(String),
-}
-```
-
-### 1.2 HttpError
-
-```rust
-/// 用于自定义 HTTP 错误码
-#[derive(Debug, Error)]
-#[error("HTTP Error {code}: {message}")]
-pub struct HttpError {
-    pub code: u16,
-    pub message: String,
-}
-
-impl HttpError {
-    pub fn new(code: u16, message: impl Into<String>) -> Self {
-        HttpError {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub fn bad_request(message: impl Into<String>) -> Self {
-        HttpError::new(400, message)
-    }
-
-    pub fn not_found(message: impl Into<String>) -> Self {
-        HttpError::new(404, message)
-    }
-
-    pub fn internal_error(message: impl Into<String>) -> Self {
-        HttpError::new(500, message)
-    }
-}
-```
-
----
-
-## 2. 错误响应格式
-
-### 2.1 ErrorResponse 结构
-
-```rust
-#[derive(Serialize, Deserialize)]
-pub struct ErrorResponse {
-    error: String,
-}
-```
-
-### 2.2 错误工厂方法
-
-```rust
-impl ErrorResponse {
-    /// 404 模型未找到
-    pub fn model_not_found() -> (StatusCode, Json<ErrorResponse>) {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: "Model not found".to_string(),
-            }),
-        )
-    }
-
-    /// 503 服务不可用
-    pub fn service_unavailable() -> (StatusCode, Json<ErrorResponse>) {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse {
-                error: "Service is not ready".to_string(),
-            }),
-        )
-    }
-
-    /// 500 内部服务器错误
-    pub fn internal_server_error(msg: &str) -> (StatusCode, Json<ErrorResponse>) {
-        tracing::error!("Internal server error: {msg}");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: msg.to_string(),
-            }),
-        )
-    }
-
-    /// 从 anyhow::Error 转换
-    pub fn from_anyhow(
-        err: anyhow::Error,
-        alt_msg: &str
-    ) -> (StatusCode, Json<ErrorResponse>) {
-        match err.downcast::<HttpError>() {
-            Ok(http_error) => ErrorResponse::from_http_error(http_error),
-            Err(err) => ErrorResponse::internal_server_error(
-                &format!("{alt_msg}: {err}")
-            ),
-        }
-    }
-
-    /// 从 HttpError 转换（仅允许 4xx 错误）
-    pub fn from_http_error(err: HttpError) -> (StatusCode, Json<ErrorResponse>) {
-        // 只允许 4xx 客户端错误透传
-        if err.code < 400 || err.code >= 500 {
-            return ErrorResponse::internal_server_error(&err.message);
-        }
-
-        match StatusCode::from_u16(err.code) {
-            Ok(code) => (code, Json(ErrorResponse { error: err.message })),
-            Err(_) => ErrorResponse::internal_server_error(&err.message),
-        }
-    }
-}
-```
-
-### 2.3 错误响应示例
-
-```json
-{
-  "error": "Model 'unknown-model' not found"
-}
-```
-
----
-
-## 3. 错误处理流程
-
-### 3.1 处理器中的错误处理
-
-```rust
-async fn chat_completions(
-    State(state): State<Arc<DeploymentState>>,
-    Json(request): Json<NvCreateChatCompletionRequest>,
-) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
-    // 1. 服务就绪检查
-    check_ready(&state)?;
-
-    // 2. 获取引擎（可能失败）
-    let engine = state
-        .get_chat_completions_engine(&request.inner.model)
-        .map_err(|_| ErrorResponse::model_not_found())?;
-
-    // 3. 生成（可能失败）
-    let stream = engine
-        .generate(request)
-        .await
-        .map_err(|e| ErrorResponse::from_anyhow(e, "Failed to generate"))?;
-
-    // ...
-}
-```
-
-### 3.2 错误流程图
-
-```mermaid
-flowchart TD
-    A["请求处理"] --> B{"处理成功?"}
-    B -->|是| C["返回响应"]
-    B -->|否| D{"错误类型"}
-
-    D -->|ModelNotFound| E["404 Not Found"]
-    D -->|ServiceUnavailable| F["503 Service Unavailable"]
-    D -->|HttpError 4xx| G["返回自定义 4xx"]
-    D -->|HttpError 5xx| H["500 Internal Error"]
-    D -->|其他错误| I["500 + 备用消息"]
-
-    E --> J["JSON ErrorResponse"]
-    F --> J
-    G --> J
-    H --> J
-    I --> J
-```
-
----
-
-## 4. HTTP 状态码
-
-### 4.1 常用状态码
-
-| 状态码 | 说明 | 触发场景 |
-|--------|------|----------|
-| 200 | 成功 | 正常响应 |
-| 400 | 请求错误 | 参数验证失败 |
-| 404 | 未找到 | 模型不存在 |
-| 429 | 限流 | 请求过多 |
-| 500 | 服务器错误 | 内部异常 |
-| 503 | 服务不可用 | 模型未就绪 |
-
-### 4.2 服务就绪检查
-
-```rust
-fn check_ready(state: &DeploymentState) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
-    if !state.is_ready() {
-        return Err(ErrorResponse::service_unavailable());
-    }
-    Ok(())
-}
-```
-
----
-
-## 5. Prometheus 指标
-
-### 5.1 指标定义
-
-```rust
-// lib/llm/src/http/service/metrics.rs
-
-pub struct Metrics {
-    /// 请求计数器
-    request_counter: IntCounterVec,
-    /// 在途请求数
-    inflight_gauge: IntGaugeVec,
-    /// 请求持续时间
-    request_duration: HistogramVec,
-}
-
-impl Metrics {
-    pub fn new(prefix: &str) -> Self {
-        // 请求总数（按模型、端点、类型、状态分组）
-        let request_counter = IntCounterVec::new(
-            Opts::new(
-                format!("{}_http_service_requests_total", prefix),
-                "Total number of LLM requests processed",
-            ),
-            &["model", "endpoint", "request_type", "status"],
-        ).unwrap();
-
-        // 在途请求数（按模型分组）
-        let inflight_gauge = IntGaugeVec::new(
-            Opts::new(
-                format!("{}_http_service_inflight_requests", prefix),
-                "Number of inflight requests",
-            ),
-            &["model"],
-        ).unwrap();
-
-        // 请求持续时间直方图
-        let buckets = vec![0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
-        let request_duration = HistogramVec::new(
-            HistogramOpts::new(
-                format!("{}_http_service_request_duration_seconds", prefix),
-                "Duration of LLM requests",
-            ).buckets(buckets),
-            &["model"],
-        ).unwrap();
-
-        Metrics { request_counter, inflight_gauge, request_duration }
-    }
-}
-```
-
-### 5.2 指标标签
-
-| 指标 | 标签 | 说明 |
-|------|------|------|
-| `requests_total` | model, endpoint, request_type, status | 请求总数 |
-| `inflight_requests` | model | 在途请求数 |
-| `request_duration_seconds` | model | 请求耗时分布 |
-
----
-
-## 6. InflightGuard RAII 模式
-
-### 6.1 Guard 结构
-
-```rust
-/// RAII 守卫：自动管理在途计数和请求统计
-pub struct InflightGuard {
-    metrics: Arc<Metrics>,
-    model: String,
-    endpoint: Endpoint,
-    request_type: RequestType,
-    status: Status,
-    timer: Instant,
-}
-```
-
-### 6.2 创建 Guard
-
-```rust
-impl InflightGuard {
-    fn new(
-        metrics: Arc<Metrics>,
-        model: String,
-        endpoint: Endpoint,
-        request_type: RequestType,
-    ) -> Self {
-        // 启动计时器
-        let timer = Instant::now();
-
-        // 增加在途计数
-        metrics.inc_inflight_gauge(&model);
-
-        InflightGuard {
-            metrics,
-            model,
-            endpoint,
-            request_type,
-            status: Status::Error,  // 默认错误，显式标记成功
-            timer,
-        }
-    }
-
-    /// 标记请求成功完成
-    pub fn mark_ok(&mut self) {
-        self.status = Status::Success;
-    }
-}
-```
-
-### 6.3 Drop 实现
-
-```rust
-impl Drop for InflightGuard {
-    fn drop(&mut self) {
-        // 减少在途计数
-        self.metrics.dec_inflight_gauge(&self.model);
-
-        // 增加请求计数
-        self.metrics.inc_request_counter(
-            &self.model,
-            &self.endpoint,
-            &self.request_type,
-            &self.status,
-        );
-
-        // 记录请求持续时间
-        self.metrics
-            .request_duration
-            .with_label_values(&[&self.model])
-            .observe(self.timer.elapsed().as_secs_f64());
-    }
-}
-```
-
-### 6.4 RAII 流程
+设 R7 开启流式响应并已经收到 A。若引擎随后返回可识别的错误，前端可以把错误作为一帧写出，再结束这条流。若连接本身中断，连错误帧也可能无法交付。
 
 {{< trace >}}
-title: 在途数怎样回到零
-actors: ["处理函数", "请求守卫", "指标"]
+title: "R7 收到 A 后出错"
+actors: ["调用方", "前端", "后端"]
 steps:
   - from: 0
     to: 1
-    label: "开始 R7"
-    detail: "为本次调用记录开始时间。"
+    label: "发起 R7"
+    detail: "前端接纳请求，开始记录该请求的生命周期。"
   - from: 1
     to: 2
-    label: "增加在途数"
-    detail: "并发计数由 0 变为 1。"
-  - from: 0
+    label: "提交生成"
+    detail: "后端开始工作。"
+  - from: 2
     to: 1
-    label: "标记状态"
-    detail: "请求成功或报错后，处理路径将结果交给守卫。"
+    label: "增量 A"
+    detail: "此时第一项已经产生。"
   - from: 1
-    to: 2
-    label: "释放时结算"
-    detail: "离开作用域时更新时延和结束状态，在途计数由 1 回到 0。"
+    to: 0
+    label: "200 和 A"
+    detail: "HTTP 状态已经确定，接下来的错误不能改写为另一份 HTTP 响应。"
+  - from: 2
+    to: 1
+    label: "后端错误"
+    detail: "前端将本次结果计为失败，保留诊断信息。"
+  - from: 1
+    to: 0
+    label: "错误帧与结束事件"
+    detail: "示例假设外部连接仍可写。收到终止标识也需检查之前是否有错误。"
 {{< /trace >}}
 
----
+[断开监控与失败结束](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/lib/llm/src/http/service/disconnect.rs#L607-L677)和[流式客户端](/dynamo/07-http-api-layer/04-streaming-response/)可一起阅读。断开后，客户端已经读到的 A 只能当作部分结果。
 
-## 7. 指标端点
+## 在途数为什么回到零
 
-### 7.1 路由注册
+下表只考虑一条已被前端接纳的请求，假设没有其他流量。每行是独立的一次实验。
 
-```rust
-/// 创建指标路由
-pub fn router(registry: Registry, path: Option<String>) -> (Vec<RouteDoc>, Router) {
-    let registry = Arc::new(registry);
-    let path = path.unwrap_or_else(|| "/metrics".to_string());
+| 结局 | 接纳前 | 执行中 | 清理后 | 额外证据 |
+|---|---:|---:|---:|---|
+| 正常完成 | 0 | 1 | 0 | 结束原因和完整响应 |
+| 执行期失败 | 0 | 1 | 0 | 错误类型与后端记录 |
+| 客户端取消 | 0 | 1 | 0 | 前端取消记录、worker 是否收到信号 |
 
-    let route = Router::new()
-        .route(&path, get(handler_metrics))
-        .with_state(registry);
+在途数下降代表生命周期已经结束，成功率要另看结局。运行[单机前端](/dynamo/06-python-sdk/05-cli-tools/)后，可以在启用了指标路由的服务上核实当前导出的名称。
 
-    (vec![RouteDoc::new(Method::GET, &path)], route)
-}
+```bash
+curl -fsS http://127.0.0.1:8000/metrics |
+  grep -E '^dynamo_frontend_(active_requests|requests_total|model_cancellation_total)'
 ```
 
-### 7.2 指标处理器
-
-```rust
-/// Prometheus 指标处理器
-async fn handler_metrics(
-    State(registry): State<Arc<Registry>>
-) -> impl IntoResponse {
-    let encoder = prometheus::TextEncoder::new();
-    let metric_families = registry.gather();
-    let mut buffer = vec![];
-
-    if encoder.encode(&metric_families, &mut buffer).is_err() {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to encode metrics"
-        ).into_response();
-    }
-
-    let metrics = String::from_utf8(buffer)
-        .unwrap_or_else(|_| String::from("Failed to encode metrics"));
-
-    (StatusCode::OK, metrics).into_response()
-}
-```
-
-### 7.3 输出示例
-
-```prometheus
-# HELP nv_llm_http_service_requests_total Total number of LLM requests processed
-# TYPE nv_llm_http_service_requests_total counter
-nv_llm_http_service_requests_total{model="llama-3-70b",endpoint="chat_completions",request_type="stream",status="success"} 1234
-nv_llm_http_service_requests_total{model="llama-3-70b",endpoint="chat_completions",request_type="stream",status="error"} 12
-
-# HELP nv_llm_http_service_inflight_requests Number of inflight requests
-# TYPE nv_llm_http_service_inflight_requests gauge
-nv_llm_http_service_inflight_requests{model="llama-3-70b"} 5
-
-# HELP nv_llm_http_service_request_duration_seconds Duration of LLM requests
-# TYPE nv_llm_http_service_request_duration_seconds histogram
-nv_llm_http_service_request_duration_seconds_bucket{model="llama-3-70b",le="1"} 100
-nv_llm_http_service_request_duration_seconds_bucket{model="llama-3-70b",le="2"} 300
-nv_llm_http_service_request_duration_seconds_bucket{model="llama-3-70b",le="4"} 800
-nv_llm_http_service_request_duration_seconds_bucket{model="llama-3-70b",le="+Inf"} 1246
-nv_llm_http_service_request_duration_seconds_sum{model="llama-3-70b"} 3456.78
-nv_llm_http_service_request_duration_seconds_count{model="llama-3-70b"} 1246
-```
-
----
-
-## 8. 监控集成
-
-### 8.1 Prometheus 配置
-
-```yaml
-# prometheus.yml
-scrape_configs:
-  - job_name: 'dynamo-http'
-    static_configs:
-      - targets: ['localhost:8080']
-    metrics_path: '/metrics'
-    scrape_interval: 15s
-```
-
-### 8.2 Grafana 面板
-
-推荐监控的指标：
-
-| 面板 | PromQL | 说明 |
-|------|--------|------|
-| QPS | `rate(requests_total[1m])` | 每秒请求数 |
-| 错误率 | `rate(requests_total{status="error"}[1m]) / rate(requests_total[1m])` | 错误比例 |
-| 在途请求 | `inflight_requests` | 当前处理中的请求 |
-| P99 延迟 | `histogram_quantile(0.99, rate(request_duration_seconds_bucket[5m]))` | 99 分位延迟 |
-
-### 8.3 告警规则
-
-```yaml
-# alerts.yml
-groups:
-  - name: dynamo-http
-    rules:
-      - alert: HighErrorRate
-        expr: rate(nv_llm_http_service_requests_total{status="error"}[5m]) > 0.1
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "High error rate on {{ $labels.model }}"
-
-      - alert: HighLatency
-        expr: histogram_quantile(0.99, rate(nv_llm_http_service_request_duration_seconds_bucket[5m])) > 30
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "High latency on {{ $labels.model }}"
-```
-
----
-
-## 参考文件
-
-- [lib/llm/src/http/service/error.rs](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/lib/llm/src/http/service/error.rs) - 错误类型定义
-- [lib/llm/src/http/service/metrics.rs](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/lib/llm/src/http/service/metrics.rs) - 指标实现
+[指标目录](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/docs/fern/pages/reference/observability/metrics-catalog.mdx)推荐使用 `dynamo_frontend_active_requests`。旧名 `dynamo_frontend_inflight_requests` 保留作兼容。短请求可能在两次抓取中间结束，单次抓取看不到上表的完整变化。若用户取消后设备活动仍持续，还要看[引擎是否真正处理了停止信号](/dynamo/02-runtime-layer/05-pipeline-architecture/)。

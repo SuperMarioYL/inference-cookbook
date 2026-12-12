@@ -1,18 +1,18 @@
 ---
 title: "前向调用链追踪"
+description: "从 FA2 的 2×1024×32×128 输入追到 CUDA 参数，用导入名分开 FA3 与 FA4 路线。"
 weight: 1
 ---
 
 以 FA2 `v2.8.3.post2` 的 NVIDIA CUDA 稠密前向为例。输入 `[2, 1024, 32, 128]` 表示两条等长序列，每个位置 32 个头，每头 128 维。调用者给出 `causal=True`，函数按这些条件分配输出并派发内核。[FA2 Python 入口](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/flash_attn/flash_attn_interface.py)
 
 ```mermaid
-flowchart LR
-    A["flash_attn_func"] --> B["FlashAttnFunc.apply"]
-    B --> C["_wrapped_flash_attn_forward"]
-    C --> D["flash_attn_gpu.fwd"]
-    D --> E["mha_fwd"]
-    E --> F["run_mha_fwd"]
-    F --> G["FA2 CUDA 前向内核"]
+flowchart TD
+    A["Python · flash_attn_func"] -->|"两条序列，每条 1024"| B["FlashAttnFunc.apply"]
+    B --> C["包装函数调用扩展 fwd"]
+    C --> D["C++ · mha_fwd"]
+    D -->|"头维 128，causal 开启"| P["Flash_fwd_params"]
+    P --> F["run_mha_fwd 选择 CUDA 内核"]
 ```
 
 | 边界 | 本例要追的状态 |
@@ -104,8 +104,6 @@ def _flash_attn_forward(q, k, v, dropout_p, softmax_scale, causal,
 **关键操作**：
 - `maybe_contiguous()`：确保张量最后一个维度连续（stride[-1] == 1）
 - `flash_attn_gpu` 是编译后的 C++ 扩展模块（`flash_attn_2_cuda`）
-
-
 
 ### 参数验证
 
@@ -200,26 +198,17 @@ FA3 的 `flash_attn_3.flash_attn_interface` 进入 Hopper 扩展。在这个目�
 
 从 FA3 的 Python 接口进入，`torch.ops.flash_attn_3` 的 CUDA 实现绑定在 `hopper/flash_api.cpp`。`run_mha_fwd` 为 dtype、head dimension 等运行时条件选择提前实例化的模板；随后 `hopper/flash_fwd_launch_template.h` 选择 tile、scheduler、mainloop 和 epilogue。下图仅示意可重叠的一次流水，实际 stage 与 warp 分工由实例化参数决定。[Hopper 启动模板](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/flash_fwd_launch_template.h)
 
+下面单独跟踪 FA3 的一项工作。假设该查询范围只需要两对 KV，图中按逻辑交接顺序展示，时间重叠另见[前向执行图](/flashattention/02-core-algorithm/03-forward-pass/)。
+
 {{< trace >}}
-title: "调度器和 warp group 交接一个 tile"
-actors: ["调度器", "搬运组", "计算组", "Epilogue"]
+title: "FA3 调度器和计算组交接一个 tile"
+actors: ["调度器", "搬运组", "计算组", "写回"]
 steps:
-  - from: 0
-    to: 1
-    label: "分配 Q 行块"
-    detail: "工作项含 batch、head 和 Q block，决定本次要写哪个 O 范围。"
-  - from: 1
-    to: 2
-    label: "交付一个 KV 块"
-    detail: "搬运组把需要的 K/V 数据送到可用 stage，并在就绪点通知计算方。"
-  - from: 2
-    to: 2
-    label: "累计结果"
-    detail: "矩阵乘与行统计共同更新当前输出；之后可继续消费新的 K/V 块。"
-  - from: 2
-    to: 3
-    label: "最后一块结束"
-    detail: "归一化参数就绪，epilogue 把当前行块的 O 和相应统计写回。"
+  - {from: 0, to: 1, label: "batch 0，头 0，Q0", detail: "指定查询区间和输出位置。"}
+  - {from: 1, to: 2, label: "交付 KV0", detail: "计算组等到数据可读后更新行状态。"}
+  - {from: 2, to: 1, label: "释放旧槽", detail: "上一块不再使用，搬运方可以复用对应地址。"}
+  - {from: 1, to: 2, label: "交付 KV1", detail: "累计第二块的贡献，共享同一组查询。"}
+  - {from: 2, to: 3, label: "完成 O0", detail: "归一化并写回对应输出范围。"}
 {{< /trace >}}
 
 [反向调用链](/flashattention/05-code-walkthrough/02-backward-call-trace/) · [数值验证与调试](/flashattention/05-code-walkthrough/03-debug-guide/)

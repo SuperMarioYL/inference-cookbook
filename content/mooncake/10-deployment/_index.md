@@ -6,4 +6,4 @@ description: >
   生产环境部署指南与配置参考
 ---
 
-先验证 Store 的控制面和单次读写，再切换实际设备、协议与共享池容量，最后接入推理引擎。Master RPC、传输元数据与数据端口各有用途。[部署步骤](./01-deployment-guide.md) · [配置归属](./02-configuration-reference.md)
+[部署实验](/mooncake/10-deployment/01-deployment-guide/)在同一 Linux 容器内验证了进程间 TCP。迁到两台机器前，先对照[配置归属](/mooncake/10-deployment/02-configuration-reference/)查注册地址、数据通路与贡献容量。跨机、设备直传和故障恢复各自需要目标环境的结果。

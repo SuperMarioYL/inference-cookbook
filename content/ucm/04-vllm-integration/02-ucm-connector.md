@@ -1,9 +1,16 @@
 ---
 title: "在 UCMConnector 中找到实际执行的路径"
+description: "先确认 UCMConnector 的布局分派，再从逻辑位置、设备块和偏移算出普通 KV 张量的槽号。"
 weight: 2
 ---
 
 vLLM 配置使用统一的 `UCMConnector`。进入构造函数后，代码根据引擎角色、模型或缓存组布局、配置的加载方式等，选择内部实现，后续回调再委派给它。想找一次外部命中为什么没有转换成实际传输，先从这层分派查起。[固定版本源码](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/integration/vllm/ucm_connector.py)
+
+## 当前模型走 Direct、LayerWise，还是混合布局
+
+`UCMConnector.__init__` 先处理轻量模式和部分专门用途的实现，然后结合 `kv_cache_config`、并行配置和 `use_layerwise` 分派。Full Attention 与窗口注意力组成的布局可进入 FAWA 实现，带线性注意力状态的模型可进入 HLA 或其逐层变体；常规路径才在 LayerWise 和 Direct 之间选择。排查某个模型时，先读取实际命中的分支，并用本次缓存组的张量形状跟踪加载。[布局分派源码](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/integration/vllm/ucm_connector.py)
+
+表面相同的逻辑块也可包含不同归属的数据。一个 rank 能代其他 rank 加载共享张量时，私有状态仍要加载到各自 rank。`test_load_task_options.py` 检查针对任务传入的分发选项和不带新参数的原后端签名；调用方可以为同一引擎的两次 load 指定不同的分发方式。[任务选项测试](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/test/test_load_task_options.py)
 
 ## 跟踪一个请求
 
@@ -27,30 +34,25 @@ rg -n 'class (UCMConnector|UCMDirectConnector|UCMLayerWiseConnector)|def (get_nu
 
 下面画的是一个常规按层分开的 K/V 布局。采用 MLA、混合注意力或其他布局时，需要读当前模型的实际张量描述。
 
-```mermaid
-graph TB
-    subgraph slot_layout["vLLM Slot 布局"]
-        subgraph layer0["Layer 0"]
-            L0_K["K Cache: [num_blocks, block_size, num_heads, head_dim]"]
-            L0_V["V Cache: [num_blocks, block_size, num_heads, head_dim]"]
-        end
+{{< stateboard >}}
+title: "同一个位置在各层怎样落到槽 2454"
+rows: ["定位步骤", "逻辑块", "物理块", "块内偏移", "槽号"]
+steps:
+  - title: "先除以块长"
+    detail: "位置从零开始。150 除以 128 得 1 余 22。"
+    cells: [["位置 150", "本层 K", "本层 V"], ["1", "·", "·"], ["·", "·", "·"], ["22", "·", "·"], ["·", "·", "·"]]
+    focus: [[1, 0], [3, 0]]
+  - title: "查询当前块表"
+    detail: "设备块表在逻辑下标 1 处记录物理块 19。这个值由本次分配决定。"
+    cells: [["位置 150", "本层 K", "本层 V"], ["1", "1", "1"], ["19", "19", "19"], ["22", "22", "22"], ["·", "·", "·"]]
+    focus: [[2, 1], [2, 2]]
+  - title: "同一槽，不同张量"
+    detail: "19 × 128 + 22 = 2454。常规分开的 K、V 各有自己的存储基址，槽号相同不表示二者地址相同。"
+    cells: [["位置 150", "本层 K", "本层 V"], ["1", "1", "1"], ["19", "19", "19"], ["22", "22", "22"], ["2454", "2454", "2454"]]
+    focus: [[4, 1], [4, 2]]
+{{< /stateboard >}}
 
-        subgraph layer1["Layer 1"]
-            L1_K["K Cache"]
-            L1_V["V Cache"]
-        end
-        subgraph layerN["Layer N"]
-            LN_K["K Cache"]
-            LN_V["V Cache"]
-        end
-    end
-```
-
-## 当前模型走 Direct、LayerWise，还是混合布局
-
-`UCMConnector.__init__` 先处理轻量模式和部分专门用途的实现，然后结合 `kv_cache_config`、并行配置和 `use_layerwise` 分派。Full Attention 与窗口注意力组成的布局可进入 FAWA 实现，带线性注意力状态的模型可进入 HLA 或其逐层变体；常规路径才在 LayerWise 和 Direct 之间选择。排查某个模型时，先读取实际命中的分支，并用本次缓存组的张量形状跟踪加载。[布局分派源码](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/integration/vllm/ucm_connector.py)
-
-表面相同的逻辑块也可包含不同归属的数据。一个 rank 能代其他 rank 加载共享张量时，私有状态仍要加载到各自 rank。`test_load_task_options.py` 检查针对任务传入的分发选项和不带新参数的原后端签名；调用方可以为同一引擎的两次 load 指定不同的分发方式。[任务选项测试](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/test/test_load_task_options.py)
+槽号用来找到张量中的元素范围。要换成字节地址，还要看实际 dtype、维度与 stride。下一次调度若改分到块 8，同一逻辑位置就对应 `8 × 128 + 22 = 1046`，外部存储键无需因此改变。
 
 ## 哈希与缓存隔离
 

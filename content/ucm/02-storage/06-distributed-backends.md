@@ -1,5 +1,6 @@
 ---
 title: "多实例怎样访问共享 KV 存储"
+description: "用两个实例和同名挂载点判断共享是否成立，再用 B 侧实际读取量验证跨实例复用。"
 weight: 6
 ---
 
@@ -13,6 +14,22 @@ weight: 6
 |独立 NFS Store|NFS 挂载、域及后端配置|[Python 入口](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/store/nfsstore/nfsstore_connector.py)|
 
 ## 做一次跨实例读取
+
+{{< stateboard >}}
+title: "两个容器都写着 /cache，B 能读到 A 吗"
+rows: ["挂载方式", "A 写入", "B 查询"]
+steps:
+  - title: "相同路径，不同目录"
+    detail: "两个实例使用各自机器的本地目录。A 的文件只在 A 的文件系统上。"
+    cells: [["独立目录", "共享挂载"], ["目录甲有 X", "·"], ["目录乙无 X", "·"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "同一共享目录"
+    detail: "两边都映射到同一存储命名空间。假设键一致、写入已可见且具备读取权限，B 才能读到 X。"
+    cells: [["独立目录", "共享挂载"], ["目录甲有 X", "共享区有 X"], ["目录乙无 X", "可读 X"]]
+    focus: [[1, 1], [2, 1]]
+{{< /stateboard >}}
+
+即便两个容器里的路径都叫 `/cache`，第一种情形中的两份本地目录也可能毫无关系。先在 B 的实际运行环境中确认挂载来源和权限，再比较两次请求的块键。
 
 在实例 A 上运行长前缀，等保存完成；让实例 B 在自己的设备缓存还没有该前缀时执行相同 token 前缀。先核对 B 侧外部命中，再看实际加载字节，最后比较答案。只在 A 上重复请求，容易测到本地显存的收益。
 

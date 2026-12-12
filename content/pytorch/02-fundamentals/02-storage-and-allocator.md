@@ -1,8 +1,10 @@
 ---
 title: "Storage 和内存分配"
+description: "从一块 48 字节的 CPU 数据区跟踪切片、克隆和内部写时复制。"
 weight: 2
 ---
 
+一个 3×4 的 float32 张量有 12 个数，逻辑上需要 48 字节。把第二行单独切出来，再复制这一行，谁还和原张量共用内存？先看原存储的持有关系，最后用指针验证。
 
 > 核心源码位置:
 > - `c10/core/Storage.h`
@@ -28,64 +30,14 @@ PyTorch 的内存管理体系层次清晰：
 ## 2. Storage 与 StorageImpl 层级关系
 
 ```mermaid
-flowchart TB
-    subgraph storage_wrapper["Storage - 轻量包装层"]
-        S["Storage
-c10/core/Storage.h"]
-        S_PTR["storage_impl_ : 引用计数指针（StorageImpl）"]
-        S --> S_PTR
-    end
-
-    subgraph storage_impl_layer["StorageImpl - 核心实现层"]
-        SI["StorageImpl : intrusive_ptr_target
-c10/core/StorageImpl.h"]
-        SI_DP["data_ptr_ : DataPtr"]
-        SI_SB["size_bytes_ : SymInt"]
-        SI_AL["allocator_ : Allocator*"]
-        SI_RS["resizable_ : bool"]
-        SI_PS["pyobj_slot_ : PyObjectSlot"]
-        SI --> SI_DP
-        SI --> SI_SB
-        SI --> SI_AL
-        SI --> SI_RS
-        SI --> SI_PS
-    end
-
-    subgraph dataptr_layer["DataPtr - 智能指针层"]
-        DP["DataPtr
-c10/core/Allocator.h"]
-        DP_PTR["ptr_ : UniqueVoidPtr"]
-        DP_DEV["device_ : Device"]
-        DP --> DP_PTR
-        DP --> DP_DEV
-    end
-
-    subgraph allocator_layer["Allocator - 分配器层"]
-        AL["Allocator (抽象接口)"]
-        CPU_AL["CPUAllocator"]
-        CUDA_AL["CUDACachingAllocator"]
-        OTHER_AL["其他设备分配器..."]
-        AL --> CPU_AL
-        AL --> CUDA_AL
-        AL --> OTHER_AL
-    end
-
-    subgraph raw_memory["物理内存"]
-        MEM["原始内存块 (void*)"]
-    end
-
-    S_PTR -->|"intrusive_ptr"| SI
-    SI_DP -->|"封装"| DP
-    SI_AL -->|"引用"| AL
-    DP_PTR -->|"ptr_.get()"| MEM
-    CPU_AL -.->|"allocate(n)"| MEM
-    CUDA_AL -.->|"allocate(n)"| MEM
-
-    style storage_wrapper fill:#E3F2FD,stroke:#1565C0,stroke-width:2px
-    style storage_impl_layer fill:#E8F5E9,stroke:#2E7D32,stroke-width:2px
-    style dataptr_layer fill:#FFF3E0,stroke:#E65100,stroke-width:2px
-    style allocator_layer fill:#F3E5F5,stroke:#6A1B9A,stroke-width:2px
-    style raw_memory fill:#FFEBEE,stroke:#C62828,stroke-width:2px
+flowchart TD
+    T["张量 t"] --> A["Storage 引用"]
+    V["普通视图 v"] --> B["Storage 引用"]
+    A --> I["同一 StorageImpl"]
+    B --> I
+    I --> D["DataPtr · 指针与释放操作"]
+    D --> M["数据区"]
+    C["分配器"] -->|"分配时提供"| D
 ```
 
 ---
@@ -423,33 +375,16 @@ C10_API Allocator* GetAllocator(const DeviceType& t);
 
 下面的时序图展示了创建一个 CPU Tensor 时的内存分配完整流程：
 
-```mermaid
-sequenceDiagram
-    participant User as Python 用户
-    participant Tensor as torch.Tensor
-    participant TI as TensorImpl
-    participant ST as Storage
-    participant SI as StorageImpl
-    participant AL as CPUAllocator
-    participant MEM as 系统内存
-
-    User->>Tensor: torch.randn(3, 4)
-    Tensor->>AL: GetAllocator(CPU)
-    AL-->>Tensor: CPUAllocator*
-
-    Tensor->>SI: new StorageImpl(size=48bytes, allocator)
-    SI->>AL: allocate(48)
-    AL->>MEM: 申请对齐的 48 字节
-    MEM-->>AL: void* ptr
-    AL-->>SI: DataPtr(ptr, CPU)
-    SI-->>ST: 引用计数指针（StorageImpl）
-
-    Tensor->>TI: new TensorImpl(storage, key_set, dtype)
-    Note over TI: 设置 sizes=[3,4]<br/>strides=[4,1]<br/>storage_offset=0<br/>numel=12
-
-    TI-->>Tensor: 引用计数指针（TensorImpl）
-    Tensor-->>User: tensor([...])
-```
+{{< trace >}}
+title: "创建 3×4 个 float32 元素"
+actors: ["调用者", "工厂算子", "分配器", "填充内核"]
+steps:
+  - {from: 0, to: 1, label: "randn(3, 4)", detail: "工厂先创建指定形状的空张量。"}
+  - {from: 1, to: 2, label: "申请 48 B", detail: "12 个元素各占 4 字节，物理分配可有对齐开销。"}
+  - {from: 2, to: 1, label: "交付 DataPtr", detail: "StorageImpl 持有数据区，张量的连续步幅为 [4,1]。"}
+  - {from: 1, to: 3, label: "normal_ 写入", detail: "在这段存储中写入随机样本。"}
+  - {from: 1, to: 0, label: "返回张量", detail: "随机填充完成后，调用者可以读取数据。"}
+{{< /trace >}}
 
 计算过程：3 x 4 个 float32 元素 = 12 x 4 字节 = 48 字节。CPU 分配器通常会按 64 字节对齐分配。
 
@@ -495,7 +430,7 @@ CoW 的核心思想是"延迟复制" -- 只有在真正需要修改数据时才�
 下例关注已采用 CoW 的内部存储。普通张量切片的共享写入见[视图示例](/pytorch/01-introduction/01-tensor-basics-tutorial/)。
 
 {{< stateboard >}}
-title: "写时复制怎样拆开共享数据"
+title: "内部 CoW 路径如何分开共享数据"
 rows: ["对象", "底层块", "首值"]
 steps:
   - title: "已有数据"
@@ -580,46 +515,28 @@ c10::intrusive_ptr<c10::StorageImpl> make_storage_impl(
 
 ## 10. 完整的内存管理示例
 
-下面通过一个具体场景来串联所有组件：
+普通切片的写入会直接反映在原数据上。用同一次分配比较三条路径。
 
 ```python
 import torch
 
-# 1. 创建 Tensor -- 触发分配
-t = torch.randn(1000, 1000)  # 1M floats = 4MB
-
-# 2. 创建 View -- 共享 Storage，无新分配
-v = t[100:200, :]  # view: offset=100*1000, shape=(100, 1000)
-
-# 3. clone 操作 -- 分配新 Storage，复制数据
-c = t.clone()
-
-# 验证
-print(t.storage().data_ptr() == v.storage().data_ptr())  # True  -- 共享
-print(t.storage().data_ptr() == c.storage().data_ptr())  # False -- 独立
+t = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+v = t[1:2, :]
+c = v.clone()
+assert v.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
+assert v.data_ptr() == t.data_ptr() + 16
+assert c.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()
+v[0, 0] = 99
+assert t[1, 0].item() == 99 and c[0, 0].item() == 4
 ```
 
-对应的 C++ 层面发生了以下事情：
+| 对象 | 数据区 | 首元素偏移 | 新增逻辑数据量 |
+| --- | --- | --- | --- |
+| t | 甲 | 0 | 48 字节 |
+| v | 甲 | 4 个元素 | 0 |
+| c | 乙 | 0 | 16 字节 |
 
-```
-步骤 1 - torch.randn(1000, 1000):
-  CPUAllocator::allocate(4,000,000)
-    -> posix_memalign(&ptr, 64, 4000000)
-    -> DataPtr(ptr, ptr, &free, CPU)
-  StorageImpl(data_ptr, 4000000, CPUAllocator, resizable=false)
-  Storage(intrusive_ptr<StorageImpl>)
-  TensorImpl(storage, sizes=[1000,1000], strides=[1000,1], offset=0)
-
-步骤 2 - t[100:200, :]:
-  new TensorImpl(same_storage, sizes=[100,1000], strides=[1000,1], offset=100000)
-  // Storage 引用计数 +1，无内存分配
-
-步骤 3 - t.clone():
-  CPUAllocator::allocate(4,000,000)  // 新分配
-  memcpy(new_ptr, old_ptr, 4000000)  // 复制数据
-  new StorageImpl(new_data_ptr, 4000000, CPUAllocator, ...)
-  new TensorImpl(new_storage, sizes=[1000,1000], strides=[1000,1], offset=0)
-```
+内部写时复制的例子有独立的存储元数据与延迟复制机制，不能直接套在这里的普通视图上。参见 [StorageImpl.h](https://github.com/pytorch/pytorch/blob/v2.15.0/c10/core/StorageImpl.h) 和 [CUDA 内存管理](/pytorch/05-advanced-topics/11-cuda-memory-tutorial/)。
 
 ---
 

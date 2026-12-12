@@ -1,5 +1,6 @@
 ---
 title: "计算图构建"
+description: "沿二维矩阵乘加偏置的反向边找到三个叶张量，区分 grad_fn 与梯度累加器。"
 weight: 5
 ---
 
@@ -20,39 +21,15 @@ PyTorch 的自动微分系统的核心是一个**有向无环图 (Directed Acycl
 以 `loss = (x @ w + b).sum()` 为例：
 
 ```mermaid
-graph TB
-    subgraph dag["计算图 DAG - loss = (x @ w + b).sum()"]
-        GraphRoot["GraphRoot\n(根节点, 接收初始 grad_output=1)"]
-        SumBack["SumBackward0\n(sum 的反向)"]
-        AddBack["AddBackward0\n(add 的反向)"]
-        MmBack["MmBackward0\n(matmul 的反向)"]
-        AccX["AccumulateGrad\n(x 的梯度累加器)"]
-        AccW["AccumulateGrad\n(w 的梯度累加器)"]
-        AccB["AccumulateGrad\n(b 的梯度累加器)"]
-
-        GraphRoot -->|"Edge(SumBack, 0)"| SumBack
-        SumBack -->|"Edge(AddBack, 0)"| AddBack
-        AddBack -->|"Edge(MmBack, 0)"| MmBack
-        AddBack -->|"Edge(AccB, 0)"| AccB
-        MmBack -->|"Edge(AccX, 0)"| AccX
-        MmBack -->|"Edge(AccW, 0)"| AccW
-    end
-
-    style GraphRoot fill:#ffcdd2,stroke:#e53935
-    style SumBack fill:#fff9c4,stroke:#f9a825
-    style AddBack fill:#fff9c4,stroke:#f9a825
-    style MmBack fill:#fff9c4,stroke:#f9a825
-    style AccX fill:#c8e6c9,stroke:#43a047
-    style AccW fill:#c8e6c9,stroke:#43a047
-    style AccB fill:#c8e6c9,stroke:#43a047
+flowchart TD
+    S["loss.grad_fn · SumBackward"] --> A["AddBackward"]
+    A --> B["累加 b 的梯度"]
+    A --> M["MmBackward"]
+    M --> X["累加 x 的梯度"]
+    M --> W["累加 w 的梯度"]
 ```
 
-图中的关键特征：
-
-- **GraphRoot** 是人工构建的根节点，负责向图中注入初始梯度
-- **黄色节点** 是中间运算的反向函数，每一个对应前向传播中的一个操作
-- **绿色节点** 是 `AccumulateGrad`，位于叶子张量处，负责将计算出的梯度累加到张量的 `.grad` 属性
-- 每条边携带目标节点的指针和输入编号 `input_nr`
+从 Python 可见的 `loss.grad_fn` 开始读图，输出端的种子梯度由调用反向时提供。引擎内部可能另设 GraphRoot 调度任务。每条边记录目标节点和输入槽编号。
 
 ## 3. Node - 计算图的节点
 
@@ -231,47 +208,10 @@ struct Edge {
 ### 4.2 Node 与 Edge 的类关系
 
 ```mermaid
-classDiagram
-    class Node {
-        +uint64_t sequence_nr_
-        +edge_list next_edges_
-        +SmallVector~InputMetadata~ input_metadata_
-        +uint64_t topological_nr_
-        +apply(variable_list inputs) variable_list
-        +next_edges() edge_list
-        +num_inputs() uint32_t
-        +num_outputs() uint32_t
-        +add_next_edge(Edge edge)
-        +sequence_nr() uint64_t
-    }
-
-    class Edge {
-        +shared_ptr~Node~ function
-        +uint32_t input_nr
-        +is_valid() bool
-    }
-
-    class AccumulateGrad {
-        +Variable variable_
-        +apply(variable_list inputs) variable_list
-    }
-
-    class GraphRoot {
-        +variable_list outputs_
-        +apply(variable_list inputs) variable_list
-    }
-
-    class MulBackward0 {
-        +SavedVariable self_
-        +SavedVariable other_
-        +apply(variable_list inputs) variable_list
-    }
-
-    Node "1" *-- "0..*" Edge : next_edges_
-    Edge "1" --> "0..1" Node : function
-    AccumulateGrad --|> Node
-    GraphRoot --|> Node
-    MulBackward0 --|> Node
+flowchart TD
+    N["当前节点 · AddBackward"] --> E["next_edges 中的一条边"]
+    E --> F["function · MmBackward"]
+    E --> I["input_nr · 目标的第 0 个输入槽"]
 ```
 
 ## 5. grad_fn 链 - 从输出追溯到输入
@@ -279,45 +219,35 @@ classDiagram
 每个非叶子张量都有一个 `grad_fn` 属性，指向创建它的反向函数节点。通过 `grad_fn` 和 `next_edges()`（在 Python 中暴露为 `next_functions`）可以遍历整个计算图。
 
 ```python
-x = torch.tensor([1.0, 2.0], requires_grad=True)
-w = torch.tensor([3.0, 4.0], requires_grad=True)
-b = torch.tensor([0.1, 0.2], requires_grad=True)
-
-y = x * w          # MulBackward0
-z = y + b          # AddBackward0
-loss = z.sum()     # SumBackward0
-
-# 遍历 grad_fn 链
-print(loss.grad_fn)  # <SumBackward0>
-print(loss.grad_fn.next_functions)
-# ((AddBackward0, 0),)
-
-add_back = loss.grad_fn.next_functions[0][0]
-print(add_back.next_functions)
-# ((MulBackward0, 0), (AccumulateGrad, 0))
-
-mul_back = add_back.next_functions[0][0]
-print(mul_back.next_functions)
-# ((AccumulateGrad, 0), (AccumulateGrad, 0))
+import torch
+x = torch.tensor([[1., 2.]], requires_grad=True)
+w = torch.tensor([[3.], [4.]], requires_grad=True)
+b = torch.tensor([1.], requires_grad=True)
+loss = (x @ w + b).sum()
+add = loss.grad_fn.next_functions[0][0]
+mm = add.next_functions[0][0]
+print(type(add).__name__, type(mm).__name__)
+print([type(fn).__name__ for fn, slot in mm.next_functions])
+loss.backward()
+print(x.grad.tolist(), w.grad.tolist(), b.grad.tolist())
+# [[3.0, 4.0]] [[1.0], [2.0]] [1.0]
 ```
-
-从 loss 的求和反向节点开始，每次读取 `next_functions` 跟到上一层运算。
 
 {{< stateboard >}}
 title: "从 loss 的反向边追到三个叶子"
-rows: ["当前节点", "通向左分支", "通向右分支"]
+rows: ["当前节点", "第一条边", "第二条边"]
 steps:
-  - title: "找到损失的 grad_fn"
-    detail: "对损失 sum(x*w+b) 读取 grad_fn，从求和节点追到加法。"
+  - title: "读求和节点"
+    detail: "标量损失 12 来自矩阵乘结果 11 和偏置 1。"
     cells: [["SumBackward"], ["AddBackward"], ["·"]]
     focus: [[1, 0]]
-  - title: "展开加法边"
-    detail: "加法的两个输入分别来自乘法结果和叶张量 b。"
-    cells: [["AddBackward"], ["MulBackward"], ["累加 b"]]
+  - title: "展开加法"
+    detail: "一边指向矩阵乘，另一边通向 b 的梯度累加器。"
+    cells: [["AddBackward"], ["MmBackward"], ["累加 b"]]
     focus: [[1, 0], [2, 0]]
-  - title: "展开乘法边"
-    detail: "乘法指向 x、w 对应的 AccumulateGrad，反向按局部导数回传。"
-    cells: [["MulBackward"], ["累加 x"], ["累加 w"]]
+  - title: "展开矩阵乘"
+    detail: "x 和 w 均要求梯度，两条边各有累加器。"
+    cells: [["MmBackward"], ["累加 x"], ["累加 w"]]
     focus: [[1, 0], [2, 0]]
 {{< /stateboard >}}
 
@@ -473,3 +403,5 @@ PyTorch Autograd 计算图的核心设计：
 | `VariableVersion` | `c10/core/TensorImpl.h` | 原地操作版本检测 |
 
 计算图是 Autograd 系统的骨架。理解了 Node 和 Edge 的结构后，下一步就是深入 Autograd 引擎 (Engine)，了解它如何调度和执行这些节点来完成反向传播。
+
+在 [engine.cpp](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/engine.cpp) 查依赖计算，对照[多分支累加](/pytorch/02-fundamentals/06-engine-execution/)。

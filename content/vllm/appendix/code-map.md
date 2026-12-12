@@ -1,23 +1,20 @@
 ---
 title: "vLLM 0.33.0 源码索引"
 weight: 2
+description: "定位 0.33.0 的请求入口、单轮调度、缓存、设备执行与反分词断点。"
 ---
 
-按“一次在线请求走到哪里”读源码。先确定组件职责，再看具体后端；同一个 `Executor` 接口可以选择不同的 worker 进程组织方式。
+下面先从现象定位断点，再按模块查同一版本的相邻文件。第一次调试一条在线请求，记录进程、请求 ID 和轮次，避免把另一条请求的日志接到当前轨迹上。
 
-| 追踪问题 | 固定版本入口 |
-|---|---|
-| 谁接收 HTTP 请求 | [api_server.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/entrypoints/openai/api_server.py) |
-| 谁创建异步引擎 | [async_llm.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/async_llm.py) |
-| 前端如何访问 core | [core_client.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/core_client.py) |
-| 谁组织一轮执行 | [core.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/core.py) |
-| 谁决定本轮 token | [scheduler.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/core/sched/scheduler.py) |
-| 在哪里核对本地缓存命中 | [kv_cache_manager.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/core/kv_cache_manager.py) |
-| 谁决定物理块可否重用 | [block_pool.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/core/block_pool.py) |
-| 模型执行如何跨进程分发 | [abstract.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/executor/abstract.py) |
-| CUDA worker 如何选择并驱动 runner | [gpu_worker.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu_worker.py) |
-| 设备 attention 实现如何选择 | [selector.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/attention/selector.py) |
-| 如何收集增量输出 | [output_processor.py](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/output_processor.py) |
+| 想确认的事 | 固定版本断点 | 记录的值 |
+|---|---|---|
+| 哪条输入已投递 | [AsyncLLM.add_request](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/async_llm.py#L397) | 请求 ID、输入形式及采样参数 |
+| 谁决定开始下一轮 | [EngineCore.step](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/core.py#L667-L697) | 调度结果、是否另调采样 |
+| 命中了多少本地 KV | [get_computed_blocks](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/core/kv_cache_manager.py#L266-L328) | 块组、命中数、共享边界 |
+| 哪个块重新受保护 | [BlockPool.touch](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/core/block_pool.py#L792-L809) | 块号、入队状态、引用计数 |
+| 请求是否恢复 | [Scheduler](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/core/sched/scheduler.py#L1557-L1573) | 之前的状态、恢复列表、本轮位置数 |
+| 设备用了哪个 runner | [_make_model_runner](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu_worker.py#L570-L586) | 实际类型和所在模块 |
+| 为什么没有文本增量 | [OutputProcessor](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/output_processor.py#L818-L833) | 新 ID、停止字符串和已发文本 |
 
 源码中的 V1 指引擎架构。发行版本、GPU 模型执行器版本和 attention backend 是不同维度，定位问题时应一并记录启动日志和运行配置。
 

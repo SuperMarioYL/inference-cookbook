@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 250" role="img" aria-labelledby="torch-float-bits-title">
+  <title id="torch-float-bits-title">三个格式，每一格代表一位</title>
+  <desc>每行从符号位开始，接指数位和显式尾数位。</desc>
+  <text x="15" y="29" class="diagram-title" text-anchor="start">三个格式，每一格代表一位</text>
+  <text x="12" y="72" class="number" text-anchor="start">FP32</text>
+  <rect x="69" y="54" width="10" height="23" rx="4" class="fresh"/>
+  <rect x="80" y="54" width="10" height="23" rx="4" class="stored"/>
+  <rect x="91" y="54" width="10" height="23" rx="4" class="stored"/>
+  <rect x="102" y="54" width="10" height="23" rx="4" class="stored"/>
+  <rect x="113" y="54" width="10" height="23" rx="4" class="stored"/>
+  <rect x="124" y="54" width="10" height="23" rx="4" class="stored"/>
+  <rect x="135" y="54" width="10" height="23" rx="4" class="stored"/>
+  <rect x="146" y="54" width="10" height="23" rx="4" class="stored"/>
+  <rect x="157" y="54" width="10" height="23" rx="4" class="stored"/>
+  <rect x="168" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="179" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="190" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="201" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="212" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="223" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="234" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="245" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="256" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="267" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="278" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="289" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="300" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="311" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="322" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="333" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="344" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="355" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="366" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="377" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="388" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="399" y="54" width="10" height="23" rx="4" class="idle"/>
+  <rect x="410" y="54" width="10" height="23" rx="4" class="idle"/>
+  <text x="69" y="96" class="note" text-anchor="start">符号 1 · 指数 8 · 显式尾数 23</text>
+  <text x="12" y="125" class="number" text-anchor="start">FP16</text>
+  <rect x="69" y="107" width="10" height="23" rx="4" class="fresh"/>
+  <rect x="80" y="107" width="10" height="23" rx="4" class="stored"/>
+  <rect x="91" y="107" width="10" height="23" rx="4" class="stored"/>
+  <rect x="102" y="107" width="10" height="23" rx="4" class="stored"/>
+  <rect x="113" y="107" width="10" height="23" rx="4" class="stored"/>
+  <rect x="124" y="107" width="10" height="23" rx="4" class="stored"/>
+  <rect x="135" y="107" width="10" height="23" rx="4" class="idle"/>
+  <rect x="146" y="107" width="10" height="23" rx="4" class="idle"/>
+  <rect x="157" y="107" width="10" height="23" rx="4" class="idle"/>
+  <rect x="168" y="107" width="10" height="23" rx="4" class="idle"/>
+  <rect x="179" y="107" width="10" height="23" rx="4" class="idle"/>
+  <rect x="190" y="107" width="10" height="23" rx="4" class="idle"/>
+  <rect x="201" y="107" width="10" height="23" rx="4" class="idle"/>
+  <rect x="212" y="107" width="10" height="23" rx="4" class="idle"/>
+  <rect x="223" y="107" width="10" height="23" rx="4" class="idle"/>
+  <rect x="234" y="107" width="10" height="23" rx="4" class="idle"/>
+  <text x="69" y="149" class="note" text-anchor="start">符号 1 · 指数 5 · 显式尾数 10</text>
+  <text x="12" y="178" class="number" text-anchor="start">BF16</text>
+  <rect x="69" y="160" width="10" height="23" rx="4" class="fresh"/>
+  <rect x="80" y="160" width="10" height="23" rx="4" class="stored"/>
+  <rect x="91" y="160" width="10" height="23" rx="4" class="stored"/>
+  <rect x="102" y="160" width="10" height="23" rx="4" class="stored"/>
+  <rect x="113" y="160" width="10" height="23" rx="4" class="stored"/>
+  <rect x="124" y="160" width="10" height="23" rx="4" class="stored"/>
+  <rect x="135" y="160" width="10" height="23" rx="4" class="stored"/>
+  <rect x="146" y="160" width="10" height="23" rx="4" class="stored"/>
+  <rect x="157" y="160" width="10" height="23" rx="4" class="stored"/>
+  <rect x="168" y="160" width="10" height="23" rx="4" class="idle"/>
+  <rect x="179" y="160" width="10" height="23" rx="4" class="idle"/>
+  <rect x="190" y="160" width="10" height="23" rx="4" class="idle"/>
+  <rect x="201" y="160" width="10" height="23" rx="4" class="idle"/>
+  <rect x="212" y="160" width="10" height="23" rx="4" class="idle"/>
+  <rect x="223" y="160" width="10" height="23" rx="4" class="idle"/>
+  <rect x="234" y="160" width="10" height="23" rx="4" class="idle"/>
+  <text x="69" y="202" class="note" text-anchor="start">符号 1 · 指数 8 · 显式尾数 7</text>
+  <g data-frame="0">
+    <title>看指数</title>
+    <desc>FP32 和 BF16 有 8 位指数，FP16 有 5 位。</desc>
+    <path class="edge" d="M80 45v-6h88v6"/>
+    <text x="216" y="231" class="number" text-anchor="middle">指数位数影响可覆盖的数量级</text>
+  </g>
+  <g data-frame="1" display="none">
+    <title>看尾数</title>
+    <desc>FP16 有 10 位显式尾数，BF16 只有 7 位。</desc>
+    <path class="edge" d="M135 133v5h110v-5"/>
+    <text x="216" y="231" class="number" text-anchor="middle">同为 16 位，精度和范围有取舍</text>
+  </g>
+</svg>

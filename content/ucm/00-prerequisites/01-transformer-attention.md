@@ -1,212 +1,11 @@
 ---
 title: "Transformer 与注意力机制基础"
+description: "从三个位置的加权求和讲清因果掩码、首个输出与每一层需要保留的历史键值。"
 weight: 1
 ---
 
+模型读到“甲、乙、丙”时，怎样决定下一个位置填什么？先看生成的时刻，再放大一个注意力头。这里的每个字都代表一个输入单位（token），并不要求实际分词器按字切分。
 
-> **前置要求**: 线性代数基础、神经网络基本概念
-
----
-
-## 概述
-
-每生成一个新 token，注意力层用它的 Q 读取历史 K、V。UCM 关心的是这些历史状态存在哪里、需要多少字节，以及何时要从外部读回。
-
----
-
-## 1. 为什么需要注意力机制
-
-### 1.1 序列建模的挑战
-
-传统的 RNN/LSTM 在处理长序列时面临两个核心问题：
-
-```mermaid
-graph LR
-    subgraph rnn["RNN 的问题"]
-        A["Token 1"] --> B["Token 2"]
-        B --> C["Token 3"]
-        C --> D["..."]
-        D --> E["Token n"]
-    end
-    subgraph issue["主要问题"]
-        I1["1. 顺序计算 - 无法并行"]
-        I2["2. 长程依赖 - 梯度消失"]
-    end
-
-    rnn --> issue
-```
-- **顺序依赖**: RNN 必须按顺序处理 token，无法并行化
-- **长程依赖**: 信息在长序列中逐渐衰减，难以捕捉远距离关系
-
-### 1.2 注意力的核心思想
-
-注意力机制允许模型直接关注输入序列的任意位置，而不需要通过中间状态传递信息：
-
-```mermaid
-graph TB
-    subgraph attention["注意力机制"]
-        Q["Query - 我要查什么"]
-        K["Key - 有什么可以查"]
-        V["Value - 查到的内容"]
-        Q --> |"匹配"| K
-        K --> |"加权"| V
-        V --> O["Output"]
-    end
-```
-**类比理解**:
-- **Query (Q)**: 你想要查找的问题
-- **Key (K)**: 数据库中的索引
-- **Value (V)**: 索引对应的实际内容
-
----
-
-## 2. 自注意力机制（Self-Attention）
-
-### 2.1 数学定义
-
-给定输入序列 $X \in \mathbb{R}^{n \times d}$（n 个 token，每个 d 维），自注意力计算如下：
-
-$$
-\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)V
-$$
-
-其中：
-- $Q = XW_Q$ （Query 矩阵）
-- $K = XW_K$ （Key 矩阵）
-- $V = XW_V$ （Value 矩阵）
-- $d_k$ 是 Key 的维度，用于缩放
-
-### 2.2 计算步骤详解
-
-```mermaid
-flowchart TB
-    subgraph step1["Step 1 - 线性变换"]
-        X["输入 X<br/>(n x d)"]
-        X --> |"W_Q"| Q["Q (n x d_k)"]
-        X --> |"W_K"| K["K (n x d_k)"]
-        X --> |"W_V"| V["V (n x d_v)"]
-    end
-    subgraph step2["Step 2 - 计算注意力分数"]
-        Q --> QK["Q x K^T<br/>(n x n)"]
-        K --> QK
-        QK --> |"除以 sqrt(d_k)"| Scaled["缩放后的分数"]
-        Scaled --> |"Softmax"| Weights["注意力权重<br/>(n x n)"]
-    end
-
-    subgraph step3["Step 3 - 加权求和"]
-        Weights --> |"乘以 V"| Output["输出<br/>(n x d_v)"]
-        V --> Output
-    end
-```
-
-**步骤说明**:
-
-1. **线性变换**: 将输入通过三个不同的权重矩阵，得到 Q、K、V
-2. **计算相似度**: $QK^T$ 计算每对 token 之间的相似度
-3. **缩放**: 除以 $\sqrt{d_k}$ 防止点积值过大导致梯度消失
-4. **归一化**: Softmax 将分数转换为概率分布
-5. **加权求和**: 用注意力权重对 V 进行加权求和
-
-### 2.3 计算复杂度分析
-
-| 操作 | 复杂度 | 说明 |
-|------|--------|------|
-| $QK^T$ | $O(n^2 \cdot d_k)$ | 两个 (n x d_k) 矩阵相乘 |
-| Softmax | $O(n^2)$ | 对 n x n 矩阵操作 |
-| 乘以 V | $O(n^2 \cdot d_v)$ | (n x n) 乘以 (n x d_v) |
-| **总计** | $O(n^2 \cdot d)$ | **随序列长度平方增长** |
-**关键洞察**: 自注意力的计算复杂度是 $O(n^2)$，这意味着：
-- 序列长度翻倍，计算量变为 4 倍
-- 长序列场景下成为瓶颈
----
-## 3. 多头注意力（Multi-Head Attention）
-
-### 3.1 为什么需要多头
-
-单个注意力头只能学习一种关注模式。多头注意力允许模型在不同的表示子空间中学习不同的关注模式：
-
-```mermaid
-graph TB
-    subgraph input["输入"]
-        X["X (n x d)"]
-    end
-
-    subgraph heads["多个注意力头"]
-        X --> H1["Head 1"]
-        X --> H2["Head 2"]
-        X --> H3["Head 3"]
-        X --> Hn["Head h"]
-    end
-
-    subgraph outputs["各头输出"]
-        H1 --> O1["O1 (n x d_v)"]
-        H2 --> O2["O2 (n x d_v)"]
-        H3 --> O3["O3 (n x d_v)"]
-        Hn --> On["Oh (n x d_v)"]
-    end
-
-    subgraph concat["拼接并投影"]
-        O1 --> Concat["Concat"]
-        O2 --> Concat
-        O3 --> Concat
-        On --> Concat
-        Concat --> |"W_O"| Final["输出 (n x d)"]
-    end
-```
-
-### 3.2 数学定义
-
-$$
-\text{MultiHead}(Q, K, V) = \text{Concat}(\text{head}_1, ..., \text{head}_h)W^O
-$$
-
-其中：
-$$
-\text{head}_i = \text{Attention}(QW_i^Q, KW_i^K, VW_i^V)
-$$
-
-### 3.3 维度分配
-
-对于 h 个头，每个头的维度是：
-- $d_k = d_{model} / h$
-- $d_v = d_{model} / h$
-
-这样总计算量与单头相同，但模型可以学习多种注意力模式。
-
----
-## 4. Transformer 解码器架构
-UCM 主要优化的是**解码器**（Decoder）部分，用于自回归生成。
-### 4.1 解码器结构
-```mermaid
-graph TB
-    subgraph decoder["Transformer 解码器层"]
-        Input["输入 Embedding"] --> MaskedAttn["Masked Self-Attention"]
-        MaskedAttn --> Add1["Add & Norm"]
-        Add1 --> FFN["Feed Forward Network"]
-        FFN --> Add2["Add & Norm"]
-        Add2 --> Output["输出"]
-    end
-    subgraph mask["Causal Mask 作用"]
-        M1["Token 1 只能看到 Token 1"]
-        M2["Token 2 只能看到 Token 1, 2"]
-        M3["Token 3 只能看到 Token 1, 2, 3"]
-        Mn["Token n 只能看到 Token 1...n"]
-    end
-```
-### 4.2 因果掩码（Causal Mask）
-在解码过程中，每个 token 只能关注它之前的 token（包括自己），不能"看到未来"：
-```
-注意力掩码矩阵（4x4 示例）：
-     T1  T2  T3  T4
-T1 [  1   0   0   0 ]
-T2 [  1   1   0   0 ]
-T3 [  1   1   1   0 ]
-T4 [  1   1   1   1 ]
-1 = 可以关注
-0 = 被掩盖（置为 -inf）
-```
-这确保了模型在生成第 i 个 token 时，只使用前 i-1 个 token 的信息。
-### 4.3 自回归生成过程
 {{< stateboard >}}
 title: "模型怎样逐个生成新词"
 rows: ["输入序列", "当前操作", "已存位置"]
@@ -233,45 +32,61 @@ steps:
       - ["甲", "乙", "丙", "丁"]
     focus: [[1, 3], [2, 3]]
 {{< /stateboard >}}
----
-## 5. 注意力的稀疏性
 
-### 5.1 观察到的稀疏模式
+第一次前向叫预填充（prefill）。模型把提示的最后一个位置映射成整个词表的分数，采样得到丁。如果还需要继续生成，下一步才把丁作为新输入。图中第二帧已有丁，缓存行的第四格却仍为空。
 
-研究发现，注意力权重在实际应用中通常是稀疏的：
+## 一次查询怎样使用历史
+
+在自注意力中，同一个位置的输入向量分别经过三组投影，得到查询 Q、键 K 和值 V。丙用自己的 Q 与甲、乙、丙的 K 打分，权重越大，对应的 V 对当前结果影响越大。
+
+假设一个头的三个分数经过缩放后为 0、0、ln 2，为简化计算只看 V 的一个分量。
+
+| 位置 | 指数 | 权重 | V 分量 | 贡献 |
+|---|---:|---:|---:|---:|
+| 甲 | 1 | 1/4 | 2 | 0.5 |
+| 乙 | 1 | 1/4 | 4 | 1 |
+| 丙 | 2 | 2/4 | 6 | 3 |
+
+指数和为 4，最后一个分量合计 4.5。注意力做了加权求和，因此即使最相关的是丙，另外两个位置也参与结果。若同一层还能看到未来的丁，就会把未来内容提前带入预测。
+
+{{< stateboard >}}
+title: "丙能读取哪些位置"
+rows: ["位置", "可见", "加性偏置", "权重"]
+steps:
+  - title: "先给出范围"
+    detail: "在整段并行计算里，丙可以读到自己和之前的词。1 表示可见。"
+    cells: [["甲", "乙", "丙", "丁"], ["1", "1", "1", "0"], ["·", "·", "·", "·"], ["·", "·", "·", "·"]]
+    focus: [[1, 3]]
+  - title: "在归一化前遮住丁"
+    detail: "可见列加 0，不改变分数。丁加负无穷，取指数后为 0。"
+    cells: [["甲", "乙", "丙", "丁"], ["1", "1", "1", "0"], ["0", "0", "0", "−∞"], ["·", "·", "·", "·"]]
+    focus: [[2, 3]]
+  - title: "沿行归一化"
+    detail: "可见三列的指数和为 4，未来位置的权重为零。"
+    cells: [["甲", "乙", "丙", "丁"], ["1", "1", "1", "0"], ["0", "0", "0", "−∞"], ["¼", "¼", "½", "0"]]
+    focus: [[3, 0], [3, 1], [3, 2]]
+{{< /stateboard >}}
+
+把每个查询位置排成一行，公式就是
+
+$$
+O=\operatorname{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}+M\right)V .
+$$
+
+这里的 $d_k$ 是每个键的维度，$M$ 是上图的加性偏置。每一行独立归一化。若有两个头、每个头输出两个分量，把两个结果沿特征维拼起来就得到四个分量，再做输出投影。想看完整矩阵和分头代码，可以继续读[注意力计算](/vllm/02-dl-fundamentals/03-attention-mechanism/)。
+
+## 为什么留下的是 K 和 V
+
+丁进入下一轮时，会产生自己的查询。它要读取历史键和值，但不必重新计算甲、乙、丙当时发出的查询。每一层都保存自己的历史，因为深一层的输入已经包含了上一层从上下文中读到的信息。
 
 ```mermaid
-graph TB
-    subgraph patterns["常见的稀疏模式"]
-        P1["局部注意力<br/>关注相邻 token"]
-        P2["Sink Token<br/>关注起始 token"]
-        P3["语义锚点<br/>关注关键词"]
-    end
-
-    subgraph example["注意力权重热力图示意"]
-        E["大部分权重集中在<br/>少数 token 上"]
-    end
-
-    patterns --> E
+flowchart TB
+    X["本层的丁"] -->|"投影"| Q["当前 Q"]
+    X -->|"追加"| KV["本层的 K、V"]
+    H["甲乙丙的历史 K、V"] -->|"读取"| KV
+    Q --> A["丁对四个位置打分并加权"]
+    KV --> A
+    A -->|"残差与前馈"| N["下一层的丁"]
 ```
 
-### 5.2 稀疏性的意义
-
-- 大多数 token 对最终输出贡献很小
-- 只需要关注"重要"的 token 即可保持生成质量
-- 这为 **稀疏注意力优化** 提供了理论基础
-
----
-## 6. 关键概念总结
-| 概念 | 说明 | 与 UCM 的关系 |
-|------|------|--------------|
-| Self-Attention | 序列内 token 间的相互关注 | UCM 优化其计算过程 |
-| Multi-Head | 多种注意力模式并行 | 每层每头都有独立的 KV |
-| Causal Mask | 防止看到未来 token | 决定了 KV Cache 的累积特性 |
-| $O(n^2)$ 复杂度 | 随序列长度平方增长 | UCM 稀疏注意力降低复杂度 |
-| 注意力稀疏性 | 权重集中在少数 token | UCM 稀疏算法的理论基础 |
----
-## 延伸阅读
-
-- [Attention Is All You Need](https://arxiv.org/abs/1706.03762) - Transformer 原论文
-- [The Illustrated Transformer](https://jalammar.github.io/illustrated-transformer/) - 可视化讲解
+完整预填充的打分矩阵有 n 行、n 列。已有缓存后追加一个位置，只需处理一个新查询，但它可读取的历史长度仍随 n 增长。前者需要考虑整段计算，后者还要考虑取回旧值的成本。下一篇计算[这些值占多少空间](./02-kv-cache-fundamentals.md)。

@@ -1,577 +1,105 @@
 ---
 title: "量化技术"
 weight: 2
+description: "手算一次四位舍入，再看权重、激活和 KV 精度怎样分别影响容量、质量与速度。"
 ---
 
-## 区分预量化权重、在线转换与 KV 精度
+一个 70B 模型有约 700 亿个参数。每个权重从 16 位减为 4 位，裸权重从约 140 GB 降到 35 GB。服务最终能容纳多少请求，还需扣除缩放因子、保留高精度的层、KV 缓存和运行时工作区。
 
-检查点元数据决定权重怎样解包，GPU 决定能用哪些 kernel。0.33.0 在线 FP8 量化可选 `fp8_per_tensor` 或 `fp8_per_block`；KV 使用专门的缓存精度配置。 [0.33.0 在线量化](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/features/quantization/online.md)
+## 一个浮点数如何写进四位整数
 
-## 为什么需要量化
+取整数范围 −7 到 7，步长 s=0.25，零点为 0。将浮点值除以 s 后舍入到整数，超出范围就截断。读出时乘回 s。0.6 会写成 2，再还原为 0.5。2.0 会超出上限，最多还原成 1.75。
 
-### 显存压力
+{{< stateboard >}}
+title: "舍入误差和截断误差"
+rows: ["原值", "除以步长", "存入整数", "还原值"]
+steps:
+  - title: "选定步长"
+    detail: "这个教学量化器用 15 个整数格表示从负 1.75 到正 1.75 的数。"
+    cells: [["−0.5", "0.6", "2.0"], ["−2", "2.4", "8"], ["·", "·", "·"], ["·", "·", "·"]]
+    focus: [[1, 0], [1, 1], [1, 2]]
+  - title: "舍入再截断"
+    detail: "2.4 舍入到 2，8 则被上限截成 7。"
+    cells: [["−0.5", "0.6", "2.0"], ["−2", "2.4", "8"], ["−2", "2", "7"], ["·", "·", "·"]]
+    focus: [[2, 1], [2, 2]]
+  - title: "读出"
+    detail: "乘回 0.25，第一项精确，后两项分别少了 0.1 和 0.25。"
+    cells: [["−0.5", "0.6", "2.0"], ["−2", "2.4", "8"], ["−2", "2", "7"], ["−0.5", "0.5", "1.75"]]
+    focus: [[3, 0], [3, 1], [3, 2]]
+{{< /stateboard >}}
 
-以 LLaMA-70B 为例：
-
-| 精度 | 每个参数占用 | 模型权重大小 |
-|------|-------------|-------------|
-| FP32 | 4 字节 | 280 GB |
-| FP16/BF16 | 2 字节 | 140 GB |
-| INT8 | 1 字节 | 70 GB |
-| INT4 | 0.5 字节 | 35 GB |
-
-加上 KV Cache 和激活值，FP16 推理需要多张高端 GPU；而 INT4 量化可以在单张 80GB GPU 上运行。
-
-### 计算加速
-
-```mermaid
-graph LR
-    subgraph fp16_compute["FP16 计算"]
-        A1[权重 FP16] --> B1[矩阵乘法]
-        B1 --> C1[输出 FP16]
-    end
-
-    subgraph int8_compute["INT8 计算"]
-        A2[权重 INT8] --> B2[整数矩阵乘法]
-        B2 --> C2[反量化]
-        C2 --> D2[输出 FP16]
-    end
-```
-
-现代 GPU 的 INT8/INT4 计算单元比 FP16 更快：
-- A100: INT8 Tensor Core 是 FP16 的 2 倍吞吐
-- H100: FP8 Tensor Core 是 FP16 的 2 倍吞吐
-
----
-
-## 量化的基本原理
-
-### 线性量化
-
-最常见的量化方法是线性量化（Linear Quantization）：
-
-```
-量化:   q = round((x - zero_point) / scale)
-反量化: x ≈ q × scale + zero_point
-```
-
-其中：
-- `x` 是原始浮点值
-- `q` 是量化后的整数值
-- `scale` 是缩放因子
-- `zero_point` 是零点偏移
-
-### 对称量化 vs 非对称量化
-
-```mermaid
-graph TD
-    subgraph symmetric["对称量化"]
-        A1["-127 到 127"] --> B1["zero_point = 0"]
-        B1 --> C1["x = q x scale"]
-    end
-
-    subgraph asymmetric["非对称量化"]
-        A2["-128 到 127"] --> B2["zero_point != 0"]
-        B2 --> C2["x = q x scale + zero_point"]
-    end
-```
-
-**对称量化**（Symmetric）：
-- 零点固定为 0
-- 计算更简单
-- 适合权重分布对称的情况
-
-**非对称量化**（Asymmetric）：
-- 零点可变
-- 更灵活，精度可能更高
-- 计算稍复杂
-
-### 量化粒度
-
-```mermaid
-graph TD
-    A[量化粒度] --> B[Per-Tensor<br/>整个张量一个 scale]
-    A --> C[Per-Channel<br/>每个通道一个 scale]
-    A --> D[Per-Group<br/>每 G 个元素一个 scale]
-    A --> E[Per-Block<br/>每个块一个 scale]
-
-    B --> B1[内存效率最高<br/>精度最低]
-    C --> C1[权重常用]
-    D --> D1[精度与效率平衡]
-    E --> E1[块大小如 128]
-```
-
----
-
-## vLLM 支持的量化方法
-
-### 量化方法概览
-
-vLLM 支持丰富的量化方法：
+若零点 z 不为 0，一般写成 `q = clip(round(x/s) + z)`，还原值为 `(q − z) × s`。实际可用整数范围和舍入规则取决于格式。以下代码用于复算教学图，没有做位打包。
 
 ```python
-# vllm/model_executor/layers/quantization/__init__.py
+def quantize(x, step):
+    code = min(7, max(-7, round(x / step)))
+    return code, code * step
 
-QuantizationMethods = Literal[
-    "awq",           # Activation-aware Weight Quantization
-    "fp8",           # FP8 量化
-    "gptq",          # Post-Training Quantization for GPT
-    "gptq_marlin",   # GPTQ with Marlin kernel
-    "awq_marlin",    # AWQ with Marlin kernel
-    "bitsandbytes",  # BitsAndBytes 量化
-    "gguf",          # GGUF 格式量化
-    "compressed-tensors",  # 压缩张量
-    "torchao",       # PyTorch AO 量化
-    "modelopt",      # NVIDIA ModelOpt FP8
-    "mxfp4",         # MXFP4 格式
-    ...
+assert [quantize(x, 0.25) for x in [-0.5, 0.6, 2.0]] == [
+    (-2, -0.5), (2, 0.5), (7, 1.75)
 ]
 ```
 
-### 量化配置基类
+## 缩放因子由谁共享
 
-```python
-# vllm/model_executor/layers/quantization/base_config.py
+以一张 4×8 的矩阵为例，假设每行是一个输出通道，每个 scale 用 4 字节。裸四位数据占 16 字节，但共享范围越小，额外的 scale 越多。
 
-class QuantizationConfig(ABC):
-    """量化配置基类"""
+| 粒度 | 一份 scale 管理的元素 | scale 数 | 仅 scale 的字节数 |
+|---|---:|---:|---:|
+| 整张量 | 32 | 1 | 4 |
+| 每行 | 8 | 4 | 16 |
+| 行内每 4 个成组 | 4 | 8 | 32 |
 
-    @abstractmethod
-    def get_name(self) -> QuantizationMethods:
-        """量化方法名称"""
-        raise NotImplementedError
+缩小分组可以减少极端值对其余元素的影响，也增加元数据与访存。用这个极小矩阵说明代价时，不能据它推算实际模型压缩比。
 
-    @abstractmethod
-    def get_supported_act_dtypes(self) -> list[torch.dtype]:
-        """支持的激活数据类型"""
-        raise NotImplementedError
+## 权重、激活与 KV 分开选择
 
-    @classmethod
-    @abstractmethod
-    def get_min_capability(cls) -> int:
-        """最低 GPU 计算能力要求
-        70 = Volta, 75 = Turing, 80 = Ampere
-        """
-        raise NotImplementedError
+预量化检查点通常带有权重打包方式和缩放参数。在线量化在加载浮点检查点时转换受支持的层。激活则来自当前批的输入，可能使用预先校准的范围，也可能当场计算。以下两条路线是替代方案。
 
-    @abstractmethod
-    def get_quant_method(
-        self, layer: torch.nn.Module, prefix: str
-    ) -> QuantizeMethodBase | None:
-        """获取量化方法实现"""
-        raise NotImplementedError
-
-
-class QuantizeMethodBase(ABC):
-    """量化方法基类"""
-
-    @abstractmethod
-    def create_weights(
-        self, layer: torch.nn.Module, *weight_args, **extra_weight_attrs
-    ):
-        """创建量化权重"""
-        raise NotImplementedError
-
-    @abstractmethod
-    def apply(self, layer: torch.nn.Module, *args, **kwargs) -> torch.Tensor:
-        """应用量化计算"""
-        raise NotImplementedError
-```
-
----
-
-## FP8 量化详解
-
-### FP8 格式介绍
-
-FP8 (8-bit Floating Point) 有两种主要格式：
-
-| 格式 | 符号位 | 指数位 | 尾数位 | 动态范围 | 精度 |
-|------|-------|-------|-------|---------|------|
-| E4M3 | 1 | 4 | 3 | 较小 | 较高 |
-| E5M2 | 1 | 5 | 2 | 较大 | 较低 |
-
-E4M3 更适合权重，E5M2 更适合梯度。vLLM 主要使用 E4M3。
-
-### Fp8Config 实现
-
-```python
-# vllm/model_executor/layers/quantization/fp8.py
-
-class Fp8Config(QuantizationConfig):
-    """FP8 量化配置"""
-
-    def __init__(
-        self,
-        is_checkpoint_fp8_serialized: bool = False,  # 是否为 FP8 序列化的检查点
-        activation_scheme: str = "dynamic",          # 激活量化方案
-        ignored_layers: list[str] | None = None,     # 忽略的层
-        weight_block_size: list[int] | None = None,  # 块大小
-    ) -> None:
-        super().__init__()
-        self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
-
-        # 支持的激活方案: static, dynamic
-        if activation_scheme not in ACTIVATION_SCHEMES:
-            raise ValueError(f"Unsupported activation scheme {activation_scheme}")
-        self.activation_scheme = activation_scheme
-        self.ignored_layers = ignored_layers or []
-        self.weight_block_size = weight_block_size
-
-    @classmethod
-    def get_min_capability(cls) -> int:
-        return 75  # 最低支持 Turing 架构
-
-    @classmethod
-    def get_supported_act_dtypes(cls) -> list[torch.dtype]:
-        return [torch.bfloat16, torch.half]
-```
-
-### 动态 vs 静态激活量化
-
-{{< trace >}}
-title: 激活 scale 在什么时候产生
-actors: ["校准数据", "缓存的 scale", "当前批", "量化算子"]
+{{< stateboard >}}
+title: "激活 scale 在什么时候产生"
+rows: ["阶段", "静态缩放", "动态缩放"]
 steps:
-  - from: 0
-    to: 1
-    label: "静态方案 · 校准"
-    detail: "部署前收集一组激活的数值范围，生成并保存 scale。"
-  - from: 1
-    to: 3
-    label: "推理时取 scale"
-    detail: "当前批使用保存的值完成缩放与低精度计算。"
-  - from: 2
-    to: 2
-    label: "动态方案 · 读输入"
-    detail: "另一次运行改用动态缩放，根据当前输入统计本次需要的范围。"
-  - from: 2
-    to: 3
-    label: "提交本批 scale"
-    detail: "量化算子使用刚得到的缩放值，下一批可以采用不同的值。"
-{{< /trace >}}
+  - title: "开始推理前"
+    detail: "静态路径先从校准样本确定范围并保存缩放因子。动态路径等实际激活到来。"
+    cells: [["数值来源", "缩放因子"], ["校准样本", "已保存"], ["·", "待计算"]]
+    focus: [[1, 0], [1, 1]]
+  - title: "输入第一批"
+    detail: "两条路径读取相同的一批激活。静态方案直接取值，动态方案先统计当前输入。"
+    cells: [["数值来源", "缩放因子"], ["校准样本", "沿用原值"], ["批次 A", "计算 A"]]
+    focus: [[2, 0], [2, 1]]
+  - title: "换成下一批"
+    detail: "动态方案根据批次 B 的范围重新计算，静态方案仍用原值。统计开销与量化误差应分别测量。"
+    cells: [["数值来源", "缩放因子"], ["校准样本", "沿用原值"], ["批次 B", "计算 B"]]
+    focus: [[1, 1], [2, 1]]
+{{< /stateboard >}}
 
-**动态量化**：
-- 运行时计算 scale
-- 精度更高
-- 开销稍大
+| 对象 | 何时使用 | 选择前核实 |
+|---|---|---|
+| 权重 | 线性投影或专家计算 | 检查点格式、设备、可用的低位矩阵核 |
+| 激活 | 每批前向 | 输入转换、累加精度、scale 统计与结果回写 |
+| KV | 长历史反复读取 | 后端可用的缓存类型、缩放值和长上下文质量 |
 
-**静态量化**：
-- 使用预计算的 scale
-- 计算更快
-- 需要校准数据
+FP8 也是 8 位，但采用浮点编码。E4M3 用 1 位符号、4 位指数、3 位尾数，E5M2 用 1、5、2。后者把更多位数交给指数。具体范围还取决于变体。以下是 vLLM 0.33.0 在支持设备上的在线量化示例，需先有模型访问权限。两条命令分开运行。
 
----
-
-## AWQ 量化详解
-
-### AWQ 原理
-
-AWQ (Activation-aware Weight Quantization) 的核心思想是：**保护重要的权重通道**。
-
-```mermaid
-graph TD
-    A[原始权重 W] --> B[计算激活幅度]
-    B --> C[识别重要通道]
-    C --> D[对重要通道缩放]
-    D --> E[均匀量化]
-    E --> F[反缩放恢复]
+```bash
+vllm serve meta-llama/Llama-3.1-8B --quantization fp8_per_tensor
+vllm serve meta-llama/Llama-3.1-8B --quantization fp8_per_block
 ```
 
-关键洞察：
-- 不同权重通道对输出的贡献不同
-- 通过激活值的幅度识别重要通道
-- 对重要通道进行缩放保护，减少量化误差
+[固定版本在线量化说明](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/features/quantization/online.md)列出了按张量与按块两种配置对激活和权重的处理。`kv_cache_dtype` 是独立选项。若只将 KV 元素从 FP16 改成 FP8，在头数和布局相同的理想条件下，缓存数据部分减半，权重占用并不会因此变化。
 
-### AWQ 在 vLLM 中的使用
+## AWQ、GPTQ 和 Marlin 各做什么
 
-```python
-# 加载 AWQ 量化模型
-from vllm import LLM
+- AWQ 从校准样本的激活分布识别敏感通道。对一条输入通道除以系数，并将对应权重乘相同系数，浮点点积不变。低位舍入后可能减少该通道产生的误差。[两维点积练习](/sglang/05-performance/19-quantization/)给出数字。
+- GPTQ 使用校准输入的二阶统计信息估计误差代价。将一列权重量化后，利用仍未量化的列补偿部分输出误差。
+- Marlin 属于执行侧的矩阵乘实现。检查运行日志时要分别确认载入的格式和实际选择的内核，不能把量化方法名称直接当作设备测速结果。
 
-llm = LLM(
-    model="TheBloke/Llama-2-7B-AWQ",
-    quantization="awq",
-)
+## 选择一组可验证的部署
 
-llm = LLM(
-    model="TheBloke/Llama-2-7B-AWQ",
-    quantization="awq_marlin",  # 使用 Marlin 内核
-)
-```
+先固定浮点基线的模型、模板、采样和一份评估集。确定设备支持的组合后，只改变一项精度。记录载入峰值、常驻显存、实际 KV 容量、任务分数、首 token 时延和稳定输出速率。若载入时暂时需要原始权重和转换后的缓冲，运行时可容纳也不等于能顺利完成加载。
 
----
-
-## GPTQ 量化详解
-
-### GPTQ 原理
-
-GPTQ (Post-Training Quantization for GPT) 使用二阶信息（Hessian）来最小化量化误差：
-
-```
-目标: min ||W - Q(W)||_H
-其中 H 是 Hessian 矩阵
-```
-
-GPTQ 逐列量化，并使用 Hessian 信息来补偿量化误差：
-
-```mermaid
-flowchart LR
-    A[权重矩阵 W] --> B[计算 Hessian H]
-    B --> C[逐列量化]
-    C --> D[误差补偿]
-    D --> E[量化后权重 Q]
-```
-
-### GPTQ 配置
-
-```python
-# 加载 GPTQ 量化模型
-llm = LLM(
-    model="TheBloke/Llama-2-7B-GPTQ",
-    quantization="gptq",
-)
-
-llm = LLM(
-    model="TheBloke/Llama-2-7B-GPTQ",
-    quantization="gptq_marlin",
-)
-```
-
----
-
-## Marlin 内核
-
-### Marlin 是什么
-
-Marlin 是一套高度优化的 CUDA 内核，专门用于 INT4/INT8 矩阵乘法：
-
-```mermaid
-graph TD
-    A[量化权重 INT4/INT8] --> B[Marlin 内核]
-    C[激活值 FP16] --> B
-    B --> D[输出 FP16]
-
-    E[特点] --> F[高效的内存访问模式]
-    E --> G[优化的 Tensor Core 使用]
-    E --> H[支持异步预取]
-```
-
-Marlin 相比普通内核可以提供 2-4 倍的加速。
-
-### 支持的量化格式
-
-- `awq_marlin`: AWQ 格式 + Marlin 内核
-- `gptq_marlin`: GPTQ 格式 + Marlin 内核
-- `gptq_marlin_24`: 2:4 稀疏 GPTQ + Marlin 内核
-
----
-
-## BitsAndBytes 量化
-
-### 4-bit 量化
-
-BitsAndBytes 提供简单的 4-bit 量化：
-
-```python
-llm = LLM(
-    model="meta-llama/Llama-2-7B",
-    quantization="bitsandbytes",
-    load_format="bitsandbytes",
-)
-```
-
-### NF4 格式
-
-BitsAndBytes 使用 NF4 (Normal Float 4) 格式，专门优化正态分布的权重：
-
-```
-NF4 量化级别：
-[-1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
-  0.0796,  0.1609,  0.2461,  0.3379,  0.4407,  0.5626,  0.7230, 1.0]
-```
-
-这些级别根据正态分布的分位数选择，使量化误差最小化。
-
----
-
-## GGUF 格式
-
-### GGUF 简介
-
-GGUF (GGML Universal File) 是一种通用的量化模型格式，支持多种量化级别：
-
-| 量化类型 | 位数 | 说明 |
-|---------|------|------|
-| Q4_0 | 4 | 基础 4-bit 量化 |
-| Q4_K_M | 4 | K-means 聚类量化 |
-| Q5_0 | 5 | 5-bit 量化 |
-| Q5_K_M | 5 | K-means 5-bit |
-| Q8_0 | 8 | 8-bit 量化 |
-
-### 在 vLLM 中使用
-
-```python
-llm = LLM(
-    model="TheBloke/Llama-2-7B-GGUF",
-    quantization="gguf",
-)
-```
-
----
-
-## KV Cache 量化
-
-### 为什么量化 KV Cache
-
-KV Cache 在长序列场景下占用大量显存。量化 KV Cache 可以：
-- 减少显存占用 50-75%
-- 支持更长的上下文
-- 支持更大的批量大小
-
-### vLLM 中的 KV Cache 量化
-
-```python
-# vllm/model_executor/layers/quantization/kv_cache.py
-
-class BaseKVCacheMethod:
-    """KV Cache 量化基类"""
-
-    def quant_kv_tensor(
-        self,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        scale: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """量化 KV 张量"""
-        raise NotImplementedError
-```
-
-启用 KV Cache 量化：
-
-```python
-llm = LLM(
-    model="meta-llama/Llama-2-7B",
-    kv_cache_dtype="fp8",  # 或 "fp8_e4m3", "fp8_e5m2"
-)
-```
-
----
-
-## 在线量化
-
-### 什么是在线量化
-
-在线量化是指在加载模型时动态进行量化，而不需要预先量化好的检查点：
-
-```python
-# vllm/model_executor/layers/quantization/online/fp8.py
-
-llm = LLM(
-    model="meta-llama/Llama-2-7B",
-    quantization="fp8_per_tensor",
-    # 在受支持的设备上按张量缩放，加载时转换权重
-)
-```
-
-### 优势与限制
-
-**优势**：
-- 无需预量化的检查点
-- 灵活选择量化方法
-- 适合实验和快速部署
-
-**限制**：
-- 加载时间稍长
-- 某些量化方法不支持在线量化
-- 精度可能略低于离线量化
-
----
-
-## 量化方法对比
-
-### 精度 vs 压缩率
-
-```mermaid
-graph LR
-    subgraph high_precision["高精度"]
-        A[FP16] --> B[2x 压缩]
-    end
-
-    subgraph medium_precision["中等精度"]
-        C[FP8] --> D[4x 压缩]
-        E[INT8] --> F[4x 压缩]
-    end
-
-    subgraph low_precision["低精度"]
-        G[INT4] --> H[8x 压缩]
-        I[INT3] --> J[10.7x 压缩]
-        K[INT2] --> L[16x 压缩]
-    end
-```
-
-### 性能对比表
-
-| 量化方法 | 精度损失 | 速度提升 | 显存节省 | 推荐场景 |
-|---------|---------|---------|---------|---------|
-| FP8 | 极低 | 1.5-2x | 50% | 生产环境 |
-| AWQ | 低 | 2-3x | 75% | 长文本推理 |
-| GPTQ | 低-中 | 2-3x | 75% | 资源受限 |
-| BitsAndBytes | 中 | 1.5x | 75% | 快速实验 |
-| GGUF | 可变 | 可变 | 可变 | CPU 推理 |
-
----
-
-## 最佳实践
-
-### 选择合适的量化方法
-
-```mermaid
-flowchart TD
-    A[选择量化方法] --> B{GPU 类型?}
-    B -->|H100/A100| C{精度要求?}
-    B -->|消费级| D{显存大小?}
-
-    C -->|高| E[FP8]
-    C -->|中| F[AWQ/GPTQ + Marlin]
-
-    D -->|24GB+| G[AWQ/GPTQ]
-    D -->|<24GB| H[GPTQ 4-bit]
-
-    I[无 GPU] --> J[GGUF]
-```
-
-### 配置建议
-
-```python
-# 高精度生产环境
-llm = LLM(
-    model="meta-llama/Llama-3.1-70B-Instruct",
-    quantization="fp8",
-    tensor_parallel_size=4,
-)
-
-llm = LLM(
-    model="TheBloke/Llama-2-70B-GPTQ",
-    quantization="gptq_marlin",
-    tensor_parallel_size=2,
-)
-
-llm = LLM(
-    model="TheBloke/Llama-2-7B-AWQ",
-    quantization="awq_marlin",
-    max_model_len=8192,
-)
-```
-
-### 注意事项
-
-1. **验证精度**：量化后务必在实际任务上验证精度
-2. **选择 Marlin**：有 Marlin 版本时优先使用
-3. **KV Cache 量化**：长序列场景考虑启用
-4. **监控性能**：关注吞吐量和延迟指标
-
----
+容量仍然不足时，对照[张量和流水线并行](/vllm/05-advanced-topics/03-distributed-inference/)估算每卡的持有量。源码从[量化注册入口](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/layers/quantization/__init__.py)和 [FP8 路径](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/layers/quantization/fp8.py)查起。
 
 ## 参考资料
 
@@ -580,9 +108,3 @@ llm = LLM(
 3. [FP8 格式规范](https://arxiv.org/abs/2209.05433)
 4. [vLLM 0.33.0 量化文档](https://docs.vllm.ai/en/v0.33.0/features/quantization/)
 5. [Marlin GitHub](https://github.com/IST-DASLab/marlin)
-
----
-
-**导航**
-- 上一篇：[投机解码](01-speculative-decoding.md)
-- 下一篇：[分布式推理](03-distributed-inference.md)

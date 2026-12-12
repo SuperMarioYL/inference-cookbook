@@ -1,5 +1,6 @@
 ---
 title: "代码地图"
+description: "按源码职责区分张量属性、反向引擎和梯度模式，核对真实字段与访问函数。"
 weight: 4
 ---
 
@@ -9,35 +10,18 @@ weight: 4
 
 ## 源码仓库结构
 
-```
+```text
 pytorch/
-├── torch/                      # Python 前端
-│   ├── __init__.py            # torch 命名空间入口
-│   ├── nn/                    # 神经网络模块
-│   ├── optim/                 # 优化器
-│   ├── autograd/              # 自动微分
-│   ├── utils/                 # 工具函数
-│   ├── distributed/           # 分布式训练
-│   ├── _dynamo/               # TorchDynamo 编译器
-│   ├── fx/                    # FX 图系统
-│   ├── _inductor/             # TorchInductor 后端
-│   └── cuda/                  # CUDA 接口
-├── aten/                      # ATen（A Tensor Library）
-│   ├── src/ATen/              # ATen 核心实现
-│   │   ├── core/              # 核心数据结构
-│   │   ├── native/            # CPU/CUDA 算子实现
-│   │   ├── templates/         # 代码生成模板
-│   │   └── Tensor.h           # Tensor 类定义
-├── c10/                       # Core 10 基础库
-│   ├── core/                  # 核心工具
-│   ├── cuda/                  # CUDA 工具
-│   └── util/                  # 通用工具
-├── torch/csrc/                # C++ 扩展和绑定
-│   ├── autograd/              # Autograd C++ 实现
-│   ├── jit/                   # TorchScript JIT
-│   ├── distributed/           # 分布式 C++ 实现
-│   └── api/                   # C++ Frontend API
-└── test/                      # 测试代码
+├── torch/
+│   ├── csrc/       Python 绑定、求导引擎和原生运行时
+│   ├── nn/         模块与函数式接口
+│   ├── optim/      参数更新与学习率调度
+│   ├── fx/         Graph、Node 与代码再生成
+│   ├── _dynamo/    帧捕获与条件检查
+│   └── _inductor/  后端调度和代码生成
+├── aten/src/ATen/  算子、分发与设备实现
+├── c10/core/       张量元数据、存储和派发键
+└── torchgen/       构建时生成算子声明和注册
 ```
 
 ## 核心模块代码路径
@@ -54,20 +38,7 @@ pytorch/
 | Dtype | `c10/core/ScalarType.h` | 数据类型定义 |
 | Device | `c10/core/Device.h` | 设备抽象 |
 
-**关键文件详解**：
-
-```cpp
-// c10/core/TensorImpl.h - Tensor 的核心实现
-class TensorImpl {
-  Storage storage_;              // 底层数据存储
-  DispatchKeySet key_set_;       // 分发键集合
-  IntArrayRef sizes_;            // 形状
-  IntArrayRef strides_;          // 步长
-  int64_t numel_;                // 元素总数
-  caffe2::TypeMeta dtype_;       // 数据类型
-  // ...
-};
-```
+在 [v2.15.0 的 TensorImpl.h](https://github.com/pytorch/pytorch/blob/v2.15.0/c10/core/TensorImpl.h) 中搜索 `sizes_and_strides_` 找到尺寸与步幅的组合存储。`storage_offset_` 表示首元素偏移，`storage_` 关联底层数据。字段如何共同定位一个元素，见 [TensorImpl 走读](/pytorch/02-fundamentals/01-tensorimpl-deep-dive/)。
 
 ### 2. Autograd（自动微分）
 
@@ -80,20 +51,15 @@ class TensorImpl {
 | Saved Tensors | `torch/csrc/autograd/saved_variable.h` | 保存的中间张量 |
 | Grad Mode | `torch/csrc/autograd/grad_mode.h` | 梯度模式控制 |
 
-**计算图构建流程**：
-```
-torch/autograd/grad_mode.py        # 梯度开关
-→ torch/csrc/autograd/variable.cpp # Variable 创建
-→ torch/csrc/autograd/function.cpp # GradFn 绑定
-```
+| 问题 | 入口 | 核对内容 |
+| --- | --- | --- |
+| 谁打开梯度记录 | torch/autograd/grad_mode.py | 上下文进入与退出 |
+| 在哪里看到反向节点 | torch/csrc/autograd/variable.cpp | 求导元数据和累加器 |
+| 谁发起反向 | torch/_tensor.py | Tensor.backward |
+| Python 如何进入原生执行器 | torch/csrc/autograd/python_engine.cpp | run_backward 绑定 |
+| 谁等待下游就绪 | torch/csrc/autograd/engine.cpp | execute 与 evaluate_function |
 
-**反向传播流程**：
-```
-torch.Tensor.backward()
-→ torch/csrc/autograd/python_engine.cpp::backward()
-→ torch/csrc/autograd/engine.cpp::execute()
-→ torch/csrc/autograd/function.cpp::apply()
-```
+这些是按职责查找的位置。实际调用次序见 [反向调试](/pytorch/04-code-walkthrough/01-backward-codepath-debug/)。
 
 ### 3. nn.Module
 

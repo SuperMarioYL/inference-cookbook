@@ -1,12 +1,23 @@
 ---
 title: "从 Kimi 论文到当前开源组件"
 weight: 1
+description: "对照 FAST ’25 论文的回放和生产数据，说明有效容量的分母及开源版本能独立验证的部分。"
 ---
 
 FAST ’25 的 Mooncake 研究了一个具体问题。面对有长输入和多轮对话的流量，系统怎样在满足首 token 与后续 token 延迟要求的同时，接下更多请求？团队将 prefill 与 decode 分开部署，并利用集群中的主存、SSD 和网络共享 KV。
 
-作者在真实 trace 回放中报告有效请求容量比对照方法提高 **59% 至 498%**。在生产部署对比中，A800 和 H800 集群分别比先前系统多承载 **115% 和 107%** 的请求。这两类实验的负载和基线不同。复现时需要保留每组 SLO、输入分布和设备条件。[论文与演讲](https://www.usenix.org/conference/fast25/presentation/qin)
+## 容量数字的分母
+
+有效请求容量衡量在既定服务目标（SLO）内能够处理多少请求。对长对话而言，可以固定首 token 与逐 token 间隔要求，再比较达到这些要求的请求量。放宽延迟门槛会改变能算入的请求，比较时必须保留同一组约束。
+
+| 论文中的比较 | 对照条件 | 作者报告的结果 |
+|---|---|---|
+| 对话轨迹回放，图 1 | 每组 16 个八卡 A800 节点。对照包括 vLLM 0.5.1、单独开启前缀缓存及单独开启分块预填充的配置 | 不同逐 token 时间门槛下，图中标出的增幅范围为 59% 至 498% |
+| 工具与智能体轨迹，图 6 | 200 ms 的逐 token 时间门槛，与开启前缀缓存的 vLLM 比较 | 有效容量提高 42% |
+| Kimi 生产服务，论文第 5 节开头 | A800、H800 集群分别与各自此前基于 vLLM 的系统比较 | 承载请求分别增加 115% 和 107% |
+
+数字来自[FAST ’25 原文图 1、第 5.1 与 5.2 节](https://www.usenix.org/system/files/fast25-qin.pdf)。其中回放对话平均输入为 12035 个 token，工具与智能体负载为 8596 个。两者前缀重复程度、输出长度和对照组都不同。这些百分比既不能相加，也不能换算成单次 RDMA 读的加速倍数。
 
 ## 在 v0.3.14 读哪些代码
 
-Transfer Engine 处理字节传递；Store 管对象副本、分配和读取；Conductor 用引擎和 Store 的事件为路由端维护 KV 前缀索引。TENT 为传输增加动态选路、切片和多路径调度。先确定你关注的是一次请求的交接，还是跨请求保存缓存，再选择相应模块。[开源架构](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/design/architecture.md) · [本版变更](https://github.com/kvcache-ai/Mooncake/releases/tag/v0.3.14)
+Transfer Engine 处理字节传递。Store 管对象副本、分配和读取。Conductor 用引擎和 Store 的事件为路由端维护 KV 前缀索引。TENT 为传输增加动态选路、切片和多路径调度。先确定你关注的是一次请求的交接，还是跨请求保存缓存，再选择相应模块。[开源架构](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/design/architecture.md) · [本版变更](https://github.com/kvcache-ai/Mooncake/releases/tag/v0.3.14)

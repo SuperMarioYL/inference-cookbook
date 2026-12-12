@@ -1,11 +1,10 @@
 ---
 title: "Triton 代码生成"
+description: "从 relu(x+1) 的一次读写讲清 Triton 的分块索引，验证尾块屏蔽，再核对 Inductor 输出。"
 weight: 8
 ---
 
-> 深入解析 Inductor 如何生成高性能 Triton GPU 内核
-
----
+把一维张量每个元素加一再取 ReLU。分开执行可能先把加一的结果写回显存，下一步再读取。融合后，每个 program 只需读取自己的输入，保留局部中间值，再写最终结果。第 8 节给出可运行的 Triton 教学内核，后面的代码生成示例需要和本机生成物分开看。
 
 ## 1. Triton 后端概述
 
@@ -64,27 +63,23 @@ def {name}({self.args.signature()}):
 
 ### 主流程
 
-{{< trace >}}
-title: "把一次融合逐元素操作写成 kernel"
-actors: ["调度节点", "索引", "Triton 内核", "输出"]
+{{< stateboard >}}
+title: "10 个输入怎样交给三个 program"
+rows: ["组号", "全局下标", "读写许可"]
 steps:
-  - from: 0
-    to: 1
-    label: "确定迭代域"
-    detail: "令 out[i]=a[i]*2+b[i]，三个张量在该维连续，长度为 N。"
-  - from: 1
-    to: 2
-    label: "生成分块地址"
-    detail: "每个 program 构造一组 i。末块对 i<N 加 mask，保证读写保持在有效范围。"
-  - from: 2
-    to: 2
-    label: "读取并计算"
-    detail: "同一内核加载 a 和 b，计算乘加，中间乘积留在内核内。"
-  - from: 2
-    to: 3
-    label: "写入 out"
-    detail: "每个有效 i 写一次 out[i]，末块超出范围的 lane 不写。"
-{{< /trace >}}
+  - title: "第一组"
+    detail: "每组覆盖四个位置，首下标为组号乘 4。"
+    cells: [["0", "0", "0", "0"], ["0", "1", "2", "3"], ["读写", "读写", "读写", "读写"]]
+    focus: [[1, 0], [1, 1], [1, 2], [1, 3]]
+  - title: "第二组"
+    detail: "下一组的起点为 4，四个位置均有效。"
+    cells: [["1", "1", "1", "1"], ["4", "5", "6", "7"], ["读写", "读写", "读写", "读写"]]
+    focus: [[1, 0], [1, 1], [1, 2], [1, 3]]
+  - title: "最后一组"
+    detail: "仅下标 8 和 9 小于长度 10。加载和存储都要检查边界。"
+    cells: [["2", "2", "2", "2"], ["8", "9", "10", "11"], ["读写", "读写", "屏蔽", "屏蔽"]]
+    focus: [[2, 2], [2, 3]]
+{{< /stateboard >}}
 
 ---
 
@@ -305,45 +300,30 @@ configs = [
 
 ### 融合 Add + ReLU
 
-**输入 IR**:
-```python
-# y = relu(x + 1)
-pointwise = Pointwise.create(
-    inner_fn=lambda idx: ops.relu(ops.add(x[idx], 1.0)),
-    ranges=[sympy.Symbol("s0")],
-)
-```
+用 [Triton 向量加法教程](https://triton-lang.org/main/getting-started/tutorials/01-vector-add.html) 中的分块方法实现 `relu(x + 1)`。下面是手写等价实现，需要可用的 NVIDIA CUDA 设备、对应 PyTorch 和 Triton。将代码保存为 `relu_tile.py` 运行。用有限浮点输入，方便将结果逐项对照。
 
-**生成的 Triton 代码**:
 ```python
+import torch
+import triton
+import triton.language as tl
+
 @triton.jit
-def fused_add_relu_kernel(
-    x_ptr,
-    out_ptr,
-    xnumel,
-    XBLOCK: tl.constexpr,
-):
-    # 索引计算
-    pid = tl.program_id(0)
-    xoffset = pid * XBLOCK
-    xindex = xoffset + tl.arange(0, XBLOCK)
-    xmask = xindex < xnumel
+def fused_add_relu_kernel(x_ptr, out_ptr, n, XBLOCK: tl.constexpr):
+    i = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)
+    valid = i < n
+    x = tl.load(x_ptr + i, mask=valid, other=0.0)
+    tl.store(out_ptr + i, tl.maximum(x + 1.0, 0.0), mask=valid)
 
-    # 加载
-    tmp0 = tl.load(x_ptr + xindex, mask=xmask)
-
-    # 计算
-    tmp1 = tmp0 + 1.0
-    tmp2 = tl.where(tmp1 > 0, tmp1, 0.0)  # relu
-
-    # 存储
-    tl.store(out_ptr + xindex, tmp2, mask=xmask)
-
-
-# 启动配置
-grid = lambda meta: (triton.cdiv(xnumel, meta["XBLOCK"]),)
-fused_add_relu_kernel[grid](x, out, xnumel, XBLOCK=256)
+for n in (10, 256, 257):
+    x = torch.linspace(-3, 3, n, device="cuda")
+    out = torch.empty_like(x)
+    grid = (triton.cdiv(n, 256),)
+    fused_add_relu_kernel[grid](x, out, n, XBLOCK=256)
+    torch.testing.assert_close(out, torch.relu(x + 1))
+    print(n, grid[0])  # 分别启动 1、1、2 个 program
 ```
+
+示意图每组 4 个元素，脚本每组 256 个。长度 257 的第二个 program 只有下标 256 有效。`mask` 同时保护读取和写回。
 
 ---
 
@@ -351,7 +331,9 @@ fused_add_relu_kernel[grid](x, out, xnumel, XBLOCK=256)
 
 ### Online Softmax
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 # Softmax 使用 Reduction Tree 优化
 @triton.jit
 def softmax_kernel(x_ptr, out_ptr, ...):
@@ -386,7 +368,9 @@ def softmax_kernel(x_ptr, out_ptr, ...):
 
 ### Tensor Memory Accelerator
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 # Hopper GPU (H100) 的 TMA 支持
 @triton.jit
 def matmul_tma_kernel(a_ptr, b_ptr, c_ptr, ...):
@@ -407,36 +391,22 @@ def matmul_tma_kernel(a_ptr, b_ptr, c_ptr, ...):
 
 ### 查看生成的 Triton 代码
 
+若要看 Inductor 实际选择的实现，启动时设置 `TORCH_LOGS="output_code"`，运行下面单独的脚本。请在日志里查本次生成的入口、参数列表与调用处，文件路径随环境和缓存键变化。
+
 ```python
-import torch._inductor.config as config
+import torch
 
-# 启用代码输出
-config.debug = True
-config.trace.enabled = True
+def f(x):
+    return torch.relu(x + 1)
 
-# 编译模型
-model = torch.compile(my_model, backend="inductor")
-
-# 生成的代码保存在:
-# /tmp/torchinductor_<user>/<hash>/kernel_*.py
+x = torch.linspace(-3, 3, 257, device="cuda")
+actual = torch.compile(f, backend="inductor")(x)
+torch.testing.assert_close(actual, f(x))
 ```
 
 ### 手动运行 Triton 内核
 
-```python
-import triton
-
-# 加载生成的内核
-from /tmp/torchinductor_xxx.kernel_0 import fused_kernel
-
-# 准备输入
-x = torch.randn(1024, device="cuda")
-out = torch.empty(1024, device="cuda")
-
-# 手动调用
-grid = (triton.cdiv(1024, 256),)
-fused_kernel[grid](x, out, 1024, XBLOCK=256)
-```
+运行第 8 节的 `python relu_tile.py` 可验证手写版本。若要重放生成物，应使用日志所指模块里同一份启动代码，核对参数布局、设备与流。生成器的内部包装与手写 JIT 函数的调用方式可能不同。[PyTorch 2.15 生成器源码](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/_inductor/codegen/triton.py)
 
 ---
 
@@ -444,32 +414,11 @@ fused_kernel[grid](x, out, 1024, XBLOCK=256)
 
 ### Block Size 选择
 
-```python
-# 小 Tensor: 使用小 Block
-# 大 Tensor: 使用大 Block
-
-# 启发式
-if numel < 1024:
-    XBLOCK = 64
-elif numel < 1024 * 1024:
-    XBLOCK = 256
-else:
-    XBLOCK = 1024
-```
+将脚本里的块长和计算网格时使用的除数同步改为 128、256、512。先验证输出，再按同一输入多次计时。块长会改变 program 数和每组的工作量，单靠总长度不能决定哪个更快。
 
 ### Memory Coalescing
 
-```python
-# 好的访问模式(连续)
-for i in range(0, N, BLOCK):
-    idx = i + tl.arange(0, BLOCK)  # 连续索引
-    val = tl.load(ptr + idx)
-
-# 差的访问模式(跨步)
-for i in range(0, N, BLOCK):
-    idx = i * stride + tl.arange(0, BLOCK)  # stride >> 1
-    val = tl.load(ptr + idx)
-```
+看同一组相邻位置的地址。`base + tl.arange(0, BLOCK)` 对应连续元素，`base + tl.arange(0, BLOCK) * stride` 在 stride 大于 1 时跨步。只改变每组起点不会改变组内相邻位置的间距。
 
 ---
 

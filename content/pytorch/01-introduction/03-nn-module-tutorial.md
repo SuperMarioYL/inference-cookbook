@@ -1,5 +1,6 @@
 ---
 title: "nn.Module 教程"
+description: "用 Linear 和 BatchNorm 对照模块树、参数清单、缓冲区和状态字典中的键。"
 weight: 3
 ---
 
@@ -180,47 +181,28 @@ reg_out = model(x, 'regress')    # 回归头输出
 
 ## 4. Module 树形结构
 
-一个典型的模型本质上是一棵 Module 树。根节点是最外层的 Module，每个子模块是树的子节点，而参数和 Buffer 是叶节点上的数据。
+用两层小模型看注册结果。Linear 的权重会收到梯度，BatchNorm 的运行均值则随训练更新，不由优化器学习。
 
-```mermaid
-graph TD
-    Root["MyModel (根模块)"]
-    Root --> Backbone["self.backbone (Sequential)"]
-    Root --> Head["self.head (Linear)"]
+```python
+import torch.nn as nn
 
-    Backbone --> Conv1["conv1 (Conv2d)"]
-    Backbone --> BN1["bn1 (BatchNorm2d)"]
-    Backbone --> Conv2["conv2 (Conv2d)"]
-    Backbone --> BN2["bn2 (BatchNorm2d)"]
-
-    Conv1 --> W1["weight (Parameter)"]
-    Conv1 --> B1["bias (Parameter)"]
-    BN1 --> Gamma1["weight (Parameter)"]
-    BN1 --> Beta1["bias (Parameter)"]
-    BN1 --> RM1["running_mean (Buffer)"]
-    BN1 --> RV1["running_var (Buffer)"]
-
-    Head --> WH["weight (Parameter)"]
-    Head --> BH["bias (Parameter)"]
-
-    style Root fill:#4A90D9,color:#fff
-    style Backbone fill:#50B5A9,color:#fff
-    style Head fill:#50B5A9,color:#fff
-    style Conv1 fill:#F5A623,color:#fff
-    style BN1 fill:#F5A623,color:#fff
-    style Conv2 fill:#F5A623,color:#fff
-    style BN2 fill:#F5A623,color:#fff
-    style W1 fill:#9B59B6,color:#fff
-    style B1 fill:#9B59B6,color:#fff
-    style Gamma1 fill:#9B59B6,color:#fff
-    style Beta1 fill:#9B59B6,color:#fff
-    style RM1 fill:#E74C3C,color:#fff
-    style RV1 fill:#E74C3C,color:#fff
-    style WH fill:#9B59B6,color:#fff
-    style BH fill:#9B59B6,color:#fff
+model = nn.Sequential(nn.Linear(4, 2), nn.BatchNorm1d(2))
+print(list(dict(model.named_parameters())))
+print(list(dict(model.named_buffers())))
+assert "1.running_mean" in model.state_dict()
+assert "1.running_mean" not in dict(model.named_parameters())
 ```
 
-> 图中紫色节点为可学习参数（Parameter），红色节点为不可学习的状态缓冲区（Buffer）。
+```mermaid
+flowchart TD
+    R["Sequential"] --> L["0 · Linear"]
+    R --> B["1 · BatchNorm1d"]
+    L --> P["参数 0.weight、0.bias"]
+    B --> Q["参数 1.weight、1.bias"]
+    B --> S["缓冲区 1.running_mean 等"]
+```
+
+序号 0 和 1 都是注册名。图只展开一个缓冲区，运行上面的第二次打印还能找到运行方差和批次计数。继续看[模块属性怎样注册](/pytorch/03-core-modules/01-module-core-mechanism/)。
 
 ## 5. 常用方法速查
 
@@ -281,6 +263,9 @@ model.backbone.requires_grad_(False)
 ## 6. 完整实战示例 - 图像分类 CNN
 
 ```python
+import torch
+from torch import nn
+
 class ImageClassifier(nn.Module):
     def __init__(self, num_classes=10):
         super().__init__()
@@ -309,6 +294,8 @@ class ImageClassifier(nn.Module):
 
 # 初始化模型
 model = ImageClassifier(num_classes=10)
+x = torch.randn(2, 3, 32, 32)
+assert model(x).shape == (2, 10)  # 两次池化后，空间尺寸为 8×8
 
 # 查看模型结构
 print(model)
@@ -333,4 +320,6 @@ print(f"Total: {total_params:,}  Trainable: {trainable_params:,}")
 | `to(device)` | 递归迁移参数和 Buffer 到指定设备 |
 | `train() / eval()` | 切换训练/推理模式 |
 
-掌握了这些基础用法后，下一篇文章将深入 `nn.Module` 的源码，揭示 `__setattr__` 自动注册、参数递归遍历等核心机制的实现原理。
+要找模块属性被登记到哪里，继续读 [Module 核心机制](/pytorch/03-core-modules/01-module-core-mechanism/)。
+
+检查哪些状态会被保存，可以对照 [Module 的遍历和 state_dict 接口](https://docs.pytorch.org/docs/2.15/generated/torch.nn.Module.html)。

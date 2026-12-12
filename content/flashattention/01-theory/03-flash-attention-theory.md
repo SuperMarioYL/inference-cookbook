@@ -1,7 +1,10 @@
 ---
 title: "Flash Attention 核心理论"
+description: "用 64 维的容量反例核对选块，推导在线 softmax，并列比较两种循环顺序。"
 weight: 3
 ---
+
+一行注意力的最终结果是一个加权平均。把这一行切成几个小块，困难在于后面的块可能出现更高的分数，这时前面所有权重的尺度都要改。先看内存限制，再用[两块数值例子](/flashattention/02-core-algorithm/01-online-softmax/)对照公式。
 
 ## 目录
 
@@ -50,14 +53,14 @@ Flash Attention 的核心思想是：**通过分块计算（Tiling）和在线 S
 对于第 $i$ 个 Q 块，我们依次遍历所有 K、V 块，计算局部注意力分数：
 
 $$
-S_{ij} = Q_i \cdot K_j^T \in \mathbb{R}^{B_r \times B_c}
+S_{ij} = Q_i \cdot K_j^T / \sqrt{d} \in \mathbb{R}^{B_r \times B_c}
 $$
 
 **关键观察**：$S_{ij}$ 的尺寸仅为 $B_r \times B_c$，远小于完整的 $N \times N$ 矩阵。只要块大小选取合理，$S_{ij}$ 可以完全放入 SRAM 中进行计算，而无需写回 HBM。
 
 ### 2.3 块大小的选取
 
-设 SRAM 大小为 $M$，我们需要同时在 SRAM 中容纳：
+用一个理想模型估算容量。设 M 表示能容纳的等宽标量个数，先只算下面五项。真实内核还要区分精度、寄存器与共享内存，并考虑对齐、多级缓冲和行统计。
 
 | 数据 | 尺寸 | 存储量 |
 |------|------|--------|
@@ -65,7 +68,7 @@ $$
 | $K_j$ 块 | $B_c \times d$ | $B_c \cdot d$ |
 | $V_j$ 块 | $B_c \times d$ | $B_c \cdot d$ |
 | $S_{ij}$ 块 | $B_r \times B_c$ | $B_r \cdot B_c$ |
-| $O_i$ 累加器 | $B_r \times d$ | $B_r \cdot d$ |
+| $u_i$ 累加器 | $B_r \times d$ | $B_r \cdot d$ |
 
 因此需要满足：
 
@@ -73,7 +76,14 @@ $$
 2 B_r d + 2 B_c d + B_r B_c \leq M
 $$
 
-通常取 $B_c = \lceil M / (4d) \rceil$，$B_r = \min\left(\lceil M / (4d) \rceil, d\right)$，以确保所有数据能驻留 SRAM。
+论文中以 $M/(4d)$ 的量级选列宽，适于分析渐近开销。直接取整不能保证满足上面的五项预算。设 $d=64$，$M=16384$，先取 $B_c=64$，留给行块的空间最多支持 $\lfloor(M-2B_cd)/(2d+B_c)\rfloor=42$ 行。
+
+| 行 × 列 | Q 和输出 | K 和 V | 分数块 | 合计 |
+| --- | --- | --- | --- | --- |
+| 64 × 64 | 8192 | 8192 | 4096 | 20480，超出 |
+| 32 × 64 | 4096 | 8192 | 2048 | 14336，满足 |
+
+这里仅检验不等式。具体设备能启动哪些分块，继续看[调度与分块](/flashattention/02-core-algorithm/02-tiling-strategy/)。
 
 ### 2.4 分块计算示意图
 
@@ -171,7 +181,7 @@ $$
 
 ### 3.3 一般递推公式（核心）
 
-将上述推导推广到 $T_c$ 个块的情形。设处理到第 $j$ 个 K/V 块后的状态为 $(m^{(j)}, l^{(j)}, O^{(j)})$，则递推关系为：
+将上述推导推广到 $T_c$ 个块的情形。设处理到第 $j$ 个 K/V 块后的状态为 $(m^{(j)}, l^{(j)}, u^{(j)})$，则递推关系为：
 
 **Step 1 - 更新全局最大值：**
 
@@ -192,25 +202,25 @@ $$
 **Step 3 - 更新输出累加器：**
 
 $$
-O^{(j)} = \text{diag}\left(\exp\left(m^{(j-1)} - m^{(j)}\right)\right) \cdot O^{(j-1)} + \exp\left(S_{ij} - m^{(j)}\right) \cdot V_j
+u^{(j)} = \text{diag}\left(\exp\left(m^{(j-1)} - m^{(j)}\right)\right) \cdot u^{(j-1)} + \exp\left(S_{ij} - m^{(j)}\right) \cdot V_j
 $$
 
-这里 $O^{(j)}$ 存储的是**未归一化**的加权和。第一项将旧累加器的每一行乘以校正因子 $\exp(m^{(j-1)} - m^{(j)})$；第二项是当前块的贡献。
+这里 $u^{(j)}$ 存储的是**未归一化**的加权和。第一项将旧累加器的每一行乘以校正因子 $\exp(m^{(j-1)} - m^{(j)})$；第二项是当前块的贡献。
 
 **最终输出：**
 
 所有 $T_c$ 个块处理完毕后：
 
 $$
-O_i = \text{diag}\left(\frac{1}{l^{(T_c)}}\right) \cdot O^{(T_c)}
+O_i = \text{diag}\left(\frac{1}{l^{(T_c)}}\right) \cdot u^{(T_c)}
 $$
 
 ### 3.4 正确性证明（简要）
 
-我们通过归纳法证明，处理完前 $j$ 个块后，$O^{(j)}$ 满足：
+我们通过归纳法证明，处理完前 $j$ 个块后，$u^{(j)}$ 满足：
 
 $$
-O^{(j)} = \sum_{t=1}^{j} \exp\left(S_{it} - m^{(j)}\right) \cdot V_t
+u^{(j)} = \sum_{t=1}^{j} \exp\left(S_{it} - m^{(j)}\right) \cdot V_t
 $$
 
 $$
@@ -224,70 +234,42 @@ m^{(1)} = \text{rowmax}(S_{i1}), \quad l^{(1)} = \text{rowsum}(\exp(S_{i1} - m^{
 $$
 
 $$
-O^{(1)} = \exp(S_{i1} - m^{(1)}) \cdot V_1
+u^{(1)} = \exp(S_{i1} - m^{(1)}) \cdot V_1
 $$
 
 显然成立。
 
 **归纳步骤** ($j-1 \to j$)：
 
-假设 $O^{(j-1)} = \sum_{t=1}^{j-1} \exp(S_{it} - m^{(j-1)}) \cdot V_t$，则：
+假设 $u^{(j-1)} = \sum_{t=1}^{j-1} \exp(S_{it} - m^{(j-1)}) \cdot V_t$，则：
 
 $$
-\text{diag}(\exp(m^{(j-1)} - m^{(j)})) \cdot O^{(j-1)} = \sum_{t=1}^{j-1} \exp(S_{it} - m^{(j)}) \cdot V_t
+\text{diag}(\exp(m^{(j-1)} - m^{(j)})) \cdot u^{(j-1)} = \sum_{t=1}^{j-1} \exp(S_{it} - m^{(j)}) \cdot V_t
 $$
 
 加上当前块的贡献 $\exp(S_{ij} - m^{(j)}) \cdot V_j$ 后：
 
 $$
-O^{(j)} = \sum_{t=1}^{j} \exp(S_{it} - m^{(j)}) \cdot V_t
+u^{(j)} = \sum_{t=1}^{j} \exp(S_{it} - m^{(j)}) \cdot V_t
 $$
 
-归纳完成。最终 $O_i = O^{(T_c)} / l^{(T_c)}$ 即为标准 Attention 的精确结果。
+归纳完成。最终 $O_i = u^{(T_c)} / l^{(T_c)}$ 即为标准 Attention 的精确结果。
 
 ### 3.5 Online Softmax 增量更新流程图
 
+每一行单独更新。记旧最大值为 m，新最大值为 m′，历史校正因子为 α。
+
 ```mermaid
-graph LR
-    subgraph init["初始化"]
-        S0["m = -inf, l = 0, O = 0"]
-    end
-
-    subgraph block1["处理 K_1, V_1"]
-        C1_1["S_i1 = Q_i * K_1^T / sqrt(d)"]
-        C1_2["m_new = max(m, rowmax(S_i1))"]
-        C1_3["l = exp(m - m_new) * l + rowsum(exp(S_i1 - m_new))"]
-        C1_4["O = exp(m - m_new) * O + exp(S_i1 - m_new) * V_1"]
-        C1_5["m = m_new"]
-        C1_1 --> C1_2 --> C1_3 --> C1_4 --> C1_5
-    end
-
-    subgraph block2["处理 K_2, V_2"]
-        C2_1["S_i2 = Q_i * K_2^T / sqrt(d)"]
-        C2_2["m_new = max(m, rowmax(S_i2))"]
-        C2_3["l = exp(m - m_new) * l + rowsum(exp(S_i2 - m_new))"]
-        C2_4["O = exp(m - m_new) * O + exp(S_i2 - m_new) * V_2"]
-        C2_5["m = m_new"]
-        C2_1 --> C2_2 --> C2_3 --> C2_4 --> C2_5
-    end
-
-    subgraph blockJ["处理 K_j, V_j (一般情形)"]
-        CJ_1["S_ij = Q_i * K_j^T / sqrt(d)"]
-        CJ_2["m_new = max(m, rowmax(S_ij))"]
-        CJ_3["l = exp(m - m_new) * l + rowsum(exp(S_ij - m_new))"]
-        CJ_4["O = exp(m - m_new) * O + exp(S_ij - m_new) * V_j"]
-        CJ_5["m = m_new"]
-        CJ_1 --> CJ_2 --> CJ_3 --> CJ_4 --> CJ_5
-    end
-
-    subgraph final["最终归一化"]
-        F1["O_i = O / l"]
-    end
-
-    S0 -->|"状态传递"| C1_1
-    C1_5 -->|"状态传递"| C2_1
-    C2_5 -->|"..."| CJ_1
-    CJ_5 -->|"所有块处理完毕"| F1
+flowchart TD
+    S["当前分数和旧 m"] --> M["取较大的 m′"]
+    M --> A["α = exp(m − m′)"]
+    M --> B["当前权重 P = exp(S − m′)"]
+    A --> L["ℓ′ = αℓ + sum(P)"]
+    A --> U["u′ = αu + PV"]
+    B --> L
+    B --> U
+    L --> O["最后一块结束后 O = u′ / ℓ′"]
+    U --> O
 ```
 
 每加入一个 K/V 块，状态 $(m, l, O)$ 都要更新。指数校正因子 $\exp(m_{\text{old}} - m_{\text{new}})$ 把历史累积量换到新的最大值尺度，行末再归一化。
@@ -298,159 +280,71 @@ graph LR
 
 ### 4.1 Flash Attention Forward Pass
 
-```
-算法: Flash Attention 前向传播
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+这里采用 Q 为外层的稠密前向。每行至少有一个有效位置，省去 dropout 与边界处理。向量乘矩阵时，m、ℓ 和 α 沿列广播。
 
-输入: Q, K, V ∈ R^{N×d}
-      块大小 B_r, B_c（由 SRAM 大小 M 决定）
-输出: O ∈ R^{N×d}
-
-1.  将 Q 分为 T_r = ⌈N/B_r⌉ 个块: Q_1, Q_2, ..., Q_{T_r}
-    将 K 分为 T_c = ⌈N/B_c⌉ 个块: K_1, K_2, ..., K_{T_c}
-    将 V 分为 T_c = ⌈N/B_c⌉ 个块: V_1, V_2, ..., V_{T_c}
-
-2.  FOR i = 1 TO T_r:                         // 外层循环: 遍历 Q 块
-        (a) 从 HBM 加载 Q_i ∈ R^{B_r × d} 到 SRAM
-        (b) 在 SRAM 中初始化:
-            O_i ← 0 ∈ R^{B_r × d}            // 输出累加器
-            m_i ← (-∞) ∈ R^{B_r}             // 行最大值向量
-            l_i ← 0 ∈ R^{B_r}                // 行归一化因子
-
-        (c) FOR j = 1 TO T_c:                 // 内层循环: 遍历 K,V 块
-                (i)   从 HBM 加载 K_j, V_j ∈ R^{B_c × d} 到 SRAM
-
-                (ii)  在 SRAM 中计算注意力分数:
-                      S_ij ← Q_i · K_j^T / √d    ∈ R^{B_r × B_c}
-
-                (iii) 计算当前块的行最大值:
-                      m_ij ← rowmax(S_ij)          ∈ R^{B_r}
-
-                (iv)  计算当前块的局部 softmax（未归一化）:
-                      P_ij ← exp(S_ij - m_ij)      ∈ R^{B_r × B_c}
-
-                (v)   计算当前块的行和:
-                      l_ij ← rowsum(P_ij)           ∈ R^{B_r}
-
-                (vi)  更新全局最大值:
-                      m_new ← max(m_i, m_ij)        ∈ R^{B_r}
-
-                (vii) 更新全局归一化因子:
-                      l_new ← exp(m_i - m_new) · l_i + exp(m_ij - m_new) · l_ij
-
-                (viii)更新输出累加器（含历史校正）:
-                      O_i ← diag(l_i / l_new) · exp(m_i - m_new) · O_i
-                            + diag(1 / l_new) · exp(m_ij - m_new) · P_ij · V_j
-
-                (ix)  更新状态:
-                      m_i ← m_new
-                      l_i ← l_new
-
-        (d) 将 O_i 从 SRAM 写回 HBM
-
-3.  RETURN O = [O_1; O_2; ...; O_{T_r}]
+```text
+for 每个 Q 行块:
+    m, ℓ, u = −∞, 0, 0
+    for 每个 KV 列块:
+        S = Q @ K.T / sqrt(d)
+        m_new = max(m, rowmax(S))
+        α = exp(m - m_new)
+        P = exp(S - m_new)
+        ℓ = α * ℓ + rowsum(P)
+        u = α * u + P @ V
+        m = m_new
+    O = u / ℓ
+    写回 O，反向需要时一并保存 m + log(ℓ)
 ```
 
-> **注意**：上述伪代码中第 (viii) 步将归一化融入了累加过程。等价的写法是保持 $O_i$ 为未归一化的累积量，最后再做一次归一化（Flash Attention v2 采用此策略以减少非矩阵乘法运算）。
+每轮都保存已归一化输出也是等价写法，但要在新块到来时先恢复它的相对权重。上面始终保存未归一化的 u，避免每轮除法。
 
 ### 4.2 关于 Dropout 和 Mask 的处理
 
-在实际实现中，Flash Attention 还需要处理：
-
-- **Causal Mask**：在计算 $S_{ij}$ 后，将未来位置（$j > i$）设为 $-\infty$
-- **Dropout**：在 $P_{ij}$ 上应用 Dropout mask，需要在 SRAM 中即时生成随机数（使用 Philox PRNG）
-- **Softmax Scaling**：$S_{ij}$ 除以 $\sqrt{d}$ 在计算 $Q_i K_j^T$ 后立即执行
+缩放只应用一次。因果或窗口掩码会指定每行可见的列，完全被屏蔽的块不能直接计算 `exp(−∞ − (−∞))`。使用 dropout 时，概率分母仍按有效分数计算，乘 V 的权重要应用随机掩码与相应缩放。具体实现见[因果与局部遮蔽](/flashattention/06-advanced-features/01-causal-and-masking/)。
 
 ---
 
 ## 5. 内存复杂度分析
 
-### 5.1 标准 Attention 的内存占用
+### 5.1 显式中间矩阵
 
-标准 Attention 需要在 HBM 中存储以下中间矩阵：
-
-| 矩阵 | 尺寸 | 用途 |
-|-------|------|------|
-| $S = QK^T / \sqrt{d}$ | $N \times N$ | 注意力分数 |
-| $P = \text{softmax}(S)$ | $N \times N$ | 注意力权重 |
-| $O = PV$ | $N \times d$ | 输出 |
-
-**总额外内存**：$O(N^2)$（主要是 $S$ 和 $P$ 矩阵）
-
-对于多头注意力，总占用为 $O(B \cdot h \cdot N^2)$，其中 $B$ 是 batch size，$h$ 是 head 数量。
+只算单头前向额外存储，排除 Q、K、V 和 O。如果同时保留两张 FP16 的 N×N 矩阵 S 和 P，需要 `4N²` 字节。若复用同一块存储，只保留一张，容量就减半。
 
 ### 5.2 Flash Attention 的内存占用
 
-Flash Attention 只需要在 HBM 中额外存储：
-
-| 数据 | 尺寸 | 用途 |
-|------|------|------|
-| $m$ 向量 | $N$ | 每行的最大值 |
-| $l$ 向量 | $N$ | 每行的归一化因子 |
-| $O$ 矩阵 | $N \times d$ | 输出 |
-
-**总额外内存**：$O(N)$
-
-中间计算过程中，SRAM 中的临时数据（$S_{ij}, P_{ij}$ 等）不计入 HBM 占用，因为它们始终驻留在 SRAM 中且被即时覆盖。
+片上只保留当前块和行状态。若训练时写出每行一个 FP32 的 LSE 供反向重建概率，其额外容量为 `4N` 字节。这里只比较这些对象，不包含其他临时区或随机数状态。
 
 ### 5.3 内存节省的量化分析
 
-$$
-\text{内存节省比} = \frac{O(N^2)}{O(N)} = O(N)
-$$
-
-这意味着对于序列长度 $N = 16384$，Flash Attention 的额外内存占用相比标准 Attention 减少约 **16384 倍**。具体数值：
-
-| 序列长度 $N$ | 标准 Attention 额外内存 (fp16) | Flash Attention 额外内存 (fp16) |
-|-------------|-------------------------------|--------------------------------|
-| 1024 | 2 MB | 4 KB |
-| 4096 | 32 MB | 16 KB |
-| 16384 | 512 MB | 64 KB |
-| 65536 | 8 GB | 256 KB |
-
-> 上表仅计算单个 head 的额外内存开销（不含 Q, K, V, O 本身）。
+| N | 两张 FP16 矩阵 | 一张 FP16 矩阵 | 一列 FP32 LSE |
+| --- | --- | --- | --- |
+| 1024 | 4 MiB | 2 MiB | 4 KiB |
+| 4096 | 64 MiB | 32 MiB | 16 KiB |
+| 16384 | 1024 MiB | 512 MiB | 64 KiB |
+| 65536 | 16 GiB | 8 GiB | 256 KiB |
 
 ### 5.4 内存使用对比图
 
-```mermaid
-graph TB
-    subgraph standard["标准 Attention - O(N^2) 内存"]
-        direction TB
-        S_HBM["HBM 中分配 S 矩阵 (N x N)"]
-        P_HBM["HBM 中分配 P 矩阵 (N x N)"]
-        O_STD["HBM 中分配 O 矩阵 (N x d)"]
+N=16384 时，两张矩阵与一列 LSE 的容量比为 16384，一张矩阵与一列 LSE 的比为 8192。这个比值只针对表中对象。
 
-        S_HBM --> P_HBM --> O_STD
-
-        MEM_STD["总额外 HBM 占用 - 2 * N^2"]
-        O_STD --> MEM_STD
-    end
-
-    subgraph flash["Flash Attention - O(N) 内存"]
-        direction TB
-        M_VEC["HBM 中仅存 m 向量 (N)"]
-        L_VEC["HBM 中仅存 l 向量 (N)"]
-        O_FA["HBM 中分配 O 矩阵 (N x d)"]
-
-        SRAM_BLK["SRAM 中临时存放 S_ij (B_r x B_c)"]
-
-        M_VEC --> O_FA
-        L_VEC --> O_FA
-        SRAM_BLK -->|"即时计算, 不写回 HBM"| O_FA
-
-        MEM_FA["总额外 HBM 占用 - 2 * N"]
-        O_FA --> MEM_FA
-    end
-
-    subgraph comparison["内存节省"]
-        RATIO["节省比 = N^2 / N = N 倍"]
-        EXAMPLE["N=16384 时 - 512 MB vs 64 KB"]
-    end
-
-    MEM_STD -->|"对比"| RATIO
-    MEM_FA -->|"对比"| RATIO
-    RATIO --> EXAMPLE
-```
+{{< stateboard >}}
+title: "长度 16384 的单头额外容量"
+rows: ["对象", "存储量", "相比 LSE"]
+steps:
+  - title: "同时保存分数和概率"
+    detail: "两张 FP16 矩阵各占 512 MiB。"
+    cells: [["S 和 P"], ["1024 MiB"], ["16384 倍"]]
+    focus: [[1, 0]]
+  - title: "复用一个缓冲区"
+    detail: "若两张矩阵的生存期不重叠，可使用同一缓冲区。"
+    cells: [["S 或 P"], ["512 MiB"], ["8192 倍"]]
+    focus: [[1, 0]]
+  - title: "按行保留统计量"
+    detail: "每行一个 FP32，合计 65536 字节。"
+    cells: [["LSE"], ["64 KiB"], ["1 倍"]]
+    focus: [[1, 0]]
+{{< /stateboard >}}
 
 ---
 
@@ -488,29 +382,12 @@ FA1 的定理 2 使用 $d \le M \le Nd$ 的两级存储模型，其中 $M$ 按�
 
 ### 7.1 循环顺序的调换
 
-这是 v1 到 v2 最核心的架构改变。
-
-**Flash Attention v1**：
-- 外层循环遍历 K, V 块（$j = 1, \ldots, T_c$）
-- 内层循环遍历 Q 块（$i = 1, \ldots, T_r$）
-- 问题：每个 Q 块的 $O_i, m_i, l_i$ 在每次外层迭代都需要从 HBM 读出再写回
-
-**Flash Attention v2**：
-- 外层循环遍历 Q 块（$i = 1, \ldots, T_r$）
-- 内层循环遍历 K, V 块（$j = 1, \ldots, T_c$）
-- 优势：$Q_i$ 加载一次后在 SRAM 中固定，$O_i, m_i, l_i$ 全程在 SRAM 寄存器中更新
-
-```
-v1 的循环结构:                    v2 的循环结构:
-━━━━━━━━━━━━━━━━━━━              ━━━━━━━━━━━━━━━━━━━
-FOR j in K,V blocks:              FOR i in Q blocks:
-  Load K_j, V_j                     Load Q_i
-  FOR i in Q blocks:                Init O_i, m_i, l_i in SRAM
-    Load Q_i, O_i, m_i, l_i        FOR j in K,V blocks:
-    Compute and update                Load K_j, V_j
-    Write O_i, m_i, l_i              Compute and update (in SRAM)
-                                    Write O_i to HBM
-```
+| 观察同一个前向任务 | FA1 论文算法 | FA2 前向 |
+| --- | --- | --- |
+| 固定的块 | 一对 K、V | 一组 Q 行 |
+| 内层扫描 | 依次读取 Q 行块 | 依次读取 K、V 列块 |
+| 每步更新 | 读回并更新部分输出 | 在片上更新 m、ℓ、u |
+| 结束时 | 最后一次更新得到 O | 归一化得到 O，再写回 |
 
 ### 7.2 并行性的提升
 
@@ -534,89 +411,47 @@ $$
 
 其中 $\text{diag}(l_i / l_{\text{new}})$ 涉及逐元素除法等非矩阵乘法操作，这些操作在 Tensor Core 上效率极低。
 
-**v2 的改进**：延迟归一化，将 $O_i$ 保持为未归一化的累加量：
+在本文采用的 FA2 写法中，未归一化的累加量记作 $u_i$。
 
 $$
-O_i \leftarrow \exp(m_i - m_{\text{new}}) \cdot O_i + \exp(S_{ij} - m_{\text{new}}) \cdot V_j
+u_i \leftarrow \exp(m_i - m_{\text{new}}) \cdot u_i + \exp(S_{ij} - m_{\text{new}}) \cdot V_j
 $$
 
-只在最终输出时做一次归一化 $O_i \leftarrow O_i / l_i$。这消除了内层循环中的 $\text{diag}(l_i / l_{\text{new}})$ 和 $\text{diag}(1/l_{\text{new}})$ 运算。
+只在最终输出时做一次归一化 $O_i \leftarrow u_i / l_i$。这消除了内层循环中的 $\text{diag}(l_i / l_{\text{new}})$ 和 $\text{diag}(1/l_{\text{new}})$ 运算。
 
 ### 7.4 Warp 级别的工作划分
 
-Flash Attention v2 对 GPU warp 的工作进行了更精细的划分：
-
-**前向传播**：
-- **Warp Group 1**：负责计算 $Q_i K_j^T$（GEMM 操作）
-- **Warp Group 2**：负责计算 $P_{ij} V_j$（GEMM 操作）
-- 两组 warp 之间通过共享内存通信，形成流水线
-
-**反向传播**：
-- 类似的 warp 分工用于 $dQ$, $dK$, $dV$ 的计算
-
-这种划分避免了 warp 间的同步开销，最大化了 Tensor Core 的利用率。
+一个 warp 是一组 32 个线程。FA2 前向把不同的 Q 行分给不同 warp，它们共享 K 和 V，每组负责自己的输出行。这样可以减少把多个 warp 的部分结果写到共享内存再归并的工作。见 [FA2 论文第 3 节](https://arxiv.org/abs/2307.08691)。Hopper 上的搬运组和计算组属于[另一层实现](/flashattention/03-cuda-kernel/02-kernel-architecture-sm90/)。
 
 ### 7.5 性能对比总结
 
-| 指标 | Flash Attention v1 | Flash Attention v2 |
-|------|-------------------|-------------------|
-| 外层循环 | K, V 块 | Q 块 |
-| 并行维度 | $B \times h$ | $B \times h \times T_r$ |
-| 非 GEMM 操作 | 内层循环中有 rescaling | 仅最终归一化 |
-| Warp 分工 | 无特殊划分 | $QK^T$ 和 $PV$ 分别分配 |
-| 相对 v1 加速 | 1x (基准) | **约 2x** |
-| A100 前向 FLOPs 利用率 | ~30-50% | ~60-70% |
+更多独立的 Q 块和更少的跨 warp 归并有助于提高利用率。实际差别取决于长度、头维和设备，参见[统一计时与工作量口径](/flashattention/07-usage-tutorial/04-benchmarking/)。
 
 ### 7.6 v1 与 v2 架构对比
 
 {{< stateboard >}}
-title: "循环次序决定哪一块驻留"
-rows: ["当前 Q", "当前 KV", "保留或回写"]
+title: "两个 Q 块与两对 KV 的访问次序"
+rows: ["循环", "FA1 固定 KV", "FA2 固定 Q"]
 steps:
-  - title: "FA1 先读 KV0"
-    detail: "原始 FA1 算法把 KV0 装入片上，依次更新 Q0、Q1 对应的部分输出。"
-    cells: [["Q0 → Q1"], ["KV0"], ["回写 O"]]
-    focus: [[1, 0]]
-  - title: "FA1 再读 KV1"
-    detail: "再次更新相同的 Q 块时，取回部分输出与归一化统计量。"
-    cells: [["Q0 → Q1"], ["KV1"], ["读回 O"]]
+  - title: "第一轮"
+    detail: "以 Q0、Q1 和 KV0、KV1 的稠密前向为例，FA2 这一列只跟一个负责 Q0 的任务。"
+    cells: [["第一轮"], ["Q0 × KV0"], ["Q0 × KV0"]]
     focus: [[1, 0], [2, 0]]
-  - title: "FA2 固定 Q0"
-    detail: "FA2 前向将 Q 行块分给独立线程块。固定 Q0 后迭代 KV0、KV1，在片上累计 O0。"
-    cells: [["Q0"], ["KV0 → KV1"], ["保留 O0"]]
-    focus: [[0, 0], [2, 0]]
-  - title: "FA2 写回这一行块"
-    detail: "遍历完 Q0 可见的 KV 块，完成归一化并写回 O0。"
-    cells: [["Q0"], ["结束"], ["写回 O0"]]
-    focus: [[2, 0]]
+  - title: "第二轮"
+    detail: "FA1 继续消费 KV0。FA2 保留 Q0 的行状态，换入 KV1。"
+    cells: [["第二轮"], ["Q1 × KV0"], ["Q0 × KV1"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "写回"
+    detail: "FA1 还需处理 KV1，FA2 的另一个独立任务处理 Q1。"
+    cells: [["当前结果"], ["部分输出"], ["完整 O0"]]
+    focus: [[1, 0], [2, 0]]
 {{< /stateboard >}}
 
 ---
 
 ## 总结
 
-把结果、存储和传输分别计量：
-
-1. **分块策略（Tiling）**：将 $N \times N$ 的注意力计算拆解为 $B_r \times B_c$ 的小块，使所有中间数据可以驻留在 GPU SRAM 中。
-
-2. **Online Softmax**：通过维护增量更新的统计量 $(m, l, O)$，在仅遍历一次数据的情况下精确计算 Softmax，无需实例化完整的 $N \times N$ 矩阵。其核心递推公式为：
-
-$$
-m^{(j)} = \max(m^{(j-1)}, \text{rowmax}(S_{ij}))
-$$
-
-$$
-l^{(j)} = e^{m^{(j-1)} - m^{(j)}} l^{(j-1)} + \text{rowsum}(e^{S_{ij} - m^{(j)}})
-$$
-
-$$
-O^{(j)} = \text{diag}(e^{m^{(j-1)} - m^{(j)}}) O^{(j-1)} + e^{S_{ij} - m^{(j)}} V_j
-$$
-
-3. **IO 复杂度最优**：将 HBM 访问从标准实现的 $\Theta(Nd + N^2)$ 降低到 $\Theta(N^2 d^2 / M)$，在 SRAM 大小 $M = \Theta(Nd)$ 时达到最优的 $\Theta(Nd)$。
-
-Flash Attention v2 在此基础上，通过调换循环顺序、减少非矩阵乘法运算和优化 warp 分工，实现了约 2 倍的额外加速，使前向传播在 A100 上达到了约 60-70% 的理论 FLOPs 利用率。
-
+每当最大值提高，旧的指数和与向量加权和都乘相同的校正因子。整个 Q 行块处理完毕才把两者相除。这样可以省去完整分数矩阵的存储，仍要支付跨块重复读入的成本。
 ---
 
 ## 导航

@@ -1,5 +1,6 @@
 ---
 title: "模块与层"
+description: "沿一次隐藏状态投影追踪拆头、合头和跨层残差，比较前置与后置归一化。"
 weight: 3
 ---
 
@@ -17,32 +18,15 @@ weight: 3
 
 ## 1. 概述
 
-Flash Attention 不仅提供底层的 Attention 计算函数，还封装了一系列生产可用的 `nn.Module` 组件。这些模块在 `flash_attn/modules/` 和 `flash_attn/layers/` 目录下，形成从 Attention 计算到完整 Transformer 层的组件栈：
+设输入为 [B,S,D]，依次表示批量、序列长度、每个位置的隐藏维度。Block 把注意力和前馈网络接起来，MHA 负责投影和合头，底层函数才计算注意力。下图画的是启用 FlashAttention 的示例分支。
 
 ```mermaid
-graph TB
-    subgraph layers["组件栈（自底向上）"]
-        L1["Flash Attention CUDA 内核"]
-        L2["flash_attn_func / flash_attn_kvpacked_func"]
-        L3["FlashSelfAttention / FlashCrossAttention"]
-        L4["MHA（Multi-Head Attention）"]
-        L5["Block / ParallelBlock"]
-    end
-
-    L1 --> L2
-    L2 --> L3
-    L3 --> L4
-    L4 --> L5
-
-    subgraph support["辅助组件"]
-        R["RotaryEmbedding"]
-        M["Mlp / GatedMlp"]
-        N["LayerNorm / RMSNorm"]
-    end
-
-    R --> L4
-    M --> L5
-    N --> L5
+flowchart TD
+    B["Block"] --> M["MHA · 准备 QKV"]
+    B --> L["MLP · 逐位置变换"]
+    M --> A["注意力模块选择布局"]
+    A --> F["FA2 公开函数"]
+    F --> E["CUDA 扩展"]
 ```
 
 | 模块 | 文件路径 | 功能 |
@@ -86,14 +70,18 @@ class FlashSelfAttention(nn.Module):
 
 **forward 签名**：
 
-```python
+接口签名节选，省略函数体。
+
+```text
 def forward(self, qkv, causal=None, cu_seqlens=None, max_seqlen=None):
     # qkv: (B, S, 3, H, D) 或 (total, 3, H, D) (varlen 模式)
 ```
 
 根据 `cu_seqlens` 是否为 `None` 自动路由到标准或 Varlen 版本：
 
-```python
+以下为函数内部的源码摘录，需要所在的调用上下文。
+
+```text
 if unpadded:  # cu_seqlens is not None
     return flash_attn_varlen_qkvpacked_func(qkv, cu_seqlens, max_seqlen, ...)
 else:
@@ -106,7 +94,9 @@ else:
 
 `FlashCrossAttention`（`flash_attn/modules/mha.py:133-227`）类似，但使用 KVPacked 格式：
 
-```python
+接口签名节选，省略函数体。
+
+```text
 def forward(self, q, kv, causal=None, cu_seqlens=None, max_seqlen=None,
             cu_seqlens_k=None, max_seqlen_k=None):
     # q: (B, Sq, H, D)
@@ -137,7 +127,9 @@ class SelfAttention(nn.Module):
 
 `MHA`（`flash_attn/modules/mha.py:373-481`）是完整的 Multi-Head Attention 模块，集成了线性投影、RoPE、Attention 计算和输出投影：
 
-```python
+接口签名节选，省略函数体。
+
+```text
 class MHA(nn.Module):
     def __init__(
         self,
@@ -196,24 +188,12 @@ else:
 
 {{< trace >}}
 title: "一批隐藏状态如何经过自注意力层"
-actors: ["隐藏状态", "QKV 投影", "注意力", "输出投影"]
+actors: ["调用者", "投影", "注意力", "输出投影"]
 steps:
-  - from: 0
-    to: 1
-    label: "输入 [B,S,D]"
-    detail: "以等长批次、自注意力和相同 Q/KV 头数为例。"
-  - from: 1
-    to: 2
-    label: "分出 Q、K、V"
-    detail: "投影输出可整理为 [B,S,3,H,d]，其中 H×d=D。打包接口按第三维区分三种向量。"
-  - from: 2
-    to: 3
-    label: "合并每个头"
-    detail: "各个头在序列维完成注意力，每个位置得到 [H,d] 的结果，reshape 回 D。"
-  - from: 3
-    to: 0
-    label: "写出新表示"
-    detail: "输出线性层混合来自不同头的信息，返回 [B,S,D]。"
+  - {from: 0, to: 1, label: "输入 [B,S,D]", detail: "假设 Q、K、V 有相同头数 H，D=H×d。"}
+  - {from: 1, to: 2, label: "[B,S,3,H,d]", detail: "第三个轴依次区分 Q、K、V。"}
+  - {from: 2, to: 3, label: "[B,S,H,d]", detail: "每个头得到自己的注意力结果，合并最后两维得到 D。"}
+  - {from: 3, to: 0, label: "返回 [B,S,D]", detail: "输出投影混合各个头的信息。"}
 {{< /trace >}}
 
 ### 3.4 推理快速路径
@@ -288,7 +268,9 @@ $$\text{RoPE}(x, m) = x \odot \cos(m\theta) + \text{rotate\_half}(x) \odot \sin(
 
 ### 4.2 构造函数
 
-```python
+接口签名节选，省略函数体。
+
+```text
 class RotaryEmbedding(torch.nn.Module):
     def __init__(
         self,
@@ -354,7 +336,9 @@ q, kv = rotary_emb(q, kv)  # 分别应用
 
 RoPE 的高效实现通过 Triton 内核完成，但包装在自定义 `torch.autograd.Function` 中以支持梯度：
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 # flash_attn/layers/rotary.py:38-90
 class ApplyRotaryEmb(torch.autograd.Function):
     @staticmethod
@@ -394,7 +378,9 @@ if cos_k is None and sin_k is None and qkv.is_contiguous():
 
 `Block`（`flash_attn/modules/block.py:21-256`）是完整的 Transformer 层，组合了 Attention（mixer）、MLP 和 LayerNorm：
 
-```python
+接口签名节选，省略函数体。
+
+```text
 class Block(nn.Module):
     def __init__(
         self,
@@ -418,19 +404,18 @@ class Block(nn.Module):
 
 ### 5.2 Pre-Norm 结构
 
-Block 默认使用 Pre-Norm 结构，但与标准实现略有不同以支持融合操作：
+先看常规前置归一化的一条残差支路。输入 x 一路直达加法，另一路经过归一化、注意力和 dropout 后也到达加法。
 
-**标准 Pre-Norm**：
-```
-LN → MHA → Dropout → Add → LN → MLP → Dropout → Add
+```mermaid
+flowchart TD
+    X["输入 x"] --> N["LayerNorm"]
+    N --> A["MHA 与 Dropout"]
+    X --> S["残差相加"]
+    A --> S
+    S --> F["下一次 LayerNorm"]
 ```
 
-**Flash Attention 的 Pre-Norm**：
-```
-Dropout → Add → LN → MHA → Dropout → Add → LN → MLP
-```
-
-这种重排使得 `Dropout → Add → LN` 可以融合为一个 Triton 内核（`layer_norm_fn`），显著减少内存访问。
+[FA2 的 Block 实现](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/flash_attn/modules/block.py) 可以把上一支路的 Dropout、Add 与下一次归一化放到同一段计算。因此一个块结束时，MLP 输出和仍待相加的残差可以分开返回。
 
 ```python
 # flash_attn/modules/block.py:124-153
@@ -457,31 +442,23 @@ if self.prenorm:
 
 ### 5.3 前向传播流程
 
-```python
+接口签名节选，省略函数体。
+
+```text
 # Block.forward 签名
 def forward(self, hidden_states, residual=None, mixer_subset=None, mixer_kwargs=None):
     # 返回: (hidden_states, residual) if prenorm
     # 返回: hidden_states              if postnorm
 ```
 
-```mermaid
-graph TD
-    subgraph prenorm["Pre-Norm 流程"]
-        I1["hidden_states, residual"] --> DA1["Dropout + Add + LN"]
-        DA1 --> MHA1["MHA（mixer）"]
-        MHA1 --> DA2["Dropout + Add + LN"]
-        DA2 --> MLP1["MLP"]
-        MLP1 --> O1["hidden_states, residual"]
-    end
+| 观察点 | Pre-Norm 的双输出形式 | Post-Norm |
+| --- | --- | --- |
+| 入口 | 上层输出和残差，首层允许无残差 | 一份隐藏状态 |
+| 归一化 | 在每个子层计算之前 | 在各残差加法之后 |
+| 层末 | 返回新分支值和残差 | 返回归一化后的隐藏状态 |
+| 最后一层之后 | 合并末支路与残差，再做末层归一化 | 按模型结构处理单个输出 |
 
-    subgraph postnorm["Post-Norm 流程"]
-        I2["hidden_states"] --> MHA2["MHA（mixer）"]
-        MHA2 --> DA3["Dropout + Add + LN"]
-        DA3 --> MLP2["MLP"]
-        MLP2 --> DA4["Dropout + Add + LN"]
-        DA4 --> O2["hidden_states"]
-    end
-```
+[两层训练例子](/flashattention/07-usage-tutorial/02-training-integration/) 关闭 dropout，能直接核对最后一次相加。
 
 ### 5.4 残差 FP32 精度
 
@@ -513,7 +490,9 @@ self.drop_path2 = StochasticDepth(drop_path2, mode="row")
 
 `ParallelMHA`（`flash_attn/modules/mha.py:707-`）是 `MHA` 的张量并行版本，用于多 GPU 训练：
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 class ParallelMHA(nn.Module):
     def __init__(
         self,
@@ -558,24 +537,15 @@ class ParallelBlock(nn.Module):
 **标准 Block vs ParallelBlock**：
 
 ```mermaid
-graph LR
-    subgraph serial["Block（串行）"]
-        direction TB
-        S1["LN"] --> S2["MHA"]
-        S2 --> S3["Add"]
-        S3 --> S4["LN"]
-        S4 --> S5["MLP"]
-        S5 --> S6["Add"]
-    end
-
-    subgraph parallel["ParallelBlock（并行）"]
-        direction TB
-        P1["LN"] --> P2["MHA"]
-        P1 --> P3["MLP"]
-        P2 --> P4["Add"]
-        P3 --> P4
-    end
+flowchart TD
+    X["共同输入"] --> A["注意力支路"]
+    X --> B["MLP 支路"]
+    A --> C["合并两个分支与残差"]
+    B --> C
+    X --> C
 ```
+
+串行 Block 的 MLP 需要前面的注意力结果。这里两条支路只依赖共同输入，能否在设备上同时运行取决于具体调度。
 
 ParallelBlock 中 Attention 和 MLP 共享同一个 LN 输出（或使用 `tied_norm=False` 时各自有独立的 LN），两路并行计算后的结果相加：
 

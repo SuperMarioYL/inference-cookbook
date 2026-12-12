@@ -1,5 +1,6 @@
 ---
 title: "Saved Tensors Hooks"
+description: "以一次平方运算观察默认版本检查、打包恢复与检查点重算各自留下的数据。"
 weight: 8
 ---
 
@@ -149,26 +150,45 @@ Variable SavedVariable::unpack(std::shared_ptr<Node> saved_for) const {
 ```
 
 {{< stateboard >}}
-title: "保存的张量在解包前发生了什么"
-rows: ["保存时版本", "当前版本", "读取"]
+title: "普通保存与自定义打包"
+rows: ["时刻", "默认保存", "自定义副本"]
 steps:
-  - title: "前向保存"
-    detail: "无 pack/unpack hooks 的普通模式下，SavedVariable 捕获张量及当时的版本号。"
-    cells: [["0"], ["0"], ["待反向"]]
-    focus: [[0, 0], [1, 0]]
-  - title: "经过原地写"
-    detail: "示例假设同一存储的版本由一次合法的原地操作从 0 增到 1。"
-    cells: [["0"], ["1"], ["待反向"]]
+  - title: "保存 x=2"
+    detail: "普通模式记录版本。这里的打包函数显式复制数值。"
+    cells: [["保存"], ["版本 0"], ["值 2"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "合法的原地修改"
+    detail: "修改原张量时，副本不受影响。"
+    cells: [["修改"], ["版本 1"], ["值 2"]]
     focus: [[1, 0]]
-  - title: "反向解包"
-    detail: "算子的梯度公式需要原值，版本不一致触发错误，避免使用已改写的数据计算梯度。"
-    cells: [["0"], ["1"], ["版本错误"]]
-    focus: [[2, 0]]
+  - title: "请求反向数据"
+    detail: "普通保存检测到版本不一致。此处的自定义解包取回仍为 2 的副本。"
+    cells: [["取回"], ["版本错误"], ["原值 2"]]
+    focus: [[1, 0], [2, 0]]
 {{< /stateboard >}}
+
+```python
+import torch
+
+x = torch.tensor(2., requires_grad=True)
+def pack(t):
+    return t.detach().clone()
+def unpack(saved):
+    return saved
+
+with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+    loss = x.square()
+with torch.no_grad():
+    x.add_(1)
+loss.backward()
+assert x.grad.item() == 4
+```
+
+此处为便于观察刻意修改原值。pack 只返回共享存储的视图就不能保证恢复旧值。实际打包还须保持梯度公式所需的形状、类型与设备。
 
 ### 1.4 版本检查机制
 
-版本检查是 autograd 安全性的关键保障。每个张量都有一个版本计数器（`VersionCounter`），每次 inplace 操作都会递增。`SavedVariable` 在保存时记录版本号，在恢复时对比：
+未注册打包钩子时，普通张量的 SavedVariable 在保存时记录版本号，解包时对照当前版本。以下为这一条件下的简化检查。
 
 ```cpp
 if (saved_version_ != current_version) {
@@ -285,24 +305,13 @@ Gradient checkpointing（梯度检查点）是一种经典的内存优化策略�
 
 {{< trace >}}
 title: "检查点何时重新执行前向"
-actors: ["前向", "检查点", "反向", "重算"]
+actors: ["调用者", "检查点区段", "反向引擎"]
 steps:
-  - from: 0
-    to: 1
-    label: "运行区段"
-    detail: "以 checkpoint(f, x, use_reentrant=False) 为例，保留随后能够重建计算所需的输入。"
-  - from: 1
-    to: 2
-    label: "跨过区段"
-    detail: "正常前向继续执行；区段中一部分供反向使用的激活无需一直驻留。"
-  - from: 2
-    to: 3
-    label: "请求中间值"
-    detail: "反向计算需要缺失的中间结果时，从保存的输入重新执行相应操作。"
-  - from: 3
-    to: 2
-    label: "交付激活"
-    detail: "非重入实现可以在所需中间量已经重建时停止重算，反向继续计算输入梯度。"
+  - {from: 0, to: 1, label: "传入 x", detail: "设区段计算 a=x.sin()，再返回 a.square()，采用非重入模式。"}
+  - {from: 1, to: 0, label: "交回平方结果", detail: "区段内部的部分中间值无需一直驻留。"}
+  - {from: 0, to: 2, label: "触发反向", detail: "计算平方的梯度需要知道 a。"}
+  - {from: 2, to: 1, label: "请求恢复 a", detail: "从保留的输入再次执行必要的前向操作。"}
+  - {from: 1, to: 2, label: "交回中间值", detail: "若启用提前停止，所需数据就绪后可以停止重算。"}
 {{< /trace >}}
 
 **内存复杂度对比**：
@@ -333,12 +342,15 @@ def checkpoint(function, *args, use_reentrant=True, **kwargs):
 
 ### 3.3 CheckpointFunction 实现原理
 
+此处切换到可重入实现的逻辑摘录。上面的图使用非重入路径，支持在需要的中间结果恢复后提前停止。具体差异见[检查点接口](https://docs.pytorch.org/docs/2.15/checkpoint.html)。
+
 ```python
 class CheckpointFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, run_function, preserve_rng_state, *args):
         # 1. 保存输入和函数引用（不保存中间激活值）
         ctx.run_function = run_function
+        ctx.preserve_rng_state = preserve_rng_state
         ctx.save_for_backward(*args)
 
         # 2. 保存 RNG 状态（确保重算时随机性一致）
@@ -359,7 +371,7 @@ class CheckpointFunction(torch.autograd.Function):
         # 1. 恢复 RNG 状态
         rng_devices = []
         if ctx.preserve_rng_state:
-            # ... 恢复 CPU 和 GPU 的随机状态
+            ...  # 省略恢复 CPU 和 GPU 随机状态的细节
 
         # 2. 分离输入并启用梯度追踪
         detached_inputs = detach_variable(inputs)
@@ -622,8 +634,6 @@ PyTorch 的张量保存与恢复机制形成了一个完整的层次体系：
 2. **saved_tensors_hooks**：中间层 API，允许自定义保存策略（如卸载到 CPU）
 3. **Gradient Checkpointing**：高层策略，以重算代替存储
 4. **Anomaly Detection**：调试工具，追踪异常梯度的来源
-
-
 
 **关键源码文件**：
 

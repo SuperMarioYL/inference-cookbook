@@ -1,8 +1,19 @@
 ---
 title: "数据类型与设备"
+description: "保持 NCHW 逻辑尺寸不变，用步幅解释 channels_last 如何改变物理布局。"
 weight: 3
 ---
 
+下面同一张图像有两个通道，高和宽各为 2。索引依次表示样本、通道、行、列。把数据改存为 channels_last 后，按原索引仍然读到相同数值。
+
+```python
+import torch
+x = torch.arange(8, dtype=torch.float32).reshape(1, 2, 2, 2)
+y = x.contiguous(memory_format=torch.channels_last)
+print(x.stride(), y.stride())  # (8, 4, 2, 1) (8, 1, 4, 2)
+assert x.shape == y.shape
+assert x[0, 1, 0, 0] == y[0, 1, 0, 0] == 4
+```
 > 难度：中级 | 前置知识：了解 TensorImpl 基本结构、C++ 枚举类型
 
 `dtype` 决定一个元素怎样编码，`device` 指出它在哪个设备上，`layout` 区分 strided、稀疏等表示。对普通 strided 张量，具体到某个元素的地址还要看 stride 和 storage offset。
@@ -44,69 +55,14 @@ enum class ScalarType : int8_t {
 
 ### 1.2 类型分类全景
 
-下图展示了 `ScalarType` 的完整分类树：
+| 常见类型 | 单元素字节数 | 常用场景 |
+| --- | --- | --- |
+| float32 | 4 | 浮点基准 |
+| float16、bfloat16 | 2 | 适用设备上的低精度计算 |
+| int64 | 8 | 索引 |
+| bool | 1 | 可见位置掩码 |
 
-```mermaid
-graph TD
-    ROOT["ScalarType"]
-
-    ROOT --> FP["浮点类型"]
-    ROOT --> INT["整数类型"]
-    ROOT --> CX["复数类型"]
-    ROOT --> QT["量化类型"]
-    ROOT --> BT["Bits 类型"]
-    ROOT --> BOOL["Bool"]
-
-    FP --> STD_FP["标准浮点"]
-    FP --> REDUCED["低精度浮点"]
-    FP --> FP8["Float8 族"]
-    FP --> FP4["Float4 族"]
-
-    STD_FP --> Float["Float - 32bit"]
-    STD_FP --> Double["Double - 64bit"]
-
-    REDUCED --> Half["Half - 16bit"]
-    REDUCED --> BF16["BFloat16 - 16bit"]
-
-    FP8 --> E5M2["Float8_e5m2"]
-    FP8 --> E4M3FN["Float8_e4m3fn"]
-    FP8 --> E5M2FNUZ["Float8_e5m2fnuz"]
-    FP8 --> E4M3FNUZ["Float8_e4m3fnuz"]
-    FP8 --> E8M0FNU["Float8_e8m0fnu"]
-
-    FP4 --> E2M1FN["Float4_e2m1fn_x2"]
-
-    INT --> SIGNED["有符号"]
-    INT --> UNSIGNED["无符号"]
-
-    SIGNED --> Char["Char - int8"]
-    SIGNED --> Short["Short - int16"]
-    SIGNED --> Int["Int - int32"]
-    SIGNED --> Long["Long - int64"]
-    SIGNED --> INT1_7["Int1 - Int7"]
-
-    UNSIGNED --> Byte["Byte - uint8"]
-    UNSIGNED --> UInt16["UInt16"]
-    UNSIGNED --> UInt32["UInt32"]
-    UNSIGNED --> UInt64["UInt64"]
-    UNSIGNED --> UINT1_7["UInt1 - UInt7"]
-
-    CX --> CH["ComplexHalf"]
-    CX --> CF["ComplexFloat"]
-    CX --> CD["ComplexDouble"]
-
-    QT --> QI8["QInt8"]
-    QT --> QU8["QUInt8"]
-    QT --> QI32["QInt32"]
-    QT --> QU4X2["QUInt4x2"]
-    QT --> QU2X4["QUInt2x4"]
-
-    BT --> B1X8["Bits1x8"]
-    BT --> B2X4["Bits2x4"]
-    BT --> B4X2["Bits4x2"]
-    BT --> B8["Bits8"]
-    BT --> B16["Bits16"]
-```
+实际大小可以调用 `element_size()` 确认。其他类型见 [ScalarType.h](https://github.com/pytorch/pytorch/blob/v2.15.0/c10/core/ScalarType.h)。
 
 ### 1.3 关键辅助函数
 
@@ -360,49 +316,23 @@ inline bool is_channels_last_strides_2d_s4(
 
 ## 5. 四大属性的关系图
 
-```mermaid
-graph LR
-    subgraph tensor["Tensor 属性"]
-        T["TensorImpl"]
-        T --> |"dtype"| ST["ScalarType"]
-        T --> |"device"| DEV["Device"]
-        T --> |"layout"| LAY["Layout"]
-    end
+本例 dtype 为 float32，设备是 CPU，layout 都是 strided。变化的是内存格式。观察两个通道的第一个像素在存储中的位置。
 
-    subgraph dtype_detail["dtype 详情"]
-        ST --> TM["TypeMeta"]
-        TM --> |"itemsize()"| BYTES["元素字节数"]
-        TM --> |"name()"| NAME["类型名称"]
-    end
+{{< stateboard >}}
+title: "通道轴的步幅从 4 变到 1"
+rows: ["偏移", "存储值"]
+steps:
+  - title: "普通连续布局"
+    detail: "先存第一通道四个数，再存第二通道。两个首像素相隔四格。"
+    cells: [["0", "1", "2", "3", "4", "5", "6", "7"], ["0", "1", "2", "3", "4", "5", "6", "7"]]
+    focus: [[1, 0], [1, 4]]
+  - title: "channels_last"
+    detail: "每个像素的两条通道放在相邻位置。第二通道首像素的值仍为 4。"
+    cells: [["0", "1", "2", "3", "4", "5", "6", "7"], ["0", "4", "1", "5", "2", "6", "3", "7"]]
+    focus: [[1, 0], [1, 1]]
+{{< /stateboard >}}
 
-    subgraph device_detail["device 详情"]
-        DEV --> DT["DeviceType"]
-        DEV --> DI["DeviceIndex"]
-        DT --> |"决定"| ALLOC["Allocator 选择"]
-        DT --> |"决定"| DK["DispatchKey 计算"]
-    end
-
-    subgraph layout_detail["layout 与内存格式"]
-        LAY --> |"Strided"| MF["MemoryFormat"]
-        MF --> CONT["Contiguous - NCHW"]
-        MF --> CL["ChannelsLast - NHWC"]
-        MF --> CL3D["ChannelsLast3d - NDHWC"]
-        LAY --> |"Sparse"| COO["COO 格式"]
-        LAY --> |"SparseCsr/Csc"| CSR["压缩稀疏格式"]
-        LAY --> |"Jagged"| NT["NestedTensor 格式"]
-    end
-
-    ALLOC --> |"CPU"| CPUA["CPUAllocator"]
-    ALLOC --> |"CUDA"| CUDAA["CUDACachingAllocator"]
-    ALLOC --> |"Meta"| METAA["无实际分配"]
-```
-
-当创建一个 Tensor 时，这些属性共同决定了：
-
-1. **ScalarType** -> 决定元素大小、数学运算的精度和范围
-2. **Device** -> 决定使用哪个 `Allocator` 分配内存、使用哪个 `DispatchKey` 路由算子
-3. **Layout** -> 决定使用哪个 `TensorImpl` 子类、支持哪些算子
-4. **MemoryFormat**（仅 Strided Layout）-> 决定 stride 的排列方式
+`permute` 可以改变逻辑轴次序，`contiguous(memory_format=...)` 按要求安排物理存储。对照[张量视图](/pytorch/01-introduction/01-tensor-basics-tutorial/)里的转置。
 
 ---
 

@@ -6,4 +6,8 @@ description: >
   深入理解 PyTorch 底层机制：TensorImpl、Storage、计算图和自动微分引擎
 ---
 
-同一块存储可以有不同的形状、stride 与偏移。TensorImpl 把这些元数据与设备、类型结合起来；Autograd 再为需要梯度的操作记录图节点和边。[TensorImpl](https://github.com/pytorch/pytorch/blob/v2.15.0/c10/core/TensorImpl.h)
+| 问题 | 从例子出发 | 进入源码 |
+| --- | --- | --- |
+| 转置后仍共享数据 | [六个数的转置](/pytorch/01-introduction/01-tensor-basics-tutorial/) | [TensorImpl](/pytorch/02-fundamentals/01-tensorimpl-deep-dive/) 与 [Storage](/pytorch/02-fundamentals/02-storage-and-allocator/) |
+| 两个分支共用输入 | [反向图](/pytorch/02-fundamentals/05-computational-graph/) | [执行器](/pytorch/02-fundamentals/06-engine-execution/) |
+| 输入长度改变 | [编译捕获](/pytorch/05-advanced-topics/01-compiler-stack-overview/) | [符号形状](/pytorch/02-fundamentals/07-symbolic-shapes/) |

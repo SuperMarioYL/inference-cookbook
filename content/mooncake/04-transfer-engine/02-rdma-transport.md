@@ -1,274 +1,49 @@
 ---
 title: "RDMA Transport 实现"
 weight: 2
+description: "按内存范围和网卡上下文理解注册、访问键、预触页及 Relaxed Ordering。"
 ---
 
-#### 9.1 RdmaTransport 初始化
+同一段主机内存能被两张网卡访问吗？答案取决于它是否在两套设备上下文中都完成了注册。仅知道指针和长度，不能推导另一端已取得可用的访问描述。
 
-```cpp
-int RdmaTransport::install(std::string& local_server_name,
-                           std::shared_ptr<TransferMetadata> meta,
-                           std::shared_ptr<Topology> topo) {
-    if (topo == nullptr) {
-        LOG(ERROR) << "RdmaTransport: missing topology";
-        return ERR_INVALID_ARGUMENT;
-    }
+## 从一个范围开始
 
-    metadata_ = meta;
-    local_server_name_ = local_server_name;
-    local_topology_ = topo;
-
-    // 1. 初始化 RDMA 资源
-    auto ret = initializeRdmaResources();
-    if (ret) return ret;
-
-    // 2. 分配本地 Segment ID
-    ret = allocateLocalSegmentID();
-    if (ret) return ret;
-
-    // 3. 启动握手守护进程
-    ret = startHandshakeDaemon(local_server_name);
-    if (ret) return ret;
-
-    // 4. 更新元数据
-    ret = metadata_->updateLocalSegmentDesc();
-    return ret;
-}
-```
-
-##### 9.1.1 Relaxed Ordering 优化
-
-```cpp
-RdmaTransport::RdmaTransport() {
-    MCIbRelaxedOrderingMode = getIbRelaxedOrderingMode();
-
-    if (MCIbRelaxedOrderingMode == 0) {
-        LOG(INFO) << "[RDMA] Relaxed ordering disabled";
-        MCIbRelaxedOrderingEnabled = false;
-        return;
-    }
-
-    // 检查是否支持 ibv_reg_mr_iova2（IBVERBS_1.8+）
-    MCIbRelaxedOrderingEnabled = has_ibv_reg_mr_iova2();
-
-    if (MCIbRelaxedOrderingEnabled) {
-        LOG(INFO) << "[RDMA] Relaxed ordering supported; "
-                     "IBV_ACCESS_RELAXED_ORDERING will be requested";
-    }
-}
-
-// 检测函数
-bool has_ibv_reg_mr_iova2(void) {
-    void* sym = dlsym(RTLD_DEFAULT, "ibv_reg_mr_iova2");
-    return sym != NULL;
-}
-```
-
-Relaxed Ordering 是 PCIe 的一项优化特性，允许 NIC 重排序写操作以提高吞吐量：
-
-```mermaid
-graph LR
-    subgraph "Strict Ordering"
-        A1[Write 1] --> A2[Write 2] --> A3[Write 3]
-    end
-
-    subgraph "Relaxed Ordering"
-        B1[Write 1]
-        B2[Write 2]
-        B3[Write 3]
-        B1 & B2 & B3 --> B4[并行执行]
-    end
-```
-
-#### 9.2 内存注册
-
-##### 9.2.1 并行内存注册
-
-```cpp
-int RdmaTransport::registerLocalMemory(void* addr, size_t length,
-                                       const std::string& name,
-                                       bool remote_accessible,
-                                       bool update_metadata) {
-    const int kBaseAccessRights = IBV_ACCESS_LOCAL_WRITE |
-                                  IBV_ACCESS_REMOTE_WRITE |
-                                  IBV_ACCESS_REMOTE_READ;
-
-    static int access_rights = kBaseAccessRights;
-    if (MCIbRelaxedOrderingEnabled) {
-        access_rights |= IBV_ACCESS_RELAXED_ORDERING;
-    }
-
-    // 大内存区域（>4GB）进行预触摸
-    bool do_pre_touch = context_list_.size() > 0 &&
-                        std::thread::hardware_concurrency() >= 4 &&
-                        length >= (size_t)4 * 1024 * 1024 * 1024;
-
-    if (do_pre_touch) {
-        preTouchMemory(addr, length);
-    }
-
-    // 决定是否并行注册
-    int use_parallel_reg = globalConfig().parallel_reg_mr;
-    if (use_parallel_reg == -1) {
-        use_parallel_reg = context_list_.size() > 1 && do_pre_touch;
-    }
-
-    if (use_parallel_reg) {
-        // 并行注册到所有 RDMA Context
-        std::vector<std::thread> reg_threads;
-        std::vector<int> ret_codes(context_list_.size(), 0);
-
-        for (size_t i = 0; i < context_list_.size(); ++i) {
-            reg_threads.emplace_back([this, &ret_codes, i, addr, length,
-                                      access_rights]() {
-                ret_codes[i] =
-                    context_list_[i]->registerMemoryRegion(addr, length,
-                                                           access_rights);
-            });
-        }
-
-        for (auto& thread : reg_threads) {
-            thread.join();
-        }
-    } else {
-        // 串行注册
-        for (size_t i = 0; i < context_list_.size(); ++i) {
-            context_list_[i]->registerMemoryRegion(addr, length, access_rights);
-        }
-    }
-
-    // 收集 lkey/rkey
-    BufferDesc buffer_desc;
-    for (auto& context : context_list_) {
-        buffer_desc.lkey.push_back(context->lkey(addr));
-        buffer_desc.rkey.push_back(context->rkey(addr));
-    }
-
-    // 自动检测内存位置
-    if (name == kWildcardLocation) {
-        auto entries = getMemoryLocation(addr, length, true);
-        buffer_desc.name = entries[0].location;
-    } else {
-        buffer_desc.name = name;
-    }
-
-    buffer_desc.addr = (uint64_t)addr;
-    buffer_desc.length = length;
-    return metadata_->addLocalMemoryBuffer(buffer_desc, update_metadata);
-}
-```
-
-##### 9.2.2 内存预触摸（Pre-Touch）
-
-```cpp
-int RdmaTransport::preTouchMemory(void* addr, size_t length) {
-    // 限制最大预触摸大小
-    if (length > (size_t)globalConfig().max_mr_size) {
-        length = (size_t)globalConfig().max_mr_size;
-    }
-
-    auto hwc = std::thread::hardware_concurrency();
-    auto num_threads = hwc > 64 ? 16 : std::min(hwc, 8u);
-    size_t block_size = length / num_threads;
-
-    std::vector<std::thread> threads;
-    std::vector<int> thread_results(num_threads, 0);
-
-    for (size_t thread_i = 0; thread_i < num_threads; ++thread_i) {
-        void* block_addr = static_cast<char*>(addr) + thread_i * block_size;
-        threads.emplace_back([this, thread_i, block_addr, block_size,
-                              &thread_results]() {
-            thread_results[thread_i] =
-                context_list_[0]->preTouchMemory(block_addr, block_size);
-        });
-    }
-
-    for (auto& thread : threads) {
-        thread.join();
-    }
-
-    return 0;
-}
-```
-
-内存注册流程：
+假设应用分配一段 128 KiB 的主机内存，后续可能从网卡 A 或 B 发起传输。内存区域（MR）描述可访问的范围和权限。lkey 用于本地范围，远端操作还要有对应的远端描述与 rkey。
 
 {{< trace >}}
 title: "预触页与内存注册的先后关系"
-actors: ["待注册区", "CPU 页", "设备上下文", "元数据"]
+actors: ["注册线程", "主机页面", "设备上下文", "元数据"]
 steps:
   - from: 0
     to: 1
-    label: "触及页面"
-    detail: "启用并适用预触页路径时，先访问区间内的页面以完成实际映射。"
+    label: "可选预触页"
+    detail: "适用的主机内存路径可先访问页面，减少首次建立物理映射的影响。设备显存不照搬这一步。"
   - from: 0
     to: 2
-    label: "注册区域"
-    detail: "把内存注册到所选 RDMA 上下文，获得访问键。"
+    label: "分别注册范围"
+    detail: "示例在 A、B 两个上下文中分别为同一范围注册。"
   - from: 2
+    to: 0
+    label: "返回访问键"
+    detail: "把键与对应设备保存起来。不要假定两张卡的键可以互换。"
+  - from: 0
     to: 3
-    label: "发布位置"
-    detail: "将设备对应的键与地址范围放进传输元数据。"
+    label: "发布可访问范围"
+    detail: "按注册参数决定是否向对端提供远程访问以及何时更新描述。"
   - from: 3
-    to: 3
-    label: "后续访问"
-    detail: "发起传输时从相应描述中查找地址和键。"
+    to: 0
+    label: "后续按设备查键"
+    detail: "实际投递还要检查切片的完整范围是否落在本次注册内。"
 {{< /trace >}}
 
-#### 9.3 Segment 描述符
+在 [v0.3.14 的 RDMA transport](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-transfer-engine/src/transport/rdma_transport/rdma_transport.cpp) 中查 `registerLocalMemory` 和 `preTouchMemory`，再看 [RdmaContext](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-transfer-engine/src/transport/rdma_transport/rdma_context.cpp) 中的 MR 注册。首次传输很慢时，把这些步骤与工作真正投递到网卡所用时间分开。
 
-```cpp
-int RdmaTransport::allocateLocalSegmentID() {
-    auto desc = std::make_shared<SegmentDesc>();
-    desc->name = local_server_name_;
-    desc->protocol = "rdma";
+## 地址在范围里，整个切片就有效吗
 
-    // 收集所有设备信息
-    for (auto& entry : context_list_) {
-        TransferMetadata::DeviceDesc device_desc;
-        device_desc.name = entry->deviceName();  // 如 "mlx5_0"
-        device_desc.lid = entry->lid();           // Local ID
-        device_desc.gid = entry->gid();           // Global ID
-        desc->devices.push_back(device_desc);
-    }
+若登记区间从地址 B 开始，长度 128 KiB，起点为 B + 96 KiB 的切片最多还能覆盖 32 KiB。若一次请求还要读 64 KiB，需要核实是否有下一段注册范围及对应的键。仅比较起始地址可能漏掉越界。实际切片见[任务的地址覆盖](/mooncake/04-transfer-engine/03-data-transfer-impl/)。
 
-    desc->topology = *(local_topology_.get());
-    metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local_server_name_,
-                               std::move(desc));
-    return 0;
-}
-```
+## Relaxed Ordering 改变的是什么
 
-#### 9.4 批量内存注册
+经典 TE 的 `MC_IB_PCI_RELAXED_ORDERING` 在这个版本默认配置为 1，即在支持时申请该能力。注册时还要看运行库和设备支持。[配置来源和检测](/mooncake/09-performance/03-tuning-guide/)
 
-```cpp
-int RdmaTransport::registerLocalMemoryBatch(
-    const std::vector<BufferEntry>& buffer_list,
-    const std::string& location) {
-
-#if !defined(WITH_NVIDIA_PEERMEM) && defined(USE_CUDA)
-    // 无 peermem 时串行注册
-    for (auto& buffer : buffer_list) {
-        registerLocalMemory(buffer.addr, buffer.length, location, true, false);
-    }
-#else
-    // 并行注册多个缓冲区
-    std::vector<std::future<int>> results;
-
-    for (auto& buffer : buffer_list) {
-        results.emplace_back(
-            std::async(std::launch::async, [this, buffer, location]() {
-                // force_sequential=true 避免嵌套并行
-                return registerLocalMemoryInternal(
-                    buffer.addr, buffer.length, location, true, false, true);
-            }));
-    }
-
-    for (size_t i = 0; i < buffer_list.size(); ++i) {
-        results[i].get();
-    }
-#endif
-
-    return metadata_->updateLocalSegmentDesc();
-}
-```
+放宽写入顺序允许设备的写入可见性不再简单跟随提交顺序。它不保证多笔写一定同时完成，也不表示先看见最后一笔数据就能使用整个区域。上层仍需确认所需操作的完成状态，并满足相应设备的同步要求。检查实际结果可以从[同一笔 RDMA Write 的断点](/mooncake/04-transfer-engine/05-code-debug-traces/)开始。

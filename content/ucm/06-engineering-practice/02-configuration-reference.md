@@ -1,9 +1,26 @@
 ---
 title: "Connector 与存储后端分别读取哪些配置"
+description: "沿 UCM_CONFIG_FILE 找到 YAML，用层次示例区分引擎、connector、主机缓冲和文件后端参数。"
 weight: 2
 ---
 
 连接器从 vLLM 的 `--kv-transfer-config` 获取 `kv_connector`、Python 模块、角色和 `UCM_CONFIG_FILE`；UCM 打开后者并选择存储后端。当前运行镜像中的示例位于 `/workspace/ucm_config_example.yaml`，源码 checkout 的示例是 `examples/ucm_config_example.yaml`。[固定版 YAML](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/examples/ucm_config_example.yaml)
+
+从 vLLM 的启动 JSON 中找到 `kv_connector_extra_config.UCM_CONFIG_FILE`。它的值可以是 `/workspace/ucm.yaml`。打开这个文件，按缩进确定参数归属。下面仅展示层次，完整命令见[快速开始](../01-overview/03-quick-start.md)。
+
+```yaml
+use_layerwise: true        # UCM 选择传输方式时读取
+ucm_connectors:
+  - ucm_connector_name: UcmPipelineStore
+    ucm_connector_config:
+      store_pipeline: "Cache|Posix"
+      storage_backends: /cache
+      cache_buffer_capacity_gb: 2
+      posix_capacity_gb: 8
+      posix_io_engine: psync  # POSIX 后端读取
+```
+
+如果希望改变等待发生在哪一层，先查顶层的 `use_layerwise` 和实际构造的 connector。若要排查文件读写，则应查看嵌套的 `posix_io_engine` 与实际挂载目录。
 
 |作用域|配置|含义|
 |---|---|---|

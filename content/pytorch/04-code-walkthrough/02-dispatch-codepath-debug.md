@@ -1,5 +1,6 @@
 ---
 title: "Dispatch 代码路径调试"
+description: "用 CPU mm 的两行分发日志说明重新分发与注册表的区别，再追到 CUDA 实现。"
 weight: 2
 ---
 
@@ -190,11 +191,11 @@ with torch.no_grad():
 ```python
 a = torch.randn(2, 3)
 print(torch._C._dispatch_keys(a))
-# 输出: DispatchKeySet(CPU, AutogradCPU)
+# 检查输出中是否包含 CPU、AutogradCPU 等键
 
 b = torch.randn(2, 3, device="cuda")
 print(torch._C._dispatch_keys(b))
-# 输出: DispatchKeySet(CUDA, AutogradCUDA)
+# 检查输出中是否包含 CUDA、AutogradCUDA 等键
 ```
 
 ---
@@ -216,30 +217,25 @@ c = torch.mm(a, b)  # 调用入口
 
 ### 5.2 完整分发链路
 
-```mermaid
-sequenceDiagram
-    participant Python as "Python: torch.mm(a, b)"
-    participant Binding as "Python Bindings (generated)"
-    participant Dispatcher as "Dispatcher::call()"
-    participant AutogradCUDA as "AutogradCUDA kernel (VariableType)"
-    participant Redispatch as "Dispatcher::redispatch()"
-    participant CUDAKernel as "CUDA kernel (mm_out_cuda)"
+将第 3 节的 CPU 日志与本节 CUDA 路径并排看。简化记录只显示这一层求导包装与下层设备实现，实际是否能打印取决于构建选项。
 
-    Python->>Binding: torch.mm(a, b)
-    Binding->>Dispatcher: TypedOperatorHandle::call()
-    Note over Dispatcher: DispatchKeySet = {CUDA, AutogradCUDA}<br/>highest priority = AutogradCUDA
-    Dispatcher->>AutogradCUDA: lookup(ks) -> VariableType::mm
-    Note over AutogradCUDA: 1. check requires_grad<br/>2. save inputs for backward<br/>3. create MmBackward grad_fn
-    AutogradCUDA->>Redispatch: at::redispatch::mm(ks & after_autograd_keyset, ...)
-    Note over Redispatch: DispatchKeySet = {CUDA}<br/>highest priority = CUDA
-    Redispatch->>CUDAKernel: lookup(ks) -> mm 的 CUDA 实现
-    Note over CUDAKernel: 调用 cuBLAS gemm
-    CUDAKernel-->>Redispatch: 返回结果 Tensor
-    Redispatch-->>AutogradCUDA: 返回结果
-    Note over AutogradCUDA: 将 grad_fn 关联到输出 Tensor
-    AutogradCUDA-->>Dispatcher: 返回带梯度信息的 Tensor
-    Dispatcher-->>Python: 返回结果 c
-```
+| 观察点 | CPU 日志中的键 | CUDA 对应角色 |
+| --- | --- | --- |
+| 进入 call | AutogradCPU | AutogradCUDA |
+| 收窄键集合并 redispatch | CPU | CUDA |
+| 返回形状 | 2×4 | 2×4 |
+
+{{< trace >}}
+title: "一次 mm 的包装与回传"
+actors: ["Python", "分发器", "求导层", "设备实现"]
+steps:
+  - {from: 0, to: 1, label: "mm(a,b)", detail: "a 为 2×3，b 为 3×4。"}
+  - {from: 1, to: 2, label: "call", detail: "分发器选择适用的求导包装。"}
+  - {from: 2, to: 1, label: "redispatch", detail: "继续向下查找，排除已处理的层。"}
+  - {from: 1, to: 3, label: "执行矩阵乘", detail: "CPU 和 CUDA 在这里使用各自的实现。"}
+  - {from: 3, to: 2, label: "返回 2×4", detail: "结果沿调用链回到求导层，按需要记录历史。"}
+  - {from: 2, to: 0, label: "返回张量", detail: "Python 可以检查结果形状和 grad_fn。"}
+{{< /trace >}}
 
 ### 5.3 关键源码文件
 
@@ -318,20 +314,11 @@ at::Tensor mm(c10::DispatchKeySet ks, const at::Tensor & self, const at::Tensor 
 
 ```mermaid
 flowchart TD
-    A["AutogradCUDA kernel 入口"] --> B{"compute_requires_grad<br/>是否需要梯度?"}
-    B -->|"是"| C["创建 grad_fn (MmBackward0)"]
-    B -->|"否"| D["跳过 grad_fn 创建"]
-    C --> E["SavedVariable 保存输入"]
-    E --> F["AutoDispatchBelowADInplaceOrView guard"]
-    D --> F
-    F --> G["at::redispatch::mm()<br/>ks & after_autograd_keyset"]
-    G --> H["Dispatcher::redispatch()"]
-    H --> I["CUDA kernel 执行计算"]
-    I --> J["返回结果 Tensor"]
-    J --> K{"有 grad_fn?"}
-    K -->|"是"| L["set_history() 关联 grad_fn"]
-    K -->|"否"| M["直接返回"]
-    L --> M
+    A["AutogradCUDA 包装"] --> B{"本次需要记录梯度？"}
+    B -->|"是"| C["准备反向节点和所需输入"]
+    C --> E["重新分发并执行 mm"]
+    B -->|"否"| E
+    E --> F["按需关联历史并返回"]
 ```
 
 ### 6.4 关键机制解析
@@ -535,14 +522,9 @@ torch._C._dispatch_has_kernel_for_dispatch_key("aten::xxx", "YYY")
 
 ```mermaid
 flowchart TD
-    A["Dispatcher::call()"] --> B["AutogradCPU kernel"]
-    B -->|"错误 - 未排除当前 key"| C["Dispatcher::call()<br/>key 仍然是 AutogradCPU"]
-    C --> B
-    B -->|"正确 - 使用 redispatch"| D["Dispatcher::redispatch()<br/>key 变为 CPU"]
-    D --> E["CPU kernel"]
-
-    style C fill:#ff6b6b,color:#fff
-    style E fill:#51cf66,color:#fff
+    A["进入 AutogradCPU"] --> B{"是否排除当前层？"}
+    B -->|"未排除，重新调用"| A
+    B -->|"已排除，重新分发"| C["CPU 计算实现"]
 ```
 
 **排查步骤**：

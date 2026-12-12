@@ -20,7 +20,7 @@
 <figure id="fig-{{ $chart.title | anchorize }}" class="mechanism board-figure" data-mechanism>
   <div class="figure-heading" id="{{ $id }}-title">{{ $chart.title }}</div>
   <div class="diagram-viewport">
-    <svg role="img" aria-labelledby="{{ $id }}-title" viewBox="0 0 {{ $width }} {{ $height }}" style="min-width: {{ int (mul $width 0.73) }}px; max-width: {{ int (mul $width 1.12) }}px">
+    <svg role="img" aria-labelledby="{{ $id }}-title" viewBox="0 0 {{ $width }} {{ $height }}" style="max-width: {{ int (mul $width 1.12) }}px">
       {{ range $r, $label := $rows -}}
         <text class="row-label" x="9" y="{{ add 30 (mul $r 46) }}">{{ $label }}</text>
       {{ end -}}

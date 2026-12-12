@@ -1,11 +1,23 @@
 ---
 title: "算子注册机制"
+description: "注册一个 CPU 自定义算子，区分 schema、设备实现及后端级的缺省处理。"
 weight: 8
 ---
 
-> 算子注册是连接算子定义与内核实现的桥梁。本篇深入分析 PyTorch Dispatcher 的注册子系统，涵盖 C++ 宏、Python API、代码生成三条注册路径，以及 `FunctionSchema`、`RegistrationHandleRAII` 等关键数据结构的内部机制。
+先定义一个把输入乘二的算子。在独立 Python 进程中执行，注册对象在调用期间保持存活。这个小例子只支持 CPU 前向。
 
----
+```python
+import torch
+
+demo = torch.library.Library("cookbook_mm", "DEF")
+demo.define("twice(Tensor x) -> Tensor")
+demo.impl("twice", lambda x: x * 2, "CPU")
+out = torch.ops.cookbook_mm.twice(torch.tensor([3.0]))
+assert out.item() == 6
+print(torch._C._dispatch_dump("cookbook_mm::twice"))
+```
+
+这段代码定义了签名并注册 CPU 实现。后端可以另行提供缺省处理，不要求每个算子再登记一份。
 
 ## 1. 概述
 
@@ -152,26 +164,10 @@ RegistrationHandleRAII Dispatcher::registerFallback(
 
 ```mermaid
 flowchart TD
-    subgraph def_phase["第一步 - registerDef"]
-        A["FunctionSchema 解析"] --> B["findOrRegisterName_"]
-        B --> C["OperatorEntry.registerSchema"]
-        C --> D["通知 Listener"]
-    end
-
-    subgraph impl_phase["第二步 - registerImpl"]
-        E["KernelFunction 构造"] --> F["findOrRegisterName_"]
-        F --> G["OperatorEntry.registerKernel"]
-        G --> H["更新 dispatchTable_"]
-    end
-
-    subgraph fallback_phase["第三步 - registerFallback"]
-        I["BoxedKernel 构造"] --> J["写入 backendFallbackKernels_"]
-        J --> K["遍历所有算子 updateFallback"]
-    end
-
-    def_phase --> impl_phase
-    impl_phase --> fallback_phase
-    fallback_phase --> L["算子就绪 - 可以被 Dispatcher.call 调用"]
+    D["registerDef · 签名"] --> E["twice 的算子记录"]
+    I["registerImpl · CPU 实现"] --> E
+    E --> T["按键维护函数表"]
+    F["后端级 registerFallback"] -.->|"影响适用的表项"| T
 ```
 
 ---
@@ -266,34 +262,15 @@ TORCH_LIBRARY_IMPL(_, AutogradCPU, m) {
 
 ### 4.3 TorchLibraryInit 初始化序列
 
-```mermaid
-sequenceDiagram
-    participant Main as "程序启动"
-    participant Init as "TorchLibraryInit"
-    participant Lib as "torch::Library"
-    participant Disp as "Dispatcher"
-
-    Main->>Init: 静态初始化 (构造函数)
-    Init->>Lib: Library(kind, ns, key, file, line)
-    Lib->>Disp: registerLibrary(ns, debug)
-    Init->>Init: fn(lib_) 调用用户代码块
-    Note over Init: 执行 m.def / m.impl
-
-    alt m.def("schema")
-        Init->>Lib: def(schema)
-        Lib->>Disp: registerDef(FunctionSchema)
-        Disp->>Disp: findOrRegisterName_
-        Disp->>Disp: OperatorEntry.registerSchema
-    end
-
-    alt m.impl("name", kernel)
-        Init->>Lib: impl(name, kernel)
-        Lib->>Disp: registerImpl(name, key, kernel)
-        Disp->>Disp: findOrRegisterName_
-        Disp->>Disp: OperatorEntry.registerKernel
-        Disp->>Disp: 更新 dispatchTable_
-    end
-```
+{{< trace >}}
+title: "同一名称怎样连到设备实现"
+actors: ["初始化代码", "Library", "Dispatcher"]
+steps:
+  - {from: 0, to: 1, label: "定义 twice", detail: "C++ 静态初始化时可以执行用户注册块。"}
+  - {from: 1, to: 2, label: "登记函数签名", detail: "签名包含 Tensor 输入和 Tensor 输出。"}
+  - {from: 0, to: 1, label: "绑定 CPU 实现", detail: "使用相同的限定名与设备键。"}
+  - {from: 1, to: 2, label: "更新 CPU 表项", detail: "此后分发器可按算子和键查到实现。"}
+{{< /trace >}}
 
 ### 4.4 CppFunction - 类型擦除包装
 
@@ -477,47 +454,7 @@ YAML 条目关键字段说明：
 
 ### 6.3 代码生成流程
 
-```mermaid
-flowchart LR
-    subgraph input["输入"]
-        A["native_functions.yaml"]
-        B["derivatives.yaml"]
-        C["tags.yaml"]
-    end
-
-    subgraph torchgen_pipeline["torchgen 代码生成器"]
-        D["gen.py 解析 YAML"]
-        E["NativeFunction 模型"]
-        F["模板渲染"]
-    end
-
-    subgraph output["生成的文件"]
-        G["RegisterDispatchKey.cpp"]
-        H["Functions.h"]
-        I["Operators.cpp"]
-        J["python_functions.cpp"]
-    end
-
-    subgraph runtime["运行时注册"]
-        K["TORCH_LIBRARY_FRAGMENT"]
-        L["Dispatcher.registerDef"]
-        M["Dispatcher.registerImpl"]
-    end
-
-    A --> D
-    B --> D
-    C --> D
-    D --> E
-    E --> F
-    F --> G
-    F --> H
-    F --> I
-    F --> J
-    G --> K
-    I --> K
-    K --> L
-    K --> M
-```
+[生成流水线](/pytorch/00-overview/05-code-navigation-tips/) 说明签名与设备注册文件来自哪里。生成的注册代码仍然调用 Library 接口，下面只看其中的 CPU 表项。
 
 以 `aten::add.Tensor` 为例，生成的注册代码大致如下：
 
@@ -539,11 +476,18 @@ TORCH_LIBRARY_IMPL(aten, CPU, m) {
 
 一个完整的 schema 字符串格式为：
 
-```
+```text
 aten::add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor
-^^^^^  ^^^  ^^^^^^                             ^                   ^^^^^^
-命名空间 名称 overload      位置参数              关键字参数分隔符      返回值
 ```
+
+| 字段 | 原文 | 含义 |
+| --- | --- | --- |
+| 命名空间 | aten | 算子所属集合 |
+| 名称 | add | 加法 |
+| 重载 | Tensor | 接收另一张量 |
+| 星号 | * | 之后的参数按关键字传入 |
+| alpha | Scalar alpha=1 | 另一输入的缩放系数 |
+| 返回类型 | Tensor | 一个张量 |
 
 ### 7.2 OperatorName 结构
 
@@ -749,15 +693,18 @@ TORCH_LIBRARY_IMPL(myops, CUDA, m) {
 }
 ```
 
-从 Python 调用：
+将上段保存为 `my_custom_ops.cpp`。在已安装 C++ 编译工具链、Ninja 与对应 PyTorch 的环境，从同一目录运行下段。`is_python_module=False` 让加载器按注册算子的共享库处理。这里仅验证 CPU 分支。
 
 ```python
 import torch
+from torch.utils.cpp_extension import load
 
-# 加载包含上述代码的共享库后:
+load(name="cookbook_registered_add", sources=["my_custom_ops.cpp"],
+     is_python_module=False)
 x = torch.randn(3, 4)
 y = torch.randn(3, 4)
 result = torch.ops.myops.my_add(x, y)
+torch.testing.assert_close(result, x + y)
 ```
 
 ### 9.2 torch.library.custom_op 完整示例
@@ -766,7 +713,7 @@ result = torch.ops.myops.my_add(x, y)
 import torch
 from torch.library import custom_op
 
-# 定义自定义算子
+# 这里限定两个输入形状、设备与 dtype 一致
 @custom_op("myops::weighted_sum", mutates_args=())
 def weighted_sum(x: torch.Tensor, y: torch.Tensor,
                  alpha: float) -> torch.Tensor:
@@ -788,7 +735,7 @@ result = torch.ops.myops.weighted_sum(x, y, 0.7)
 def f(x, y):
     return torch.ops.myops.weighted_sum(x, y, 0.5)
 
-print(f(x, y))
+torch.testing.assert_close(f(x, y), (x + y) * 0.5)
 ```
 
 ### 9.3 检查注册状态

@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 414 329" role="img" aria-labelledby="sglang-rgb-patches-title">
+  <title id="sglang-rgb-patches-title">一个图像块为什么有 1728 个值</title>
+  <desc>按 14 行和 14 列切块。每块有三个 24 乘 24 的通道。</desc>
+  <text class="diagram-title" text-anchor="start" x="15" y="28">一个图像块为什么有 1728 个值</text>
+  <text class="label" text-anchor="start" x="15" y="59">336 × 336 像素</text>
+  <text class="label" text-anchor="start" x="208" y="59">左上角的图像块</text>
+  <path class="edge" d="M15 75 h154 v154 H15 Z"/>
+  <path class="edge" style="stroke-width:0.7" d="M26 75v154 M15 86h154 M37 75v154 M15 97h154 M48 75v154 M15 108h154 M59 75v154 M15 119h154 M70 75v154 M15 130h154 M81 75v154 M15 141h154 M92 75v154 M15 152h154 M103 75v154 M15 163h154 M114 75v154 M15 174h154 M125 75v154 M15 185h154 M136 75v154 M15 196h154 M147 75v154 M15 207h154 M158 75v154 M15 218h154"/>
+  <rect x="15" y="75" width="11" height="11" rx="0" class="fresh"/>
+  <text class="number" text-anchor="middle" x="92" y="254">14 × 14 块</text>
+  <path class="edge" d="M26 75 L185 70 L205 96 M26 86 L178 171 L205 184"/>
+  <g data-frame="0">
+    <title>先数块</title>
+    <desc>每边 336 个像素，每 24 个像素一段，每行 14 块。沿行扫描，得到 196 块。</desc>
+    <rect x="206" y="90" width="58" height="58" rx="3" class="stored"/>
+    <text class="number" text-anchor="middle" x="235" y="127">R</text>
+    <path class="edge" d="M235 151v17 m-5 -5 l5 5 5 -5"/>
+    <rect x="206" y="174" width="58" height="35" rx="3" class="idle"/>
+    <text class="label" text-anchor="middle" x="235" y="197">576</text>
+    <rect x="272" y="90" width="58" height="58" rx="3" class="stored"/>
+    <text class="number" text-anchor="middle" x="301" y="127">G</text>
+    <path class="edge" d="M301 151v17 m-5 -5 l5 5 5 -5"/>
+    <rect x="272" y="174" width="58" height="35" rx="3" class="idle"/>
+    <text class="label" text-anchor="middle" x="301" y="197">576</text>
+    <rect x="338" y="90" width="58" height="58" rx="3" class="stored"/>
+    <text class="number" text-anchor="middle" x="367" y="127">B</text>
+    <path class="edge" d="M367 151v17 m-5 -5 l5 5 5 -5"/>
+    <rect x="338" y="174" width="58" height="35" rx="3" class="idle"/>
+    <text class="label" text-anchor="middle" x="367" y="197">576</text>
+    <text class="label" text-anchor="middle" x="300" y="237">每块 3 个通道</text>
+    <rect x="15" y="272" width="383" height="41" rx="3" class="fresh"/>
+    <text class="number" text-anchor="middle" x="206" y="299">14 × 14 = 196 行</text>
+  </g>
+  <g data-frame="1" display="none">
+    <title>展开一个块</title>
+    <desc>方形块有 576 个像素。RGB 每个像素保留三个分量，所以一行有 1728 个数。</desc>
+    <rect x="206" y="90" width="58" height="58" rx="3" class="fresh"/>
+    <text class="number" text-anchor="middle" x="235" y="127">R</text>
+    <path class="edge" d="M235 151v17 m-5 -5 l5 5 5 -5"/>
+    <rect x="206" y="174" width="58" height="35" rx="3" class="idle"/>
+    <text class="label" text-anchor="middle" x="235" y="197">576</text>
+    <rect x="272" y="90" width="58" height="58" rx="3" class="fresh"/>
+    <text class="number" text-anchor="middle" x="301" y="127">G</text>
+    <path class="edge" d="M301 151v17 m-5 -5 l5 5 5 -5"/>
+    <rect x="272" y="174" width="58" height="35" rx="3" class="idle"/>
+    <text class="label" text-anchor="middle" x="301" y="197">576</text>
+    <rect x="338" y="90" width="58" height="58" rx="3" class="fresh"/>
+    <text class="number" text-anchor="middle" x="367" y="127">B</text>
+    <path class="edge" d="M367 151v17 m-5 -5 l5 5 5 -5"/>
+    <rect x="338" y="174" width="58" height="35" rx="3" class="idle"/>
+    <text class="label" text-anchor="middle" x="367" y="197">576</text>
+    <text class="label" text-anchor="middle" x="300" y="237">每块 3 个通道</text>
+    <rect x="15" y="272" width="383" height="41" rx="3" class="fresh"/>
+    <text class="number" text-anchor="middle" x="206" y="299">3 × 24 × 24 = 1728 列</text>
+  </g>
+  <g data-frame="2" display="none">
+    <title>堆成一个矩阵</title>
+    <desc>展平一个块得到一行。把 196 行按块的顺序堆起来，元素总数仍是 338688。</desc>
+    <rect x="206" y="90" width="58" height="58" rx="3" class="stored"/>
+    <text class="number" text-anchor="middle" x="235" y="127">R</text>
+    <path class="edge" d="M235 151v17 m-5 -5 l5 5 5 -5"/>
+    <rect x="206" y="174" width="58" height="35" rx="3" class="fresh"/>
+    <text class="label" text-anchor="middle" x="235" y="197">576</text>
+    <rect x="272" y="90" width="58" height="58" rx="3" class="stored"/>
+    <text class="number" text-anchor="middle" x="301" y="127">G</text>
+    <path class="edge" d="M301 151v17 m-5 -5 l5 5 5 -5"/>
+    <rect x="272" y="174" width="58" height="35" rx="3" class="fresh"/>
+    <text class="label" text-anchor="middle" x="301" y="197">576</text>
+    <rect x="338" y="90" width="58" height="58" rx="3" class="stored"/>
+    <text class="number" text-anchor="middle" x="367" y="127">B</text>
+    <path class="edge" d="M367 151v17 m-5 -5 l5 5 5 -5"/>
+    <rect x="338" y="174" width="58" height="35" rx="3" class="fresh"/>
+    <text class="label" text-anchor="middle" x="367" y="197">576</text>
+    <text class="label" text-anchor="middle" x="300" y="237">每块 3 个通道</text>
+    <rect x="15" y="272" width="383" height="41" rx="3" class="fresh"/>
+    <text class="number" text-anchor="middle" x="206" y="299">196 × 1728 = 338688</text>
+  </g>
+</svg>

@@ -1,104 +1,93 @@
 ---
 title: "整体架构"
+description: "在 R、M、Q 三段输入上，区分论文里的查找与数据传输，以及研究原型中真实的层间调用。"
 weight: 1
 ---
 
-一条新提示到达时，系统先确定哪些文档已有 KV，再安排逐层读取。模型一边消费本层缓存，一边重算受新上下文影响较大的位置。
+检索器返回两段材料，新的商品说明 R 排在旧手册 M 之前。模型要处理 R、M、问题 Q。假设存储中只有 M 的整段旧缓存。R 和 Q 都需要计算，M 中的一部分位置可以尝试沿用。谁知道 M 在哪里，谁决定重算其中哪些位置？
 
----
+## 先看论文的分工
 
-## 3.1.1 CacheBlend 系统组件
-
-CacheBlend 系统由三个主要组件组成：
+下图的虚线表示查找或者调度指令，实线表示交给计算的输入。调度指令里只需说明读什么，真正的大块 KV 从存储流向融合器。
 
 ```mermaid
-graph TB
-    subgraph "CacheBlend 系统架构"
-        User["用户查询"] --> Retriever["检索器"]
-        Retriever --> Controller["Loading Controller<br>加载控制器"]
-
-        subgraph "KV Cache Store"
-            CPU["CPU RAM"]
-            SSD["SSD"]
-            Disk["Slower Disks"]
-        end
-
-        Controller --> Store["KV Cache Store<br>KV缓存存储"]
-        Store --> CPU
-        Store --> SSD
-        Store --> Disk
-
-        Controller --> Fusor["Fusor<br>缓存融合器"]
-        Store --> Fusor
-
-        Fusor --> LLM["LLM 推理引擎"]
-        LLM --> Response["生成响应"]
-    end
-
-    style Controller fill:#87CEEB
-    style Fusor fill:#90EE90
-    style Store fill:#FFD700
+flowchart TB
+    R["提示顺序 R、M、Q"] -.->|"请求文档"| C["加载控制器"]
+    C -.->|"查到 M，安排逐层读取"| S["KV 存储"]
+    S -->|"M 的旧 KV"| F["融合器"]
+    C -.->|"重算预算"| F
+    R -->|"R、M、Q 的输入"| F
+    F -->|"本层输出"| L["下一层"]
 ```
 
-## 3.1.2 与 vLLM 的集成
+- [加载控制器](./02-loading-controller.md)估计每层有多少时间用于计算，安排读取。
+- [KV 存储](./03-kv-cache-store.md)定位并返回候选数据。文件或主机内存是数据所在的介质。
+- 融合器（Fusor）使用当前上下文计算新值，决定哪些旧位置应被更新。它位于模型前向的计算过程中。
 
-CacheBlend 在 vLLM 之上实现，约 3000 行 Python 代码。集成点包括：
-
-```mermaid
-graph TB
-    subgraph "vLLM + CacheBlend 集成"
-        subgraph "vLLM 核心"
-            Engine["LLM Engine"]
-            Executor["Model Executor"]
-            Runner["Model Runner"]
-        end
-
-        subgraph "CacheBlend 扩展"
-            Meta["cache_fuse_metadata"]
-            OldKV["old_kvs"]
-            Status["temp_status"]
-        end
-
-        subgraph "修改的模块"
-            LlamaModel["LlamaModel"]
-            LlamaAttn["LlamaAttention"]
-            XFormers["XFormers Backend"]
-        end
-
-        Engine --> Executor
-        Executor --> Runner
-        Runner --> LlamaModel
-        LlamaModel --> Meta
-        LlamaModel --> OldKV
-        LlamaModel --> Status
-        LlamaAttn --> XFormers
-    end
-```
-
-## 3.1.3 数据流与控制流
+## 同一条提示的先后关系
 
 {{< trace >}}
-title: "检索到的两份文档如何进入模型"
-actors: ["检索器", "控制器", "缓存存储", "Fusor", "模型"]
+title: "先查找 M，再让本层消费新旧数据"
+actors: ["控制器", "存储", "模型", "融合器"]
 steps:
   - from: 0
     to: 1
-    label: "返回文档"
-    detail: "检索器按本次问题返回 M 与 R，控制器保留它们在提示中的顺序。"
+    label: "分别查 R、M"
+    detail: "只有 M 曾保存过。R 的缺失意味着本次还要计算新材料。"
   - from: 1
-    to: 2
-    label: "查询缓存"
-    detail: "控制器查询哪份文档的 KV 可用，并安排逐层读取。"
+    to: 0
+    label: "返回 M 的位置"
+    detail: "返回值描述可读区间，并不包含每一层的大张量。"
+  - from: 0
+    to: 1
+    label: "安排读取第 i 层"
+    detail: "按本次提示的目标位置准备 M 对应的旧 KV。"
+  - from: 1
+    to: 3
+    label: "M 的旧 KV 可用"
+    detail: "使用前确认本层对应的读取完成。"
   - from: 2
     to: 3
-    label: "加载当前层"
-    detail: "命中的数据先送给 Fusor，未命中的文档部分仍需计算。"
+    label: "交入本层工作集"
+    detail: "新材料 R 与问题 Q 都要处理。M 中需要计算的位置取决于本层处于检查前、检查中还是检查后。"
   - from: 3
-    to: 4
-    label: "拼出本层 KV"
-    detail: "Fusor 结合复用与重算的位置，让模型继续这一层的注意力。"
+    to: 2
+    label: "返回本层输出"
+    detail: "保留下来的行继续向下层传播。读取下一层 KV 的工作可以按条件提前。"
 {{< /trace >}}
 
----
+## 再找作者原型里的对应位置
 
-**下一步**: [Loading Controller（加载控制器）](./02-loading-controller.md)
+原型脚本在调用前就把文档张量交给模型。模型对象持有 `old_kvs` 与 `cache_fuse_metadata`，每层的 `temp_status` 随模型循环改变。以一次检查为例，注意力后端把筛选结果沿调用链传回，模型再缩短下一层输入。
+
+{{< trace >}}
+title: "从模型循环追到原型后端"
+actors: ["模型循环", "解码层", "注意力", "后端"]
+steps:
+  - from: 0
+    to: 1
+    label: "进入检查层"
+    detail: "传入本层状态、完整位置和旧 KV。"
+  - from: 1
+    to: 2
+    label: "处理本层输入"
+    detail: "解码层先归一化，然后进入注意力模块。"
+  - from: 2
+    to: 3
+    label: "交入张量"
+    detail: "把投影并旋转后的值送给后端。"
+  - from: 3
+    to: 2
+    label: "留下入选下标"
+    detail: "后端保存筛选结果，计算保留行的注意力输出。"
+  - from: 2
+    to: 1
+    label: "返回输出投影"
+    detail: "解码层把残差裁成同一批行。"
+  - from: 1
+    to: 0
+    label: "返回紧凑张量"
+    detail: "模型循环用同一份下标裁剪位置，再传给下一层。"
+{{< /trace >}}
+
+[原型源码入口](../04-implementation/01-project-structure.md)展示各个角色如何落到文件与函数。[流水线的时间轴](./04-pipeline-optimization.md)另行说明异步读和本层计算如何重叠。

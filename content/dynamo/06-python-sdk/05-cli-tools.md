@@ -1,9 +1,16 @@
 ---
 title: "在本机启动 Dynamo frontend 和 worker"
 weight: 5
+description: "在同一容器启动前端和 vLLM worker，从主机核对健康、模型列表与生成结果。"
 ---
 
 在可使用 GPU 的 Linux 主机上准备 Dynamo **1.6.2** 对应后端环境，以下选择官方 CUDA 13 vLLM 镜像所带的 Python 模块。模型可访问、显存足以加载模型，两个终端要在同一容器或能访问同一发现目录的环境里工作。打开另一台机器或另一个没有共享目录的容器，会让文件发现看到不同的 worker 集合。
+
+| 终端 | 所在环境 | 保持运行的内容 |
+|---|---|---|
+| 1 | 主机启动容器后进入容器 | frontend，监听容器 8000 端口 |
+| 2 | 从主机进入同一容器 | vLLM worker，与前端共用发现目录 |
+| 3 | 主机 | 通过回环端口运行 curl，读取响应 |
 
 ## 建立两个进程共用的容器环境
 
@@ -27,6 +34,8 @@ docker exec -it cookbook-dynamo bash
 python3 -m dynamo.frontend --discovery-backend file
 ```
 
+先用第三个终端执行 `curl -sS http://127.0.0.1:8000/health`，记录未启动 worker 时的 endpoints 和 instances。此时返回 200 也可能没有可用的模型。
+
 在第二个终端启动 vLLM worker。单 worker 同时完成预填充与解码。
 
 ```bash
@@ -42,6 +51,8 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"什么是预填充？"}],"max_tokens":64}'
 ```
+
+先比较两次健康响应中的实例列表，再查 `/v1/models` 的 `data[].id`，最后在聊天响应里检查 `choices` 与 `finish_reason`。若达到 64 个生成位置上限，结束原因可能是长度限制，不能要求每次都得到一模一样的文字。
 
 如果模型列表还没有该模型，先查 worker 初始化日志，再核对发现后端、命名空间及文件可见性。两终端均可用 Ctrl+C 结束。P/D 分离还需要两个角色及后端传输配置，可对照此版官方双 GPU 脚本。
 

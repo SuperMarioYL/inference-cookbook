@@ -1,5 +1,6 @@
 ---
 title: "Functional vs Module"
+description: "用同一份权重对照 nn.Linear 和 F.linear，两条路径得到 12，参数持有者不同。"
 weight: 4
 ---
 
@@ -107,27 +108,28 @@ class _BatchNorm(_NormBase):
 
 ## 4. 调用链分析
 
-{{< trace >}}
-title: "Linear 的权重如何进入计算"
-actors: ["调用方", "nn.Linear", "F.linear", "输出"]
-steps:
-  - from: 0
-    to: 1
-    label: "传入 x"
-    detail: "本例一行输入 x=[1,2]，模块中保存一行 weight=[3,4] 与 bias=[1]。"
-  - from: 1
-    to: 2
-    label: "取出参数"
-    detail: "Linear.forward 把 x、self.weight、self.bias 作为参数交给 F.linear。"
-  - from: 2
-    to: 3
-    label: "计算线性层"
-    detail: "x@weight.T+bias=1×3+2×4+1=12。"
-  - from: 3
-    to: 0
-    label: "返回一个通道"
-    detail: "输出张量与输入共享 batch 维；权重仍由 nn.Linear 持有。"
-{{< /trace >}}
+```mermaid
+flowchart TD
+    X["输入 x = 1、2"] --> M["调用 nn.Linear"]
+    X --> F["调用方显式传权重和偏置"]
+    M -->|"从模块取 weight、bias"| C["F.linear"]
+    F --> C
+    C --> O["1×3 + 2×4 + 1 = 12"]
+```
+
+```python
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+x = torch.tensor([[1., 2.]])
+m = nn.Linear(2, 1)
+with torch.no_grad():
+    m.weight.copy_(torch.tensor([[3., 4.]]))
+    m.bias.fill_(1)
+assert m(x).item() == F.linear(x, m.weight, m.bias).item() == 12
+print(list(m.state_dict()))  # ['weight', 'bias']
+```
 
 完整调用链：
 1. **用户调用 `model(x)`** -> 触发 `Module.__call__`
@@ -268,16 +270,12 @@ def linear(input, weight, bias=None):
 
 ## 8. 总结
 
-Module 和 functional 的关系可以概括为一句话：**Module 负责"what"（持有什么参数），functional 负责"how"（如何计算）**。
-
-```
-nn.Linear                    →   管理 weight, bias
-  └── forward()              →   调用 F.linear(input, self.weight, self.bias)
-        └── F.linear()       →   调用 ATen 算子执行矩阵运算
-```
+如果要让权重随模型保存、移动和遍历，使用已注册的模块参数。直接调用函数也能使用这些张量，只是函数本身不会替调用者登记它们。
 
 在实际开发中，推荐的最佳实践是：
 1. 模型的整体结构使用 `nn.Module` 组织
 2. 有状态的层（有参数或 Buffer）使用 `nn.Module` 封装
 3. 无状态的操作在 `forward()` 中直接使用 `F.*` 函数
 4. 构建 `Sequential` 流水线时使用 Module 版本的激活函数和操作
+
+使用 [Module 的注册清单](/pytorch/03-core-modules/01-module-core-mechanism/) 可以看到哪些权重会被模块保存。

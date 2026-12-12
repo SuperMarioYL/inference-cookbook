@@ -1,13 +1,36 @@
 ---
 title: "Module 序列化"
+description: "验证 state_dict 的引用语义，跟踪参数与缓冲区从内存、文件到新模块的变化。"
 weight: 5
 ---
 
 ## 1. 概述
 
-模型序列化是深度学习工程中的核心环节。训练好的模型需要保存到磁盘以供推理使用；训练过程需要定期保存 checkpoint 以支持断点续训。PyTorch 的序列化机制围绕 `state_dict`（状态字典）设计，提供了清晰、灵活的模型保存与加载方案。
+取一次 `state_dict()` 并让模型继续训练，手里的字典会保留旧权重吗？默认字典中的张量与模块共享底层数据。若要留住某个时刻，立即保存到文件，或在内存中复制。下面用内存流代替磁盘。
 
-保存模块时，`state_dict()` 会收集参数与持久化 buffer。加载到新模块时，`load_state_dict()` 根据键名还原它们。
+```python
+import io
+import torch
+from torch import nn
+
+m = nn.Linear(1, 1, bias=False)
+with torch.no_grad():
+    m.weight.fill_(2)
+state = m.state_dict()
+buf = io.BytesIO()
+torch.save(state, buf)
+with torch.no_grad():
+    m.weight.add_(1)
+buf.seek(0)
+snapshot = torch.load(buf, map_location="cpu", weights_only=True)
+assert state["weight"].item() == 3
+assert snapshot["weight"].item() == 2
+other = nn.Linear(1, 1, bias=False)
+other.load_state_dict(snapshot)
+assert other.weight.item() == 2
+```
+
+[Module.state_dict 文档](https://docs.pytorch.org/docs/2.15/generated/torch.nn.Module.html#torch.nn.Module.state_dict) 说明了浅拷贝语义。优化器的动量需要另外保存，见[优化器状态](/pytorch/03-core-modules/03-optimizer-base-class/)。
 
 源码位置：`torch/nn/modules/module.py`
 
@@ -319,72 +342,34 @@ best_acc = checkpoint["best_acc"]
 
 ### 4.4 序列化流程图
 
-{{< trace >}}
+{{< stateboard >}}
 title: "state_dict 离开模型再装回"
-actors: ["模型 A", "状态字典", "文件", "模型 B"]
+rows: ["模型 A", "内存字典", "保存的值", "模型 B"]
 steps:
-  - from: 0
-    to: 1
-    label: "收集权重"
-    detail: "state_dict 包含已注册参数和持久 buffer，例如 linear.weight 和 BatchNorm 统计量。"
-  - from: 1
-    to: 2
-    label: "写入 checkpoint"
-    detail: "torch.save 把字典及相关底层存储序列化。"
-  - from: 2
-    to: 1
-    label: "读取到 CPU"
-    detail: "torch.load(..., weights_only=True, map_location=\"cpu\") 读回权重数据。"
-  - from: 1
-    to: 3
-    label: "按键装载"
-    detail: "在相同结构的新模块上调用 load_state_dict；默认按匹配键把值复制给现有参数与 buffer。"
-{{< /trace >}}
+  - title: "提取并写入"
+    detail: "状态字典里的 weight 共享模型 A 的底层数据，序列化时写入值 2。"
+    cells: [["2"], ["2"], ["2"], ["·"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "原地更新"
+    detail: "模型 A 的参数变为 3，内存字典也看到 3，已经写出的内容不变。"
+    cells: [["3"], ["3"], ["2"], ["·"]]
+    focus: [[0, 0], [1, 0]]
+  - title: "读回快照"
+    detail: "加载后把快照中的 2 复制到模型 B。"
+    cells: [["3"], ["3"], ["2"], ["2"]]
+    focus: [[2, 0], [3, 0]]
+{{< /stateboard >}}
 
 ## 5. 序列化格式结构
 
 ### 5.1 state_dict 内部结构
 
-```mermaid
-graph TD
-    subgraph sd["state_dict (OrderedDict)"]
-        direction TB
-        Meta["_metadata (OrderedDict)"]
-        P1["'encoder.conv1.weight' -> Tensor (64, 3, 3, 3)"]
-        P2["'encoder.conv1.bias' -> Tensor (64,)"]
-        P3["'encoder.bn1.weight' -> Tensor (64,)"]
-        P4["'encoder.bn1.bias' -> Tensor (64,)"]
-        B1["'encoder.bn1.running_mean' -> Tensor (64,)"]
-        B2["'encoder.bn1.running_var' -> Tensor (64,)"]
-        B3["'encoder.bn1.num_batches_tracked' -> Tensor (scalar)"]
-        P5["'classifier.weight' -> Tensor (10, 64)"]
-        P6["'classifier.bias' -> Tensor (10,)"]
-    end
-
-    subgraph meta["_metadata 内容"]
-        direction TB
-        M0["'' -> {version: 1}"]
-        M1["'encoder' -> {version: 1}"]
-        M2["'encoder.conv1' -> {version: 1}"]
-        M3["'encoder.bn1' -> {version: 2}"]
-        M4["'classifier' -> {version: 1}"]
-    end
-
-    Meta -.-> meta
-
-    style P1 fill:#9B59B6,color:#fff
-    style P2 fill:#9B59B6,color:#fff
-    style P3 fill:#9B59B6,color:#fff
-    style P4 fill:#9B59B6,color:#fff
-    style P5 fill:#9B59B6,color:#fff
-    style P6 fill:#9B59B6,color:#fff
-    style B1 fill:#E74C3C,color:#fff
-    style B2 fill:#E74C3C,color:#fff
-    style B3 fill:#E74C3C,color:#fff
-    style Meta fill:#3498DB,color:#fff
-```
-
-> 紫色条目为可学习参数（Parameter），红色条目为持久化缓冲区（Buffer）。
+| 类别 | 示例 | 在普通 keys 中 |
+| --- | --- | --- |
+| 已注册参数 | linear.weight | 有 |
+| 持久缓冲区 | bn.running_mean | 有 |
+| 非持久缓冲区 | 注册时 persistent=False | 无 |
+| 内部模块版本信息 | _metadata 属性 | 无 |
 
 ### 5.2 torch.save 的底层格式
 
@@ -394,17 +379,17 @@ graph TD
 2. **Tensor 数据** 以连续的二进制块存储，pickle 只记录引用
 3. 整体打包为一个 ZIP 文件（PyTorch 1.6+ 默认格式）
 
-ZIP 文件内部结构：
+下面是常见未压缩 ZIP 存档的一部分。目录前缀随保存方式变化，同一存储可以被多个张量引用。
+
+```text
+archive/
+├── data.pkl       # 对象结构与存储引用
+├── data/
+│   └── 0          # 一段独立存储的数据
+└── version        # 格式版本
 ```
-model.pt (ZIP archive)
-├── archive/
-│   ├── data.pkl          # pickle 序列化的对象结构
-│   ├── data/0            # 第 1 个 Tensor 的原始数据
-│   ├── data/1            # 第 2 个 Tensor 的原始数据
-│   ├── ...
-│   └── data/N            # 第 N 个 Tensor 的原始数据
-└── archive/version       # 格式版本号
-```
+
+可在开篇例子末尾执行 `import zipfile` 和 `print(zipfile.ZipFile(buf).namelist())` 核对实际条目。
 
 ## 6. 状态字典 Hook
 

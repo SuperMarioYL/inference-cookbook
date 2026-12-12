@@ -1,51 +1,162 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 472 260" role="img" aria-labelledby="dynamo-prefix-members-title">
-  <title id="dynamo-prefix-members-title">从索引树查 A、B、D</title>
-  <desc>压缩树以块键表示共享前缀，节点上的 P1、P2 是拥有该前缀的 worker。</desc>
-  <text x="16" y="29" class="diagram-title" text-anchor="start">从索引树查 A、B、D</text>
-  <path d="M233 66 L233 92" class="edge"/>
-  <path d="M223 115 L142 138" class="edge"/>
-  <path d="M245 114 L325 138" class="edge"/>
-  <path d="M131 160 L131 184" class="edge"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 304" role="img" aria-labelledby="dynamo-prefix-members-title">
+  <title id="dynamo-prefix-members-title">查 A、B、D，重叠在何处停止</title>
+  <desc>共享块 A 下面只有 P1 继续 B、C。P2 接的是 X。</desc>
+  <text class="diagram-title" x="14" y="28" text-anchor="start">查 A、B、D，重叠在何处停止</text>
+  <text class="subhead" x="14" y="65" text-anchor="start">查询</text>
   <g data-frame="0">
-    <title>从根开始</title>
-    <desc>查询块序列 A、B、D。P1 缓存 A、B、C，P2 缓存 A、X。</desc>
-    <rect x="182" y="44" width="102" height="28" rx="5" class="fresh"/><text x="233.0" y="63.0" class="label" text-anchor="middle">根</text>
-    <rect x="182" y="88" width="102" height="28" rx="5" class="idle"/><text x="233.0" y="107.0" class="label" text-anchor="middle">A · P1/P2</text>
-    <rect x="80" y="133" width="102" height="28" rx="5" class="idle"/><text x="131.0" y="152.0" class="label" text-anchor="middle">B · P1</text>
-    <rect x="287" y="133" width="102" height="28" rx="5" class="idle"/><text x="338.0" y="152.0" class="label" text-anchor="middle">X · P2</text>
-    <rect x="80" y="179" width="102" height="28" rx="5" class="idle"/><text x="131.0" y="198.0" class="label" text-anchor="middle">C · P1</text>
-    <text x="236" y="241" class="number" text-anchor="middle">P1 = 0 块     P2 = 0 块</text>
+    <title>先看已登记的路径</title>
+    <desc>P1 报告 A、B、C，P2 报告 A、X。无分叉的 B、C 可以压在一条边上。</desc>
+    <rect class="idle" x="88" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="120" y="65" text-anchor="middle">A</text>
+    <rect class="idle" x="162" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="194" y="65" text-anchor="middle">B</text>
+    <rect class="idle" x="236" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="268" y="65" text-anchor="middle">D</text>
+    <rect class="idle" x="12" y="142" width="46" height="36" rx="5"/>
+    <text class="label" x="35" y="166" text-anchor="middle">根</text>
+    <path class="edge" d="M58 160 L85 160"/>
+    <path class="edge" d="M78 155 L85 160 L78 165"/>
+    <rect class="idle" x="88" y="125" width="106" height="69" rx="5"/>
+    <text class="subhead" x="141" y="152" text-anchor="middle">A</text>
+    <text class="label" x="141" y="178" text-anchor="middle">P1、P2</text>
+    <path class="edge" d="M194 160 H220 V116 H253"/>
+    <rect class="idle" x="254" y="88" width="172" height="57" rx="5"/>
+    <rect class="idle" x="265" y="99" width="38" height="34" rx="5"/>
+    <text class="label" x="284" y="122" text-anchor="middle">B</text>
+    <rect class="idle" x="306" y="99" width="38" height="34" rx="5"/>
+    <text class="label" x="325" y="122" text-anchor="middle">C</text>
+    <text class="subhead" x="385" y="122" text-anchor="middle">P1</text>
+    <path class="edge" d="M194 160 H220 V210 H253"/>
+    <rect class="idle" x="254" y="183" width="172" height="54" rx="5"/>
+    <text class="number" x="284" y="216" text-anchor="middle">X</text>
+    <text class="subhead" x="385" y="216" text-anchor="middle">P2</text>
+    <rect class="idle" x="12" y="256" width="201" height="34" rx="5"/>
+    <text class="label" x="112" y="279" text-anchor="middle">P1 命中 0 块</text>
+    <rect class="idle" x="226" y="256" width="200" height="34" rx="5"/>
+    <text class="label" x="326" y="279" text-anchor="middle">P2 命中 0 块</text>
   </g>
   <g data-frame="1" display="none">
-    <title>两者都命中 A</title>
-    <desc>A 节点同时有 P1 和 P2，两个 worker 都命中第一块。</desc>
-    <rect x="182" y="44" width="102" height="28" rx="5" class="stored"/><text x="233.0" y="63.0" class="label" text-anchor="middle">根</text>
-    <rect x="182" y="88" width="102" height="28" rx="5" class="fresh"/><text x="233.0" y="107.0" class="label" text-anchor="middle">A · P1/P2</text>
-    <rect x="80" y="133" width="102" height="28" rx="5" class="idle"/><text x="131.0" y="152.0" class="label" text-anchor="middle">B · P1</text>
-    <rect x="287" y="133" width="102" height="28" rx="5" class="idle"/><text x="338.0" y="152.0" class="label" text-anchor="middle">X · P2</text>
-    <rect x="80" y="179" width="102" height="28" rx="5" class="idle"/><text x="131.0" y="198.0" class="label" text-anchor="middle">C · P1</text>
-    <text x="236" y="241" class="number" text-anchor="middle">P1 = 1 块     P2 = 1 块</text>
+    <title>共用开头 A</title>
+    <desc>第一个查询块 A 同时属于 P1、P2。现在两个候选各命中一块。</desc>
+    <rect class="stored" x="88" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="120" y="65" text-anchor="middle">A</text>
+    <rect class="idle" x="162" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="194" y="65" text-anchor="middle">B</text>
+    <rect class="idle" x="236" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="268" y="65" text-anchor="middle">D</text>
+    <rect class="idle" x="12" y="142" width="46" height="36" rx="5"/>
+    <text class="label" x="35" y="166" text-anchor="middle">根</text>
+    <path class="edge" d="M58 160 L85 160"/>
+    <path class="edge" d="M78 155 L85 160 L78 165"/>
+    <rect class="stored" x="88" y="125" width="106" height="69" rx="5"/>
+    <text class="subhead" x="141" y="152" text-anchor="middle">A</text>
+    <text class="label" x="141" y="178" text-anchor="middle">P1、P2</text>
+    <path class="edge" d="M194 160 H220 V116 H253"/>
+    <rect class="idle" x="254" y="88" width="172" height="57" rx="5"/>
+    <rect class="idle" x="265" y="99" width="38" height="34" rx="5"/>
+    <text class="label" x="284" y="122" text-anchor="middle">B</text>
+    <rect class="idle" x="306" y="99" width="38" height="34" rx="5"/>
+    <text class="label" x="325" y="122" text-anchor="middle">C</text>
+    <text class="subhead" x="385" y="122" text-anchor="middle">P1</text>
+    <path class="edge" d="M194 160 H220 V210 H253"/>
+    <rect class="idle" x="254" y="183" width="172" height="54" rx="5"/>
+    <text class="number" x="284" y="216" text-anchor="middle">X</text>
+    <text class="subhead" x="385" y="216" text-anchor="middle">P2</text>
+    <rect class="stored" x="12" y="256" width="201" height="34" rx="5"/>
+    <text class="label" x="112" y="279" text-anchor="middle">P1 命中 1 块</text>
+    <rect class="stored" x="226" y="256" width="200" height="34" rx="5"/>
+    <text class="label" x="326" y="279" text-anchor="middle">P2 命中 1 块</text>
   </g>
   <g data-frame="2" display="none">
-    <title>B 只在 P1</title>
-    <desc>从 A 向 B 继续，P2 的另一条边是 X，它的连续命中止于一块。</desc>
-    <rect x="182" y="44" width="102" height="28" rx="5" class="stored"/><text x="233.0" y="63.0" class="label" text-anchor="middle">根</text>
-    <rect x="182" y="88" width="102" height="28" rx="5" class="stored"/><text x="233.0" y="107.0" class="label" text-anchor="middle">A · P1/P2</text>
-    <rect x="80" y="133" width="102" height="28" rx="5" class="fresh"/><text x="131.0" y="152.0" class="label" text-anchor="middle">B · P1</text>
-    <rect x="287" y="133" width="102" height="28" rx="5" class="idle"/><text x="338.0" y="152.0" class="label" text-anchor="middle">X · P2</text>
-    <rect x="80" y="179" width="102" height="28" rx="5" class="idle"/><text x="131.0" y="198.0" class="label" text-anchor="middle">C · P1</text>
-    <text x="236" y="241" class="number" text-anchor="middle">P1 = 2 块     P2 = 1 块</text>
+    <title>沿 P1 的分支读 B</title>
+    <desc>第二个查询块是 B，P2 在 A 之后只有 X，不能再延长。</desc>
+    <rect class="stored" x="88" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="120" y="65" text-anchor="middle">A</text>
+    <rect class="stored" x="162" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="194" y="65" text-anchor="middle">B</text>
+    <rect class="idle" x="236" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="268" y="65" text-anchor="middle">D</text>
+    <rect class="idle" x="12" y="142" width="46" height="36" rx="5"/>
+    <text class="label" x="35" y="166" text-anchor="middle">根</text>
+    <path class="edge" d="M58 160 L85 160"/>
+    <path class="edge" d="M78 155 L85 160 L78 165"/>
+    <rect class="stored" x="88" y="125" width="106" height="69" rx="5"/>
+    <text class="subhead" x="141" y="152" text-anchor="middle">A</text>
+    <text class="label" x="141" y="178" text-anchor="middle">P1、P2</text>
+    <path class="edge" d="M194 160 H220 V116 H253"/>
+    <rect class="idle" x="254" y="88" width="172" height="57" rx="5"/>
+    <rect class="stored" x="265" y="99" width="38" height="34" rx="5"/>
+    <text class="label" x="284" y="122" text-anchor="middle">B</text>
+    <rect class="idle" x="306" y="99" width="38" height="34" rx="5"/>
+    <text class="label" x="325" y="122" text-anchor="middle">C</text>
+    <text class="subhead" x="385" y="122" text-anchor="middle">P1</text>
+    <path class="edge" d="M194 160 H220 V210 H253"/>
+    <rect class="idle" x="254" y="183" width="172" height="54" rx="5"/>
+    <text class="number" x="284" y="216" text-anchor="middle">X</text>
+    <text class="subhead" x="385" y="216" text-anchor="middle">P2</text>
+    <rect class="stored" x="12" y="256" width="201" height="34" rx="5"/>
+    <text class="label" x="112" y="279" text-anchor="middle">P1 命中 2 块</text>
+    <rect class="stored" x="226" y="256" width="200" height="34" rx="5"/>
+    <text class="label" x="326" y="279" text-anchor="middle">P2 命中 1 块</text>
   </g>
   <g data-frame="3" display="none">
-    <title>没有通向 D 的边</title>
-    <desc>P1 在 B 后只有 C，因此查询在 B 停住。最终比较的是两块与一块。</desc>
-    <rect x="182" y="44" width="102" height="28" rx="5" class="stored"/><text x="233.0" y="63.0" class="label" text-anchor="middle">根</text>
-    <rect x="182" y="88" width="102" height="28" rx="5" class="stored"/><text x="233.0" y="107.0" class="label" text-anchor="middle">A · P1/P2</text>
-    <rect x="80" y="133" width="102" height="28" rx="5" class="fresh"/><text x="131.0" y="152.0" class="label" text-anchor="middle">B · P1</text>
-    <rect x="287" y="133" width="102" height="28" rx="5" class="idle"/><text x="338.0" y="152.0" class="label" text-anchor="middle">X · P2</text>
-    <rect x="80" y="179" width="102" height="28" rx="5" class="idle"/><text x="131.0" y="198.0" class="label" text-anchor="middle">C · P1</text>
-    <path d="M163 159 L244 188" class="edge" stroke-dasharray="4 5"/>
-    <text x="281" y="197" class="number" text-anchor="middle">D · 无节点</text>
-    <text x="236" y="241" class="number" text-anchor="middle">P1 = 2 块     P2 = 1 块</text>
+    <title>在一条压缩边内失配</title>
+    <desc>还需比较第三块。已登记的是 C，本次要 D。P1 可以保留匹配到的 B。</desc>
+    <rect class="stored" x="88" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="120" y="65" text-anchor="middle">A</text>
+    <rect class="stored" x="162" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="194" y="65" text-anchor="middle">B</text>
+    <rect class="fresh" x="236" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="268" y="65" text-anchor="middle">D</text>
+    <text class="number" x="357" y="65" text-anchor="middle">D ≠ C</text>
+    <rect class="idle" x="12" y="142" width="46" height="36" rx="5"/>
+    <text class="label" x="35" y="166" text-anchor="middle">根</text>
+    <path class="edge" d="M58 160 L85 160"/>
+    <path class="edge" d="M78 155 L85 160 L78 165"/>
+    <rect class="stored" x="88" y="125" width="106" height="69" rx="5"/>
+    <text class="subhead" x="141" y="152" text-anchor="middle">A</text>
+    <text class="label" x="141" y="178" text-anchor="middle">P1、P2</text>
+    <path class="edge" d="M194 160 H220 V116 H253"/>
+    <rect class="idle" x="254" y="88" width="172" height="57" rx="5"/>
+    <rect class="stored" x="265" y="99" width="38" height="34" rx="5"/>
+    <text class="label" x="284" y="122" text-anchor="middle">B</text>
+    <rect class="fresh" x="306" y="99" width="38" height="34" rx="5"/>
+    <text class="label" x="325" y="122" text-anchor="middle">C</text>
+    <text class="subhead" x="385" y="122" text-anchor="middle">P1</text>
+    <path class="edge" d="M194 160 H220 V210 H253"/>
+    <rect class="idle" x="254" y="183" width="172" height="54" rx="5"/>
+    <text class="number" x="284" y="216" text-anchor="middle">X</text>
+    <text class="subhead" x="385" y="216" text-anchor="middle">P2</text>
+    <rect class="stored" x="12" y="256" width="201" height="34" rx="5"/>
+    <text class="label" x="112" y="279" text-anchor="middle">P1 命中 2 块</text>
+    <rect class="stored" x="226" y="256" width="200" height="34" rx="5"/>
+    <text class="label" x="326" y="279" text-anchor="middle">P2 命中 1 块</text>
+  </g>
+  <g data-frame="4" display="none">
+    <title>移除 P1 后重新查</title>
+    <desc>若索引已收到 P1 离场事件，A 仍然属于 P2。此时 P1 不再是候选。</desc>
+    <rect class="stored" x="88" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="120" y="65" text-anchor="middle">A</text>
+    <rect class="fresh" x="162" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="194" y="65" text-anchor="middle">B</text>
+    <rect class="idle" x="236" y="44" width="64" height="30" rx="5"/>
+    <text class="label" x="268" y="65" text-anchor="middle">D</text>
+    <text class="number" x="357" y="65" text-anchor="middle">B ≠ X</text>
+    <rect class="idle" x="12" y="142" width="46" height="36" rx="5"/>
+    <text class="label" x="35" y="166" text-anchor="middle">根</text>
+    <path class="edge" d="M58 160 L85 160"/>
+    <path class="edge" d="M78 155 L85 160 L78 165"/>
+    <rect class="stored" x="88" y="125" width="106" height="69" rx="5"/>
+    <text class="subhead" x="141" y="152" text-anchor="middle">A</text>
+    <text class="label" x="141" y="178" text-anchor="middle">P2</text>
+    <text class="note" x="330" y="122" text-anchor="middle">P1 已离场</text>
+    <path class="edge" d="M194 160 H220 V210 H253"/>
+    <rect class="idle" x="254" y="183" width="172" height="54" rx="5"/>
+    <text class="number" x="284" y="216" text-anchor="middle">X</text>
+    <text class="subhead" x="385" y="216" text-anchor="middle">P2</text>
+    <rect class="idle" x="12" y="256" width="201" height="34" rx="5"/>
+    <text class="label" x="112" y="279" text-anchor="middle">P1 不在候选中</text>
+    <rect class="stored" x="226" y="256" width="200" height="34" rx="5"/>
+    <text class="label" x="326" y="279" text-anchor="middle">P2 命中 1 块</text>
   </g>
 </svg>

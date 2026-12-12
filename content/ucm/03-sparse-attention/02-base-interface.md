@@ -1,61 +1,48 @@
 ---
 title: "UcmSparseBase 接口设计"
+description: "用一个两层、两步的请求区分请求状态、批次元数据和每一层的稀疏注意力钩子。"
 weight: 2
 ---
 
+一条请求 R 运行两步，模型有两层。假设每步都经过两个注意力层、每层只调用一次对应钩子。R 的请求状态只需初始化一次，执行端却会遇到四次 `attention_begin`。只用请求号记录选择结果，第二层就可能覆盖第一层的记录。
 
-> **前置要求**: [稀疏注意力理论](./01-sparse-fundamentals.md)
+## 哪些状态可以跨层或跨步保留
 
----
+{{< trace >}}
+title: "请求 R，两个调度步，四次层内处理"
+actors: ["调度器", "执行端", "注意力层"]
+steps:
+  - from: 1
+    to: 1
+    label: "登记设备缓存"
+    detail: "初始化时登记 KV 张量引用。这份设备对象可以服务多条请求。"
+  - from: 0
+    to: 0
+    label: "建立请求 R"
+    detail: "记录提示与请求级状态。估算可用槽，确认实际分配。"
+  - from: 0
+    to: 1
+    label: "第 1 步的批次"
+    detail: "传递本步的请求信息。执行端把稀疏元数据关联到本次执行。"
+  - from: 1
+    to: 2
+    label: "第 1 步，层 0、1"
+    detail: "各层分别准备输入，计算后更新自己的记录。结束一层不等于请求结束。"
+  - from: 0
+    to: 1
+    label: "第 2 步的批次"
+    detail: "R 继续运行，但本步调度长度与块表可以改变。"
+  - from: 1
+    to: 2
+    label: "第 2 步，层 0、1"
+    detail: "仍按层号选择历史，分别核对两次 begin 和 finished。"
+  - from: 1
+    to: 1
+    label: "清理 R"
+    detail: "请求结束时两侧分别清理请求状态，批次内的其他请求可继续。"
+{{< /trace >}}
 
-## 概述
-
-同一条稀疏请求在调度进程和 worker 里持有不同状态。`UcmSparseBase` 把每步的选择计划与每层实际执行的钩子分开。
-
----
-
-## 1. 设计理念
-
-### 1.1 核心设计目标
-
-```mermaid
-mindmap
-  root["UcmSparseBase 设计目标"]
-    unified["统一接口"]
-      u1["支持多种算法"]
-      u2["统一调用方式"]
-    lifecycle["生命周期管理"]
-      l1["请求级钩子"]
-      l2["层级钩子"]
-      l3["注意力级钩子"]
-    separation["角色分离"]
-      s1["Scheduler 侧"]
-      s2["Worker 侧"]
-```
-### 1.2 角色分离
-```mermaid
-graph TB
-    subgraph scheduler["Scheduler 进程"]
-        S1["request_begin"]
-        S2["estimate_num_slots_sparsed"]
-        S3["build_sparse_meta"]
-        S4["request_finished_in_scheduler"]
-    end
-
-    subgraph worker["Worker 进程"]
-        W1["register_kv_caches"]
-        W2["execute_begin"]
-        W3["attention_begin"]
-        W4["attention_finished"]
-        W5["execute_finished"]
-        W6["request_finished_in_worker"]
-    end
-    scheduler --> |"元数据传递"| worker
-```
-
----
-
-## 2. 调度侧与执行侧的接口
+## 调度侧与执行侧的接口
 
 `UcmSparseBase` 的构造参数为 `vllm_config` 和 `UcmSparseRole`。配置对象由实际引擎构造，role 决定当前进程是调度侧还是执行侧。两端使用的 `UcmSparseMetadata` 表达一批请求需要的计算信息。[基类与参数](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/sparse/base.py)
 
@@ -69,49 +56,10 @@ graph TB
 
 追踪同一请求时，把请求 ID、调度步和层号记录在一起。不同请求可能恰好有相同的 token 数。
 
-## 3. 生命周期钩子
 
-### 3.1 完整生命周期
+调用关系由平台集成和具体方法决定。上图用于辨认生命周期，没有规定每一步都发起检索。调度侧关注请求要多少槽、实际分到了哪些块。执行端需要知道当前批次的行、层名与设备张量。对照 [v0.9.1 基类的两组接口](https://github.com/ModelEngine-Group/unified-cache-management/blob/c871308c0fed022dc8f5e840705777e5fcf0482d/ucm/sparse/base.py#L145-L322)时，可以从 `bind_sparse_metadata` 追到 `clear_sparse_metadata`，再与更晚发生的 `request_finished_in_worker` 比较。
 
-{{< trace >}}
-title: "一次稀疏请求怎样跨越两类进程"
-actors: ["调度侧实例", "本步元数据", "worker", "模型层"]
-steps:
-  - from: 0
-    to: 0
-    label: "请求开始"
-    detail: "调度侧记录请求 ID 和输入 token，并参与块需求估计。"
-  - from: 0
-    to: 1
-    label: "组装批次"
-    detail: "本次调度的信息与请求状态共同描述待执行的工作。"
-  - from: 1
-    to: 2
-    label: "到达 worker"
-    detail: "执行侧利用本批元数据准备相关缓冲与索引。"
-  - from: 2
-    to: 3
-    label: "进入注意力"
-    detail: "每层的 attention_begin 按当前层、请求和张量执行准备。"
-  - from: 3
-    to: 2
-    label: "完成本层"
-    detail: "attention_finished 跟进本层结果，请求结束后释放各自的状态。"
-{{< /trace >}}
-### 3.2 钩子用途
-| 钩子 | 位置 | 典型用途 |
-|------|------|----------|
-| `request_begin` | Scheduler | 初始化请求状态、计算 Block Hash |
-| `estimate_num_slots_sparsed` | Scheduler | 预估稀疏后的资源需求 |
-| `build_sparse_meta` | Scheduler | 构建稀疏选择信息 |
-| `register_kv_caches` | Worker | 获取 KV Cache 引用 |
-| `execute_begin` | Worker | 预处理、预取 |
-| `attention_begin` | Worker | 选择稀疏 KV、修改输入 |
-| `attention_finished` | Worker | 后处理、结果校正 |
-| `execute_finished` | Worker | 清理临时状态 |
-| `request_finished_*` | 两侧 | 清理请求相关资源 |
----
-## 4. 工厂与扩展路径
+## 工厂与扩展路径
 
 `create_sparse_method(config, role)` 从 `config.kv_transfer_config` 找到 `ucm_sparse_config`，以配置映射的第一个方法名查注册表。注册时保存延迟导入的 loader，成功创建后把真实 vLLM 配置和 role 交给算法构造函数。下面是 ESA 官方示例中配置的缩写；应只选择该次实验要运行的方法。
 

@@ -1,5 +1,6 @@
 ---
 title: "DDP 和 FSDP 实现"
+description: "从梯度就绪时间理解 DDP 分桶，再跟三份参数在 FSDP 前向、反向中的归属。"
 weight: 10
 ---
 
@@ -20,37 +21,31 @@ weight: 10
 
 下面以一个 25 MB 的 bucket 容量说明分组；真实分配还受到 dtype、设备、参数顺序等影响。每个参数的梯度 ready 后，autograd hook 通知 reducer。某些梯度产生得晚时，同桶的通信也要等。所有 rank 必须以兼容的次序发起规约；单个参数的 ready 次序并不直接决定 collective 的次序。
 
-```mermaid
-flowchart LR
-    subgraph params["参数梯度"]
-        P1["grad_1<br/>1 MB"]
-        P2["grad_2<br/>2 MB"]
-        P3["grad_3<br/>3 MB"]
-        P4["grad_4<br/>5 MB"]
-        P5["grad_5<br/>10 MB"]
-        P6["grad_6<br/>15 MB"]
-    end
+假设分成两桶，第一桶含四份梯度，大小分别为 1、2、3、5 MB，共 11 MB。第二桶含 10 和 15 MB 两份梯度，共 25 MB。示意图把每桶最后一份梯度单独标出来，横轴表示阶段。
 
-    subgraph buckets["Buckets (25 MB 上限)"]
-        B1["Bucket 0<br/>grad_1 + grad_2 + grad_3 + grad_4<br/>11 MB"]
-        B2["Bucket 1<br/>grad_5 + grad_6<br/>25 MB"]
-    end
-
-    P1 --> B1
-    P2 --> B1
-    P3 --> B1
-    P4 --> B1
-    P5 --> B2
-    P6 --> B2
-
-    style buckets fill:#fff3e0,stroke:#ff9800
-```
+{{< timeline >}}
+title: "梯度到齐后才能发起这一桶的规约"
+unit: 阶段
+ticks: [0, 1, 2, 3, 4, 5, 6]
+tracks:
+  - name: "计算"
+    bars: [[0, 2, "前三份"], [2, 3, "第4份"], [3, 4, "第5份"], [4, 5, "第6份"]]
+  - name: "桶 0"
+    bars: [[0, 3, "等待四份"], [3, 5, "规约 11 MB"]]
+  - name: "桶 1"
+    bars: [[3, 5, "等待两份"], [5, 6, "规约"]]
+steps:
+  - {at: 2, title: "只到三份", detail: "尽管已经有 6 MB，桶 0 的第 4 份梯度尚未就绪。"}
+  - {at: 3, title: "第 4 份到齐", detail: "这一桶具备发起规约的条件。所有 rank 都按相同的桶次序提交。"}
+  - {at: 5, title: "通信与计算重叠", detail: "计算第 5、6 份的同时，桶 0 可以进行通信。"}
+  - {at: 6, title: "完成", detail: "第二桶也完成规约。图中条长不代表真实时间。"}
+{{< /timeline >}}
 
 要从源码验证重叠，先在 `Reducer::autograd_hook` 观察参数索引，向 `mark_variable_ready` 和 `mark_bucket_ready` 追踪，再看 `all_reduce_bucket` 怎样准备通信。最后的 `finalize_backward` 完成该轮梯度状态的收尾。只看 CUDA 通信占用时间会丢掉它与计算重叠的部分，分析 step 延迟需要同时看两条时间线。[Reducer 源码](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/distributed/c10d/reducer.cpp)
 
 ### FSDP 在通信与计算之间展开权重
 
-三个 rank 分别保存 A、B、C 三片权重。这个模块显式设置 `reshard_after_forward=True`，前向后各 rank 释放临时展开的权重，反向前再次收集。
+三个 rank 分别保存 A、B、C 三片权重。这个模块显式设置 `reshard_after_forward=True`，前向后各 rank 释放临时展开的权重，反向前再次收集。这里用三个 rank 展示数据去向。后面的两卡代码只会有两份分片。图中 ABC 是当前这一组权重，不表示整个模型。
 
 **FSDP Forward 流程**:
 
@@ -87,7 +82,7 @@ steps:
     cells: [["g0A", "g0B", "g0C"], ["g1A", "g1B", "g1C"], ["g2A", "g2B", "g2C"]]
     focus: [[0, 0], [0, 1], [0, 2]]
   - title: "规约后分片"
-    detail: "reduce-scatter 让持有 A 的 rank 0 得到该片的规约梯度；B、C 依次交给另外两个 rank。"
+    detail: "以 A 为例，g0A、g1A、g2A 归约到 gA，结果由 rank 0 持有。B 与 C 分别交给 rank 1、2，缩放按训练配置确定。"
     cells: [["gA", "·", "·"], ["·", "gB", "·"], ["·", "·", "gC"]]
     focus: [[0, 0], [1, 1], [2, 2]]
 {{< /stateboard >}}
@@ -160,7 +155,7 @@ finally:
 
 旧实现把管理组中的参数展平，保存各参数形状和偏移，使 all-gather 后能还原出模块所需的视图。FSDP2 把每个原始参数表示成各自的 DTensor，对分组中参数进行打包用于通信。两者的通信分组都可能涵盖多块权重，但优化器看到的参数表示不同。
 
-同一个 FSDP1 包装单元中的两个参数，可以在展平后跨越 rank 的分片边界。
+这里只看 FSDP1，两个同类型参数含 2 个和 4 个标量。忽略对齐填充后展平成 6 项，三个 rank 每个拿两项。第二个参数跨越了两个 rank。
 
 {{< mechanism "torch-fsdp-flat" >}}
 

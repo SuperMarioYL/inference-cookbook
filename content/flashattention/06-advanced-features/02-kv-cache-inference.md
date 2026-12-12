@@ -1,7 +1,10 @@
 ---
 title: "KV Cache 与推理优化"
+description: "用一个跨页追加例子分清物理页、有效长度和写入方，再比较 2048 预分配与每页 256 的占用。"
 weight: 2
 ---
+
+缓存已经有 256 个 token，每页正好能装 256 个。现在追加一个，写在哪里？先算逻辑页，再查这条请求的页表。调用方要先给出足够的物理空间，内核才有地方写。
 
 ## 目录
 
@@ -17,28 +20,11 @@ weight: 2
 
 ## 1. 概述
 
-推理场景中，Flash Attention 面临的挑战与训练截然不同：
-
-| 特征 | 训练 | 推理（Decode） |
-|------|------|---------------|
-| Q 序列长度 | 长（数千 token） | 短（通常 1 token） |
-| 计算瓶颈 | 计算密集（GEMM） | 内存密集（KV Cache 读取） |
-| KV 数据 | 每次从头计算 | 缓存并增量更新 |
-| 批次大小 | 固定 | 动态（不同请求不同长度） |
-
-`flash_attn_with_kvcache` 是 Flash Attention 为推理场景设计的专用 API，集成了 KV Cache 更新、Paged KV、融合 Rotary Embedding 和 Flash Decoding（Split-KV）等优化。
-
-```mermaid
-graph TD
-    subgraph features["flash_attn_with_kvcache 功能"]
-        F1["原地 KV Cache 更新"]
-        F2["Paged KV Cache"]
-        F3["Flash Decoding<br/>Split-KV"]
-        F4["融合 Rotary Embedding"]
-        F5["cache_seqlens<br/>per-sequence 长度追踪"]
-        F6["cache_batch_idx<br/>批次索引重映射"]
-    end
-```
+| 时机 | 调用方 | 注意力实现 |
+| --- | --- | --- |
+| 调用前 | 保证页表和缓存有效，传入旧长度 256 | 依据旧长度定位追加起点 |
+| 计算时 | 传入新 Q、K、V | 写入新 K、V，使用共 257 个位置计算注意力 |
+| 调用后 | 为下一次调用把长度记为 257 | 返回 O，缓存数据已原地更新 |
 
 ### 先确定本章两条源码路线
 
@@ -48,7 +34,7 @@ FA2 Python 示例来自 `flash_attn.flash_attn_interface`，对应 `csrc/flash_a
 
 ### 2.1 API 签名
 
-```python
+```text
 def flash_attn_with_kvcache(
     q,                   # (batch, seqlen_q, nheads, headdim)
     k_cache,             # (batch_cache, seqlen_cache, nheads_k, headdim) 或 Paged
@@ -76,33 +62,25 @@ def flash_attn_with_kvcache(
 
 {{< stateboard >}}
 title: "追加一个 token，再用它计算注意力"
-rows: ["逻辑位置", "缓存 KV", "有效长度"]
+rows: ["时刻", "调用方记录", "物理页 3", "物理页 1"]
 steps:
-  - title: "写入前"
-    detail: "旧 cache_seqlens 为 2，前两格已经存有 KV0 和 KV1。"
-    cells: [["0", "1", "2"], ["KV0", "KV1", "·"], ["2", "·", "·"]]
-    focus: [[2, 0]]
-  - title: "写入第三格"
-    detail: "本次传入 k_new、v_new，接口按旧长度把这对向量写到位置 2。"
-    cells: [["0", "1", "2"], ["KV0", "KV1", "KV2"], ["2", "·", "·"]]
-    focus: [[1, 2]]
-  - title: "消费并记账"
-    detail: "新 Q 的注意力可读到三个位置；调用方为下一次调用把长度由 2 递增到 3。"
-    cells: [["0", "1", "2"], ["KV0", "KV1", "KV2"], ["3", "·", "·"]]
-    focus: [[2, 0]]
+  - title: "准备第二页"
+    detail: "页表 [3,1]。位置 0 到 255 在物理页 3，页 1 已预留。"
+    cells: [["写入前"], ["256"], ["256 项"], ["0 项"]]
+    focus: [[3, 0]]
+  - title: "写入新向量"
+    detail: "256 整除 256 得逻辑页 1，余数为 0，因此写物理页 1 的第 0 个位置。"
+    cells: [["本次计算"], ["256"], ["256 项"], ["1 项"]]
+    focus: [[3, 0]]
+  - title: "记下下次起点"
+    detail: "这次计算已经可以读取 257 项，调用方把下一次写入位置更新为 257。"
+    cells: [["返回后"], ["257"], ["256 项"], ["1 项"]]
+    focus: [[1, 0]]
 {{< /stateboard >}}
 
 ### 2.3 原地 KV Cache 更新
 
-当传入 `k` 和 `v` 参数时，CUDA 内核在 Attention 计算的**同一个 kernel launch** 中完成 KV Cache 更新：
-
-```
-1. 将 K_new 写入 K_cache[cache_seqlens : cache_seqlens + seqlen_new]
-2. 将 V_new 写入 V_cache[cache_seqlens : cache_seqlens + seqlen_new]
-3. 使用更新后的完整 cache 计算 Attention
-```
-
-这避免了三次独立的内存操作（写 K、写 V、读 KV 做 Attention），减少了内核启动开销和 HBM 带宽消耗。
+同一次 API 调用中，新的 K、V 从旧长度开始追加，注意力可用新旧位置。不要提前增加 `cache_seqlens`，否则会越过原本应该写入的槽。实际启动几个设备内核还与是否拆分、合并等有关。[FA2 源码约定](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/flash_attn/flash_attn_interface.py)
 
 ---
 
@@ -110,38 +88,39 @@ steps:
 
 ### 3.1 动机
 
-连续 KV Cache 的问题：
+比较三条等宽 KV 请求，长度分别为 500、100 和 1800。横向标尺相同，每条从左到右依次是已用、已分配但空闲、尚未分配给该请求的区域。
 
-```
-请求 A (seqlen=500): [=====...............]  (预分配 2048)
-请求 B (seqlen=100): [=...................]  (预分配 2048)
-请求 C (seqlen=1800): [==================..]  (预分配 2048)
-浪费内存: (2048-500) + (2048-100) + (2048-1800) = 3596 tokens
-```
+{{< mechanism "fa-kv-capacity" >}}
 
-Paged KV Cache 将每个序列的 KV 存储分散到固定大小的页面中，按需分配：
+| 请求 | 有效位置 | 预留 2048 后剩余 | 页数 × 256 | 页末空槽 |
+| --- | --- | --- | --- | --- |
+| A | 500 | 1548 | 2 × 256 | 12 |
+| B | 100 | 1948 | 1 × 256 | 156 |
+| C | 1800 | 248 | 8 × 256 | 248 |
+| 合计 | 2400 | 3744 | 11 页，共 2816 | 416 |
 
-```
-物理页面池:  [P0] [P1] [P2] [P3] [P4] [P5] [P6] ...
-请求 A 页表: [P0, P1]        (2 页 × 256 = 512 token)
-请求 B 页表: [P3]            (1 页 × 256 = 256 token)
-请求 C 页表: [P2, P4, P5, P6, P7] (5 页 × 256 = 1280 token, 继续分配...)
-```
+连续预留容量是 6144，空闲 3744。分页后分配容量降为 2816，剩余 416 个页内空槽。差额 3328 是这三条请求少占的槽位。已预分配的整个页池可能仍占用相同显存，腾出的页可由其他请求使用。
 
 ### 3.2 block_table 参数
 
-```python
-# block_table: (batch, max_num_blocks), dtype=int32
-# 每个条目是一个物理页面的索引
-block_table = torch.tensor([
-    [0, 1, -1, -1],  # 请求 A: 页面 0, 1
-    [3, -1, -1, -1], # 请求 B: 页面 3
-    [2, 4, 5, 6],    # 请求 C: 页面 2, 4, 5, 6
-], dtype=torch.int32, device="cuda")
+回到开篇单条请求。FA2 CUDA 示例用两次调用模拟先填满第一页，再跨页写一个 token。为隔离寻址，Q、K、V 使用相同的头数和头维，不使用旋转。
 
-# k_cache/v_cache 形状变为 (num_blocks, page_block_size, nheads_k, headdim)
-k_cache = torch.randn(8, 256, 8, 128, device="cuda", dtype=torch.float16)
-v_cache = torch.randn(8, 256, 8, 128, device="cuda", dtype=torch.float16)
+```python
+import torch
+from flash_attn import flash_attn_with_kvcache
+
+kc = torch.zeros(4, 256, 2, 64, dtype=torch.float16, device="cuda")
+vc = torch.zeros_like(kc)
+pages = torch.tensor([[3, 1]], dtype=torch.int32, device="cuda")
+lengths = torch.zeros(1, dtype=torch.int32, device="cuda")
+for n, page in [(256, 3), (1, 1)]:
+    q, k, v = [torch.randn(1, n, 2, 64, device="cuda", dtype=kc.dtype) for _ in range(3)]
+    out = flash_attn_with_kvcache(q, kc, vc, k=k, v=v, block_table=pages,
+                                  cache_seqlens=lengths, causal=True)
+    lengths += n
+    torch.testing.assert_close(kc[page, :n], k[0])
+    torch.testing.assert_close(vc[page, :n], v[0])
+assert lengths.item() == 257
 ```
 
 ### 3.3 PagedKVManager
@@ -183,85 +162,24 @@ FA2 稳定 CUDA 接口在 C++ 入口检查 `page_block_size % 256 == 0`。下面
 
 ### 4.1 问题
 
-自回归 Decode 阶段，Q 只有 1 个 token（`seqlen_q=1`），而 KV Cache 可能有数千 token。此时 Attention 是一个严重的内存瓶颈操作：
-
-```
-Q: (batch, 1, heads, dim)     → 极小
-KV: (batch, seq_len_k, heads, dim) → 可能很大
-
-并行度 = batch × heads × ceil(1/kBlockM) = batch × heads
-如果 batch × heads < SM 数量 → GPU 利用率低下
-```
+单 token 解码每个查询头只有一行，历史 KV 却可能很长。若可独立调度的行块很少，可以在列方向多分几段。代价是要额外保存各段输出并做一次合并。
 
 ### 4.2 Split-KV 方案
 
 Flash Decoding 将 KV Cache 沿序列维度分成多个 split，每个 split 独立计算部分结果：
 
-```
-KV Cache: [====================================]
-Split 0:  [=========]
-Split 1:            [=========]
-Split 2:                      [=========]
-Split 3:                                [=======]
+| 16 个有效位置 | 半开区间 | 交给合并阶段 |
+| --- | --- | --- |
+| 分段 0 | [0,4) | O₀ 和 LSE₀ |
+| 分段 1 | [4,8) | O₁ 和 LSE₁ |
+| 分段 2 | [8,12) | O₂ 和 LSE₂ |
+| 分段 3 | [12,16) | O₃ 和 LSE₃ |
 
-每个 split 独立计算:
-- O_partial_i: 部分输出
-- LSE_partial_i: 部分 log-sum-exp
-
-最后合并: O_final = combine(O_partial_0, ..., O_partial_3)
-```
+如果只有 15 项，最后一段处理 [12,15)，不能把未写入的槽当作第 16 项。
 
 ### 4.3 num_splits_heuristic
 
-`hopper/heuristics.h:25-59` 实现了智能的 split 数量决策：
-
-```cpp
-int num_splits_heuristic(int total_mblocks, int num_SMs, int num_n_blocks,
-                         int num_m_blocks, int size_one_kv_head,
-                         bool is_causal_or_local, int max_splits) {
-    // 策略 1: 如果已有足够并行度，不拆分
-    if (total_mblocks >= 0.8f * num_SMs) {
-        // 例外：KV 超出 L2 Cache 且有足够 Q token
-        int const size_l2 = 50 * 1024 * 1024;  // 假设 50MB L2
-        if (size_one_kv_head > size_l2 && num_m_blocks >= num_SMs * 2) {
-            return min((size_one_kv_head + size_l2 - 1) / size_l2, max_splits);
-        }
-        return 1;
-    }
-
-    // 策略 2: KV 块太少，拆分无意义
-    if (num_n_blocks <= 4) { return 1; }
-
-    // 策略 3: 寻找最佳 SM 利用率
-    max_splits = min({max_splits, num_SMs, num_n_blocks});
-    float max_efficiency = 0.f;
-    for (int s = 1; s <= max_splits; s++) {
-        float n_waves = float(total_mblocks * s) / num_SMs;
-        float eff = n_waves / ceil(n_waves);  // wave 效率
-        max_efficiency = max(max_efficiency, eff);
-    }
-
-    // 选择达到最佳效率 85% 的最小 split 数
-    for (int s = 1; s <= max_splits; s++) {
-        if (efficiency[s-1] >= 0.85 * max_efficiency) return s;
-    }
-    return 1;
-}
-```
-
-**决策逻辑**：
-
-```mermaid
-graph TD
-    A["输入: total_mblocks, num_SMs"] --> B{"并行度 >= 80% SM?"}
-    B -->|"是"| C{"KV > L2 且 Q 充足?"}
-    C -->|"是"| D["Split = KV_size / L2_size"]
-    C -->|"否"| E["Split = 1"]
-    B -->|"否"| F{"num_n_blocks <= 4?"}
-    F -->|"是"| G["Split = 1"]
-    F -->|"否"| H["遍历 1..max_splits<br/>选择最优 wave 效率"]
-    H --> I["取达到 85% 最优效率的最小值"]
-```
+先用自动选择作为基准，再测 `num_splits=1`。同一输入应先比较输出，再比较包括合并在内的设备时间。具体启发式与实现版本有关，参见[分块策略](/flashattention/02-core-algorithm/02-tiling-strategy/)和 [Hopper heuristics.h](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/heuristics.h)。
 
 ---
 
@@ -313,39 +231,42 @@ for (int s = 0; s < num_splits; ++s) {
 
 推理时 RoPE 需要对每个新 token 的 Q 和 K 施加旋转。如果独立执行，需要额外的 kernel launch 和内存读写。Flash Attention 将 RoPE 融合到 KV Cache 更新流程中：
 
-```
-传统流程:
-Q → RoPE Kernel → Q_rotated → Attention Kernel
-K → RoPE Kernel → K_rotated → Write to Cache → Attention Kernel
+| 输入 | 位置处理 | 是否写入缓存 |
+| --- | --- | --- |
+| Q | 按对应查询位置旋转 | 只用于本次注意力 |
+| K | 按追加位置旋转 | 写入旋转后的 K |
+| V | 不旋转 | 按原值写入 |
 
-融合流程:
-Q, K, rotary_cos, rotary_sin → flash_attn_with_kvcache
-  (内核内部: 旋转 Q 和 K → 写 K 到 cache → 计算 Attention)
-```
+### 6.2 预先生成旋转表
 
-### 6.2 使用方式
+以下 FA2 例子使用前后半维配对，分别在位置 0 和 1 写同一组向量，核对 K 随位置改变而 V 原样保存。先用 FP32 算角度，再转成输入精度。
 
 ```python
+import torch
 from flash_attn import flash_attn_with_kvcache
 
-# 预计算 RoPE cos/sin
-rotary_dim = 128
-freqs = 1.0 / (10000 ** (torch.arange(0, rotary_dim, 2).float() / rotary_dim))
-t = torch.arange(max_seqlen)
-freqs = torch.outer(t, freqs)
-rotary_cos = torch.cos(freqs).to(device="cuda", dtype=torch.float32)
-rotary_sin = torch.sin(freqs).to(device="cuda", dtype=torch.float32)
+device, dtype = "cuda", torch.float16
+dim, capacity = 64, 256
+q, k, v = [torch.randn(1, 1, 2, dim, device=device, dtype=dtype) for _ in range(3)]
+kc = torch.zeros(1, capacity, 2, dim, device=device, dtype=dtype)
+vc = torch.zeros_like(kc)
+lengths = torch.zeros(1, device=device, dtype=torch.int32)
+positions = torch.arange(capacity, device=device, dtype=torch.float32)
+inv_freq = 10000.0 ** (-torch.arange(0, dim, 2, device=device).float() / dim)
+angles = torch.outer(positions, inv_freq)
+cos, sin = angles.cos().to(dtype), angles.sin().to(dtype)
 
-# 推理时传入
-out = flash_attn_with_kvcache(
-    q, k_cache, v_cache,
-    k=k_new, v=v_new,
-    rotary_cos=rotary_cos,
-    rotary_sin=rotary_sin,
-    cache_seqlens=cache_seqlens,
-    causal=True,
-    rotary_interleaved=False,  # GPT-NeoX 风格
-)
+for pos in (0, 1):
+    out = flash_attn_with_kvcache(
+        q, kc, vc, k=k, v=v, cache_seqlens=lengths,
+        rotary_cos=cos, rotary_sin=sin, rotary_interleaved=False, causal=True,
+    )
+    lengths += 1
+    x, y = k[:, 0].float().chunk(2, dim=-1)
+    c, s = cos[pos].float(), sin[pos].float()
+    expected = torch.cat((x*c - y*s, y*c + x*s), dim=-1)
+    torch.testing.assert_close(kc[:, pos].float(), expected, rtol=.005, atol=.005)
+    torch.testing.assert_close(vc[:, pos], v[:, 0])
 ```
 
 ### 6.3 位置索引
@@ -360,35 +281,26 @@ RoPE 的旋转角度取决于 token 在序列中的位置：
 
 ### 7.1 Prefill vs Decode 选择
 
-| 阶段 | Q 长度 | 推荐 API | Split-KV |
-|------|--------|---------|----------|
-| Prefill | 长（prompt） | `flash_attn_func` | 通常不需要 |
-| Decode | 短（1 token） | `flash_attn_with_kvcache` | 通常需要 |
-| 长 Prefill | 很长（>8K） | `flash_attn_with_kvcache` | 可能需要 |
+| 任务 | 候选入口 | 验证重点 |
+| --- | --- | --- |
+| 只算 prompt | flash_attn_func | 是否还需要保留 KV |
+| 预填充并建缓存 | flash_attn_with_kvcache | 长度与预留位置 |
+| 追加解码 | flash_attn_with_kvcache | 返回结果与下一次写入位置 |
 
 ### 7.2 Batch 大小与 Split 的平衡
 
-```python
-# 大 batch（如 batch=256, heads=32）: 不需要 split
-# 并行度 = 256 × 32 = 8192 >> num_SMs
-
-# 小 batch（如 batch=1, heads=32）: 需要 split
-# 并行度 = 1 × 32 = 32 < num_SMs (H100 有 132 个 SM)
-# num_splits ≈ 132 / 32 ≈ 4
-```
+增加 batch 或拆分数都可能提供更多并行任务，后者还增加归并开销。固定输入和设备，按[测速步骤](/flashattention/07-usage-tutorial/04-benchmarking/)比较。
 
 ### 7.3 Paged KV 的开销
 
-Paged KV Cache 有轻微的性能开销（~5-10%）来自地址计算和非连续内存访问。建议：
-- 高吞吐场景（大 batch serving）：使用 Paged KV 以最大化内存利用
-- 低延迟场景（小 batch）：使用连续 KV Cache 以最小化延迟
+比较相同有效长度下的延迟和可容纳请求数。分页需要查表，但减少预留的空槽。页池布局、设备和调度都会影响结果。
 
 ### 7.4 cache_batch_idx 的用途
 
 当请求被动态调度（如连续 batching）时，逻辑 batch 索引可能与 KV Cache 中的物理位置不对应：
 
 ```python
-# 5 个活跃请求，物理 cache 可容纳 8 个
+# 3 个活跃请求，物理 cache 可容纳 8 个
 # 请求 0 → cache 位置 2
 # 请求 1 → cache 位置 5
 # 请求 2 → cache 位置 0

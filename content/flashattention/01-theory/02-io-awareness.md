@@ -1,5 +1,6 @@
 ---
 title: "IO 感知与 GPU 内存层次结构"
+description: "从显式前向的 132 MiB 逻辑读写量计算算术强度，利用 A100 的 Roofline 估算吞吐上界。"
 weight: 2
 ---
 
@@ -9,57 +10,32 @@ weight: 2
 
 ## 1. GPU 内存层次结构
 
-现代 GPU 的内存系统是一个多级层次结构，不同层级在容量、带宽和延迟之间存在显著的权衡关系。理解这一层次结构是优化 GPU 程序的基础。
+本章始终以单头、等长稠密注意力为例。设 N=4096、头维 d=128，输入、输出及中间分数与概率按 FP16 计。若必须写回中间结果，显存究竟要传多少字节？
 
 ### 1.1 四级内存层次
 
-```mermaid
-graph TD
-    subgraph hierarchy["GPU 内存层次结构"]
-        direction TB
-        R["Register File<br/>~256KB/SM<br/>~100+ TB/s<br/>延迟 - 1 cycle"]
-        S["SRAM - Shared Memory / L1 Cache<br/>~192KB/SM (A100)<br/>~19 TB/s<br/>延迟 - ~5 cycles"]
-        L2["L2 Cache<br/>~40MB (A100)<br/>~5 TB/s<br/>延迟 - ~50 cycles"]
-        H["HBM - High Bandwidth Memory<br/>~80GB (A100)<br/>~2 TB/s<br/>延迟 - ~200+ cycles"]
-    end
-
-    R -->|"容量增大 / 速度降低"| S
-    S -->|"容量增大 / 速度降低"| L2
-    L2 -->|"容量增大 / 速度降低"| H
-
-    style R fill:#ff6b6b,stroke:#c0392b,color:#fff
-    style S fill:#ffa726,stroke:#e65100,color:#fff
-    style L2 fill:#42a5f5,stroke:#1565c0,color:#fff
-    style H fill:#66bb6a,stroke:#2e7d32,color:#fff
-```
+| 层次 | 资源范围 | 本例数据 |
+| --- | --- | --- |
+| 寄存器 | 每个线程使用，受每个 SM 的寄存器预算限制 | 行内累计值 |
+| 共享内存 | 分给驻留线程块 | 当前 KV 块 |
+| L2 | 多个 SM 共享 | 可被再次访问的数据行 |
+| HBM | 整张设备 | 完整的输入和输出 |
 
 #### Register File - 寄存器文件
 
-- **容量**: 每个 SM (Streaming Multiprocessor) 约 256KB
-- **带宽**: 理论上超过 100 TB/s（片上访问，无需经过互连）
-- **延迟**: 1 个时钟周期
-- **特点**: 每个线程拥有私有寄存器，是最快的存储资源。编译器负责寄存器分配，当寄存器用量超出限制时会发生 register spilling，数据被溢出到 local memory（实际位于 HBM），性能急剧下降
+每个线程使用自己的寄存器，整个 SM 的寄存器总量有限。例如，一个线程需要更多输出累加器，就可能减少同时驻留的线程数。
 
 #### SRAM - 共享内存 / L1 Cache
 
-- **容量**: A100 每个 SM 约 192KB（可配置 shared memory 与 L1 的比例）
-- **带宽**: 约 19 TB/s（全芯片聚合带宽）
-- **延迟**: 约 5 个时钟周期
-- **特点**: 同一线程块 (thread block) 内的所有线程共享访问。程序员可以显式管理，是 CUDA 优化的核心资源。Flash Attention 的 tiling 策略正是围绕 SRAM 的大小来设计分块尺寸
+共享内存能显式存放 K 和 V 的局部块。A100 的 L1 与共享内存合用的容量，不能全部计作可分给块的共享内存。[Ampere 调优指南](https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html) 给出 A100 每个 SM 可用共享内存上限 164 KB。
 
 #### L2 Cache
 
-- **容量**: A100 约 40MB，H100 约 50MB
-- **带宽**: 约 5 TB/s
-- **延迟**: 约 50 个时钟周期
-- **特点**: 全芯片共享，由硬件自动管理。对程序员透明，但可以通过访存模式间接影响其命中率
+多个 SM 再次请求相同数据时，L2 命中可以减少真实 HBM 访问。下面先统计程序需要读写哪些数组，硬件计数器可能给出不同的字节数。
 
 #### HBM - 高带宽内存
 
-- **容量**: A100 约 80GB（HBM2e），H100 约 80GB（HBM3）
-- **带宽**: A100 约 2.0 TB/s，H100 约 3.35 TB/s
-- **延迟**: 200+ 个时钟周期
-- **特点**: GPU 的主存，容量最大但相对最慢。所有模型参数、输入数据、中间结果默认存储在 HBM 中
+本例以整卡 HBM 为全局数据来源。只按容量能否装下整个工作集，并不能说明计算单元要等多久。
 
 ### 1.2 分块工作集
 
@@ -75,29 +51,13 @@ $$
 \text{Arithmetic Intensity} = \frac{\text{FLOPs (浮点运算数)}}{\text{Bytes Transferred (内存传输字节数)}}
 $$
 
-单位为 FLOPs/Byte。这个比值决定了操作的性能瓶颈在哪里。
+单位为 FLOP/B。结合硬件峰值，这一比值可以估算计算和传输各自给出的吞吐上界。
 
 ### 2.2 Roofline 模型
 
 Roofline 模型是分析 GPU 程序性能上界的经典方法。其核心思想是：每个操作的实际吞吐量受限于两个上界中较低的那个。
 
-```mermaid
-graph LR
-    subgraph roofline["Roofline 模型"]
-        direction TB
-        A["算术强度<br/>FLOPs / Bytes"] --> B{"与 ops-byte 比值比较"}
-        B -->|"强度 < ops:byte ratio"| C["内存受限 Memory-bound<br/>性能受限于内存带宽<br/>吞吐上界 = 强度 x 带宽"]
-        B -->|"强度 > ops:byte ratio"| D["计算受限 Compute-bound<br/>性能受限于计算单元<br/>吞吐上界 = 峰值算力"]
-        E["A100 GPU 参数"] --> F["FP16 算力 - 312 TFLOPS"]
-        E --> G["HBM 带宽 - 2.0 TB/s"]
-        F --> H["ops:byte ratio = 312T / 2T = 156"]
-        G --> H
-    end
-
-    style C fill:#e57373,stroke:#c62828,color:#fff
-    style D fill:#81c784,stroke:#2e7d32,color:#fff
-    style H fill:#64b5f6,stroke:#1565c0,color:#fff
-```
+{{< mechanism "fa-roofline" >}}
 
 以下 Roofline 估算采用 A100 80 GB SXM 的近似带宽和 FP16 稠密 Tensor Core 峰值。[A100 规格](https://www.nvidia.com/en-us/data-center/a100/)
 
@@ -111,37 +71,15 @@ graph LR
 
 ### 2.3 标准 Attention 各操作的算术强度分析
 
-设序列长度为 $N$，注意力头维度为 $d$（通常 $d = 64$ 或 $128$）。
+为避免把元素数误当成字节数，下面将每个 FP16 元素都按 2 字节计算。每个乘加记两次浮点操作。
 
-#### 操作 1 - $S = QK^T$ (矩阵乘法)
+| 计算 | 主要浮点运算数 | 对应输入输出的逻辑字节数 |
+| --- | --- | --- |
+| QKᵀ | 2N²d | 4Nd + 2N² |
+| 逐行 softmax | 取最大、指数、求和、除法 | 4N² |
+| PV | 2N²d | 2N² + 4Nd |
 
-- **FLOPs**: $O(N^2 \cdot d)$ — 对于 $N \times d$ 和 $d \times N$ 矩阵相乘
-- **内存访问**: 读取 $Q$（$N \times d$）和 $K$（$N \times d$），写出 $S$（$N \times N$），共 $O(N \cdot d + N^2)$ 元素
-- **算术强度**: $\frac{N^2 \cdot d}{N \cdot d + N^2} \approx d$（当 $N \gg d$ 时）
-
-以 $d = 128$ 为例，算术强度约为 128，**小于** A100 的 ops:byte ratio (156)。即便是矩阵乘法，在 Attention 场景下也接近内存受限！
-
-#### 操作 2 - $P = \text{softmax}(S)$ (逐元素操作)
-
-- **FLOPs**: $O(N^2)$ — 指数运算 + 归一化
-- **内存访问**: 读取 $S$（$N \times N$），写出 $P$（$N \times N$），共 $O(N^2)$ 元素
-- **算术强度**: $\frac{N^2}{N^2} = 1$
-
-算术强度仅为 **1**，远低于 156 的阈值。Softmax 是极度内存受限的操作！
-
-#### 操作 3 - $O = PV$ (矩阵乘法)
-
-- **FLOPs**: $O(N^2 \cdot d)$
-- **内存访问**: 读取 $P$（$N \times N$）和 $V$（$N \times d$），写出 $O$（$N \times d$），共 $O(N^2 + N \cdot d)$ 元素
-- **算术强度**: $\frac{N^2 \cdot d}{N^2 + N \cdot d} \approx d$（当 $N \gg d$ 时）
-
-#### 强度汇总
-
-| 操作 | FLOPs | 内存访问 | 算术强度 | 瓶颈类型 |
-|------|-------|---------|---------|---------|
-| $S = QK^T$ | $O(N^2 d)$ | $O(Nd + N^2)$ | $\approx d$ (~128) | 接近内存受限 |
-| $P = \text{softmax}(S)$ | $O(N^2)$ | $O(N^2)$ | $\approx 1$ | **极度内存受限** |
-| $O = PV$ | $O(N^2 d)$ | $O(N^2 + Nd)$ | $\approx d$ (~128) | 接近内存受限 |
+两次矩阵乘分别约为 120.5 FLOP/B。估算整个三步前向时，若只在分子计两次矩阵乘，而分母包含 softmax 的读写，约为 62 FLOP/B。指数、比较、同步等成本不在此估算内，不能由上界推导实际耗时。
 
 > 关键发现: 在这个逐算子实现中，softmax 要单独读写分数矩阵。两次矩阵乘是否受带宽限制，还取决于实际的头维度、尺寸和设备的算力带宽比。
 
@@ -155,32 +93,14 @@ graph LR
 
 {{< trace >}}
 title: "三次操作怎样读写中间矩阵"
-actors: ["HBM", "QK 乘法", "softmax", "PV 乘法"]
+actors: ["HBM", "QK", "softmax", "PV"]
 steps:
-  - from: 0
-    to: 1
-    label: "读 Q 和 K"
-    detail: "显式实现先计算一张 N×N 的完整分数矩阵 S。"
-  - from: 1
-    to: 0
-    label: "写回 S"
-    detail: "分数需要留给下一次独立调用读取。"
-  - from: 0
-    to: 2
-    label: "读取 S"
-    detail: "softmax 按行求归一化概率。"
-  - from: 2
-    to: 0
-    label: "写回 P"
-    detail: "概率矩阵 P 再占一次全矩阵写入。"
-  - from: 0
-    to: 3
-    label: "读取 P 和 V"
-    detail: "最后一个矩阵乘使用 P 和 V，输出大小为 N×d。"
-  - from: 3
-    to: 0
-    label: "写回 O"
-    detail: "整条路径上 S、P 分别写一次、读一次。"
+  - {from: 0, to: 1, label: "读取 Q、K · 2 MiB", detail: "两个 4096×128 的 FP16 张量。"}
+  - {from: 1, to: 0, label: "写 S · 32 MiB", detail: "分数为 4096×4096。"}
+  - {from: 0, to: 2, label: "读 S · 32 MiB", detail: "下一次调用按行归一化。"}
+  - {from: 2, to: 0, label: "写 P · 32 MiB", detail: "概率矩阵同样大。"}
+  - {from: 0, to: 3, label: "读 P、V · 33 MiB", detail: "32 MiB 的概率与 1 MiB 的 V。"}
+  - {from: 3, to: 0, label: "写 O · 1 MiB", detail: "合计 132 MiB，未扣除缓存命中。"}
 {{< /trace >}}
 
 ### 3.2 详细 IO 统计
@@ -270,25 +190,16 @@ Flash Attention 的核心思想可以用一句话概括：
 
 {{< trace >}}
 title: "固定一个 Q 行块时，谁读写 HBM"
-actors: ["HBM", "共享内存", "计算组", "输出"]
+actors: ["HBM", "共享内存", "计算组"]
 steps:
-  - from: 0
-    to: 1
-    label: "装入 Q 与 KV0"
-    detail: "示意 Q-outer 稠密前向，当前 Q 行块在这一任务中反复使用。"
-  - from: 1
-    to: 2
-    label: "消费第一块"
-    detail: "局部分数与指数权重在片上转换为行统计和输出累加量。"
-  - from: 0
-    to: 1
-    label: "读取 KV1"
-    detail: "下一对 K/V 块占用可用 stage，先前的分数块已经消费。"
-  - from: 2
-    to: 3
-    label: "写回最终行块"
-    detail: "所有可见块处理完，写回归一化后的 O。完整 S、P 不写回 HBM。"
+  - {from: 0, to: 1, label: "装入 Q、KV0", detail: "这里只追一个 Q 行块，假设它看见两块 KV。"}
+  - {from: 1, to: 2, label: "消费 KV0", detail: "得到第一份行最大值、指数和与加权和。"}
+  - {from: 0, to: 1, label: "装入 KV1", detail: "分数块空间可以复用。"}
+  - {from: 1, to: 2, label: "消费 KV1", detail: "对齐旧统计量，加入新贡献。"}
+  - {from: 2, to: 0, label: "归一化，写回 O", detail: "最终写回当前行块，省略局部数据重排。"}
 {{< /trace >}}
+
+图中只计一个 Q 行块。若一共有 T 个这样的行块，每块都遍历完整的 K 和 V，则按本例形状、忽略缓存复用，逻辑传输为 Q 和 O 的 2 MiB 加 T 次 K、V 的 2 MiB。
 
 ### 4.4 论文中的访问次数
 
@@ -302,7 +213,7 @@ Flash Attention 的数学输出与标准 Attention 在实数算术中一致（bi
 
 1. 中间矩阵 $S$ 和 $P$ 从未完整写入 HBM，而是在 SRAM 中即时计算、即时使用
 2. 通过在线 softmax 算法（详见下一篇），每个分块的局部 softmax 统计量可以正确地合并为全局结果
-3. 最终输出 $O$ 与标准算法完全相同
+3. 在实数运算中，两种方法的输出 $O$ 等价。实际浮点结果可能因舍入而略有不同。
 
 ---
 
@@ -317,7 +228,7 @@ Flash Attention 的数学输出与标准 Attention 在实数算术中一致（bi
 | HBM 容量 | 80 GB (HBM2e) | 80 GB (HBM3) | - |
 | HBM 带宽 | 2.0 TB/s | 3.35 TB/s | +67.5% |
 | L2 Cache | 40 MB | 50 MB | +25% |
-| Shared Memory / SM | 192 KB | 228 KB | +18.75% |
+| 共享内存上限 / SM | 164 KB | 228 KB | 约 +39% |
 | Register File / SM | 256 KB | 256 KB | - |
 | SM 数量 | 108 | 132 | +22.2% |
 | FP16 Tensor Core 算力 | 312 TFLOPS | 990 TFLOPS | +217% |
@@ -326,37 +237,11 @@ Flash Attention 的数学输出与标准 Attention 在实数算术中一致（bi
 
 ### 5.2 对 Flash Attention 的影响
 
-**HBM 带宽提升 (2.0 -> 3.35 TB/s)**:
-- 标准 Attention 在 H100 上因为带宽增加而变快，但 IO 瓶颈的本质不变
-- Flash Attention 的 IO 优化在 H100 上依然关键，因为 ops:byte ratio 从 156 增长到 296，意味着更多操作变成了内存受限
-
-**SRAM 增大 (192KB -> 228KB)**:
-- Flash Attention 可以使用更大的分块尺寸 $B_r, B_c$
-- 更大的分块意味着更少的 HBM 访问次数: $T_r \times T_c$ 减小
-- 但分块尺寸增长有限 (约 18.75%)，实际 IO 改进不显著
-
-**TMA (Tensor Memory Accelerator)**:
-- H100 引入的专用硬件单元，用于高效的多维数据搬运
-- 支持异步拷贝，计算与数据搬运可以完全重叠 (overlap)
-- Flash Attention 3 (针对 H100 的版本) 充分利用 TMA 实现了更高效的数据流水线
-- 无需手动计算地址偏移，由硬件处理复杂的地址映射
-
-**算力大幅提升 (312 -> 990 TFLOPS)**:
-- ops:byte ratio 几乎翻倍，意味着更多操作变得内存受限
-- Flash Attention 的 IO 优化在 H100 上的收益反而更大
-- 减少的每一字节 HBM 传输在 H100 上都更加珍贵
+单个 SM 的共享内存上限由 164 KB 增到 228 KB，给更大的 tile 或更多缓冲级留出了空间，但还要检查每个块的用量与寄存器限制。[Hopper 调优指南](https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html) 同时列出了这些约束。TMA 可以在计算当前块时搬入后续数据，实际重叠取决于同步与消费者的工作量。
 
 ### 5.3 Roofline 对比
 
-在 A100 上，$d=128$ 的矩阵乘法算术强度为 128，距离 ops:byte ratio (156) 不远，处于过渡区域。
-
-在 H100 上，同样的操作算术强度仍为 128，但 ops:byte ratio 增至 296，该操作更加深入内存受限区域。这意味着：
-
-$$
-\text{H100 上的 IO 优化收益} > \text{A100 上的 IO 优化收益}
-$$
-
-比较指定 SKU、dtype 与峰值口径时，Roofline 拐点可用于判断值得测量的资源。跨硬件的实际结果还需要相同 shape 的 kernel 计数器和延迟。
+用表里的 80 GB SXM 示例峰值，A100 的拐点约为 156 FLOP/B，H100 约为 296 FLOP/B。本例三步前向的逻辑强度约为 62 FLOP/B，处于两条模型曲线的带宽侧。若换成实际 HBM 流量或不同的内核，计算强度也要重算。比较两代硬件的收益仍需同样输入下的执行记录。
 
 ---
 

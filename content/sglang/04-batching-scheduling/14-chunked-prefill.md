@@ -1,379 +1,59 @@
 ---
 title: "Chunked Prefill"
 weight: 2
+description: "把 160 个提示位置切成 64、64、32，比较交替调度与混合前向，再测实际输出间隔。"
 ---
 
-## 分块改变哪段工作占用当前轮次
+P 带来 160 个新输入位置，D 已在逐步生成。如果整段 P 先占住设备，D 的下一次输出可能要等它处理完。分块预填充给调度器更多次重新决定下一批工作的机会。
 
-一条提示还有 160 个 token 待算，若每轮最多分给它 64 个位置，三块依次是 64、64、32。其他请求也占用预算时，还可以再拆小。比较分块前后，观察长请求的首 token 延迟和已有请求的解码间隔。 [分块与批次参数](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/advanced_features/server_arguments.mdx)
+## 一条提示怎样分三次处理
 
-## 长上下文挑战
-
-### 问题场景
-
-当 Prefill 请求包含大量 tokens 时：
-
-```mermaid
-graph TB
-    subgraph problem["长 Prefill 问题"]
-        LONG["长 Prefill 请求<br/>10K tokens"]
-        DECODE["Decode 请求<br/>等待中..."]
-        GPU["GPU"]
-
-        LONG -->|"独占"| GPU
-        DECODE -.->|"等待"| GPU
-    end
-```
-
-**问题**：
-- 长 Prefill 独占 GPU
-- Decode 请求被饿死
-- TTFT 延迟高
-- ITL 不稳定
-
-### 延迟分析
-
-```
-传统方式:
-- 长 Prefill: 1000ms
-- 等待的 Decode: +1000ms 延迟
-
-用户体验:
-- 正在生成的回答突然卡顿
-- 新请求等待时间长
-```
-
----
-
-## Chunked Prefill 原理
-
-### 一个长提示和一个正在生成的请求
-
-P 有 160 个尚未计算的位置，D 已在逐步生成。图示一种允许 D 在两个分块之间推进的调度顺序。
+假设没有可复用的前缀，每次最多处理 P 的 64 个位置，KV 足够。上方条长代表输入数量，下面记录 D 的推进次数。图中的交替顺序是一种可以安排的情况。
 
 {{< mechanism "sglang-prefill-turns" >}}
 
-若还有 10,240 个提示位置，每块最多 2,048 个位置且设备空间充足，单个请求分五轮可以处理完。插入解码请求时，五个预填充轮次在时间轴上可以相隔更远。
+| P 的第几块 | 处理的位置，从 0 开始 | 累计已算 | 剩余 | 能否采样 P 首个输出 |
+|---|---|---:|---:|---|
+| 1 | 0–63 | 64 | 96 | 否 |
+| 2 | 64–127 | 128 | 32 | 否 |
+| 3 | 128–159 | 160 | 0 | 可以 |
 
-## SGLang 实现
+请求行在分块之间需要保留。调度器通过 `chunked_req` 跟踪未完成的部分，新一轮会继续推进它。查看[请求行检查](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/scheduler.py#L4117-L4127)，新请求已无可用行时，持有原行的分块请求仍可能继续运行。
 
-### 请求分块
+## 交替执行与混合执行
 
-**关键文件**：`python/sglang/srt/managers/scheduler.py`
+{{< stateboard >}}
+title: "相同的 P 和 D 如何组成不同的批"
+rows: ["轮次", "交替执行", "允许混合"]
+steps:
+  - title: "第一轮"
+    detail: "仅 P 的第一块用 64 个输入。若同轮还要处理 D 的一个新位置，设备批合计 65 个位置。"
+    cells: [["1", "2", "3"], ["P64", "·", "·"], ["P64＋D", "·", "·"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "第二轮"
+    detail: "左边在两块之间推进 D，右边让第二块和 D 一起执行。"
+    cells: [["1", "2", "3"], ["P64", "D", "P64"], ["P64＋D", "P64＋D", "·"]]
+    focus: [[1, 1], [2, 1]]
+  - title: "第三轮"
+    detail: "混合路径已完成 P，交替路径还有 32 个位置。轮数不同不能直接推出毫秒数。"
+    cells: [["1", "2", "3"], ["P64", "D", "P64"], ["P64＋D", "P64＋D", "P32＋D"]]
+    focus: [[1, 2], [2, 2]]
+{{< /stateboard >}}
 
-```python
-class PrefillAdder:
-    def add_one_req(self, req: Req) -> AddReqResult:
-        # 检查是否需要分块
-        if req.extend_input_len > self.chunked_prefill_size:
-            # 只处理 chunk_size 个 tokens
-            req.is_chunked = req.extend_input_len - self.chunked_prefill_size
-            req.extend_input_len = self.chunked_prefill_size
+0.5.23 的[分块初始化](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/scheduler.py#L1351-L1378)同时检查分块是否启用和混合开关。[真正合批前](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/scheduler.py#L4375-L4396)还会检查在跑的请求、键值空间、logprobs、输入嵌入和 beam 等限制。打开混合开关并不保证每轮都能混合。
 
-        # 扣减预算
-        self.rem_chunk_tokens -= req.extend_input_len
+## 调整哪一项，测量哪一项
 
-        return AddReqResult.CONTINUE
-
-    def add_chunked_req(self, req: Req) -> Optional[Req]:
-        """处理分块请求的后续部分"""
-        # 计算这一轮可以处理的 tokens
-        num_tokens = min(req.is_chunked, self.rem_chunk_tokens)
-
-        req.extend_input_len = num_tokens
-        req.is_chunked -= num_tokens
-
-        if req.is_chunked > 0:
-            return req  # 还有剩余，下一轮继续
-        else:
-            return None  # 分块完成
-```
-
-### 分块状态管理
-
-```python
-class Req:
-    def __init__(self, ...):
-        # 分块状态
-        self.is_chunked: int = 0        # 剩余待处理的 tokens
-        self.chunk_offset: int = 0       # 当前处理的偏移
-
-    def init_next_round_input(self, tree_cache):
-        """初始化下一轮的输入"""
-        if self.is_chunked > 0:
-            # 分块模式：从上次结束位置继续
-            start = self.chunk_offset
-            end = start + self.extend_input_len
-            self.input_ids = self.origin_input_ids[start:end]
-            self.chunk_offset = end
-        else:
-            # 正常模式
-            self.input_ids = self.origin_input_ids[self.prefix_len:]
-```
-
-### 调度器处理
-
-```python
-def _get_new_batch_prefill_raw(self):
-    adder = PrefillAdder(
-        chunked_prefill_size=self.chunked_prefill_size,
-        # ...
-    )
-
-    # 1. 优先处理正在进行的分块请求
-    if self.chunked_req is not None:
-        self.chunked_req.init_next_round_input()
-        self.chunked_req = adder.add_chunked_req(self.chunked_req)
-
-    # 2. 添加新请求
-    for req in self.waiting_queue:
-        res = adder.add_one_req(req)
-        if res != AddReqResult.CONTINUE:
-            break
-
-    # 3. 记录新的分块请求
-    for req in adder.can_run_list:
-        if req.is_chunked > 0:
-            self.chunked_req = req
-            break
-```
-
----
-
-## 混合模式调度
-
-### Mixed ForwardMode
-
-当批次同时包含 Prefill 和 Decode 请求时：
-
-```mermaid
-graph TB
-    subgraph mixed["混合模式"]
-        P1["Prefill Chunk<br/>1K tokens"]
-        D1["Decode Req 1<br/>1 token"]
-        D2["Decode Req 2<br/>1 token"]
-        D3["Decode Req 3<br/>1 token"]
-
-        BATCH["混合批次"]
-        P1 --> BATCH
-        D1 --> BATCH
-        D2 --> BATCH
-        D3 --> BATCH
-
-        BATCH --> GPU["单次 GPU 前向"]
-    end
-```
-
-### 实现细节
-
-```python
-class ForwardMode(IntEnum):
-    EXTEND = 1    # 纯 Prefill
-    DECODE = 2    # 纯 Decode
-    MIXED = 3     # 混合模式
-
-def get_forward_mode(batch: ScheduleBatch) -> ForwardMode:
-    has_extend = any(req.extend_input_len > 1 for req in batch.reqs)
-    has_decode = any(req.extend_input_len == 1 for req in batch.reqs)
-
-    if has_extend and has_decode:
-        return ForwardMode.MIXED
-    elif has_extend:
-        return ForwardMode.EXTEND
-    else:
-        return ForwardMode.DECODE
-```
-
-### 注意力计算调整
-
-```python
-def mixed_attention_forward(
-    query: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
-    seq_lens: List[int],
-    extend_lens: List[int],
-):
-    """混合模式注意力计算"""
-    # 区分 Prefill 和 Decode tokens
-    prefill_mask = extend_lens > 1
-    decode_mask = extend_lens == 1
-
-    # Prefill tokens: 自注意力
-    # Decode tokens: 与所有历史 KV 做注意力
-
-    # 使用 FlashInfer 等优化后端处理
-    # ...
-```
-
----
-
-## 调度优化
-
-### Token 预算管理
-
-```python
-class PrefillAdder:
-    def __init__(self, ...):
-        # 总 token 预算
-        self.rem_total_tokens = available_tokens
-
-        # Prefill token 预算（限制单批次 Prefill）
-        self.rem_input_tokens = max_prefill_tokens
-
-        # 分块预算（单个分块大小）
-        self.rem_chunk_tokens = chunked_prefill_size
-
-    def budget_state(self) -> AddReqResult:
-        if self.rem_total_tokens <= 0:
-            return AddReqResult.NO_TOKEN
-        if self.rem_input_tokens <= 0:
-            return AddReqResult.NO_TOKEN
-        if self.rem_chunk_tokens <= 0:
-            return AddReqResult.NO_TOKEN
-        return AddReqResult.CONTINUE
-```
-
-### 平衡策略
-
-```mermaid
-graph TB
-    subgraph balance["平衡 Prefill 和 Decode"]
-        PREFILL["Prefill 请求"]
-        DECODE["Decode 请求"]
-
-        CHECK{"Decode 饿死?"}
-        LIMIT["限制 Prefill 预算"]
-        NORMAL["正常调度"]
-
-        CHECK -->|"是"| LIMIT
-        CHECK -->|"否"| NORMAL
-
-        PREFILL --> CHECK
-        DECODE --> CHECK
-    end
-```
-
-```python
-def get_prefill_budget(self) -> int:
-    """动态计算 Prefill 预算"""
-    # 基础预算
-    budget = self.max_prefill_tokens
-
-    # 如果有 Decode 请求等待，减少预算
-    if self.running_batch.batch_size() > 0:
-        decode_wait_time = self._get_decode_wait_time()
-        if decode_wait_time > self.decode_max_wait:
-            budget = min(budget, self.chunked_prefill_size)
-
-    return budget
-```
-
----
-
-## 配置参数
-
-### 服务器参数
-
-```python
-@dataclass
-class ServerArgs:
-    # 分块 Prefill
-    chunked_prefill_size: int = 8192  # 单个分块大小
-    max_prefill_tokens: int = 16384   # 单批次最大 Prefill tokens
-
-    # -1 表示禁用分块
-    # chunked_prefill_size: int = -1
-```
-
-### 启动命令
+在同一台已适配 CUDA 的机器上分别启动以下配置。每次只运行一个服务，模型、负载和其余参数保持相同。示例用 2048 做部署候选，前文 64 是便于演算的数字。
 
 ```bash
-# 启用 Chunked Prefill（默认）
-python -m sglang.launch_server \
-    --model-path meta-llama/Llama-3.1-8B-Instruct \
-    --chunked-prefill-size 8192
-
-# 禁用 Chunked Prefill
-python -m sglang.launch_server \
-    --model-path meta-llama/Llama-3.1-8B-Instruct \
-    --chunked-prefill-size -1
+sglang serve Qwen/Qwen3-0.6B --chunked-prefill-size -1
+sglang serve Qwen/Qwen3-0.6B --chunked-prefill-size 2048
+sglang serve Qwen/Qwen3-0.6B --chunked-prefill-size 2048 --enable-mixed-chunk
 ```
 
----
+长请求必须真的超过候选分块长度，也要能放进上下文。让 D 先稳定输出，再在固定时刻送入 P。记录 P 的首 token 延迟、D 的相邻输出时间戳差及全局输出速率。假设 D 的两次增量在 120 ms、180 ms 到达，这一次间隔就是 60 ms。若事件合并多个 token，还需按服务端输出记录区分事件间隔与逐 token 间隔。
 
-## 性能影响
+先筛掉超过 D 的延迟目标的配置，再在合格项中比较长请求首个输出和吞吐。若所有候选都不满足，保留基线并检查设备和队列。不要只因间隔稳定就无限提高块长。
 
-### 延迟对比
-
-```
-场景: 10K token Prefill + 并发 Decode
-
-无 Chunked Prefill:
-- Prefill TTFT: 500ms
-- Decode ITL: 50ms (正常) -> 500ms (被阻塞)
-
-有 Chunked Prefill (2K chunks):
-- Prefill TTFT: 600ms (略增)
-- Decode ITL: 50ms -> 60ms (轻微增加)
-```
-
-### 吞吐量对比
-
-| 场景 | 无 Chunked | 有 Chunked | 差异 |
-|------|-----------|-----------|------|
-| 短请求为主 | 100% | 98% | -2% |
-| 长请求为主 | 100% | 95% | -5% |
-| 混合负载 | 100% | 110% | +10% |
-
-**结论**：
-- 单纯 Prefill 略有开销
-- 混合负载时吞吐量提升
-- ITL 稳定性大幅改善
-
----
-
-## 实践建议
-
-### 1. 分块大小选择
-
-```python
-# 短上下文服务
-chunked_prefill_size = 4096
-
-# 长上下文服务
-chunked_prefill_size = 8192
-
-# 延迟敏感服务
-chunked_prefill_size = 2048
-```
-
-### 2. 监控指标
-
-```python
-# 监控分块状态
-metrics = {
-    "chunked_reqs_count": len([r for r in reqs if r.is_chunked > 0]),
-    "avg_chunk_rounds": avg_chunk_rounds,
-    "decode_wait_time_p99": decode_wait_p99,
-}
-```
-
-### 3. 调优流程
-
-```mermaid
-graph TB
-    MONITOR["监控 ITL"]
-    CHECK{"ITL 稳定?"}
-    INCREASE["增大分块"]
-    DECREASE["减小分块"]
-    DONE["完成"]
-
-    MONITOR --> CHECK
-    CHECK -->|"不稳定"| DECREASE
-    CHECK -->|"稳定"| INCREASE
-    DECREASE --> MONITOR
-    INCREASE --> MONITOR
-```
-
----
+[参数说明](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/advanced_features/server_arguments.mdx) · [前向模式](/sglang/04-batching-scheduling/16-forward-modes/) · [性能测量](/sglang/08-debugging/28-profiling/)

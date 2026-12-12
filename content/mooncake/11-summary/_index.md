@@ -1,9 +1,9 @@
 ---
-title: "版本演进"
-linkTitle: "总结与展望"
+title: "v0.3.14 的存储与传输取舍"
+linkTitle: "存储与传输取舍"
 weight: 11
 description: >
-  Mooncake 贡献回顾与未来发展方向
+  对照重算、读取和预取三条路径的等待时间
 ---
 
-把新版变更映射回请求链路，分别看谁负责发现前缀、谁决定可用副本、谁执行传输。读[本版取舍](./01-summary-and-future.md)时可对照 [v0.3.14 发布记录](https://github.com/kvcache-ai/Mooncake/releases/tag/v0.3.14)。
+[本版取舍](/mooncake/11-summary/01-summary-and-future/)沿同一份缓存比较重新计算与从存储读回。要查功能首次出现的版本，请以 [v0.3.14 发布说明](https://github.com/kvcache-ai/Mooncake/releases/tag/v0.3.14)和相应历史版本为准。

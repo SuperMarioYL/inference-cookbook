@@ -1,9 +1,10 @@
 ---
 title: "Dispatcher 核心实现"
+description: "用 mm 的重新分发说明运行时键、注册数据、查表及前向结果的回传。"
 weight: 7
 ---
 
-> Dispatcher 是 PyTorch 所有张量操作的中央路由引擎。每一次 `torch.add`、`torch.mm` 等算子调用，
+给 `torch.mm` 两个形状分别为 2×3 和 3×4 的 CPU 张量，其中一个需要梯度。第一次选择的实现可能是 AutogradCPU。为什么调用没有回到自己？求导包装保存需要的信息，再带着更小的候选键集合请求下一层。
 > 都要经过 Dispatcher 的分发链路——从提取 DispatchKey、查找内核函数到最终执行。
 调用同一个 `aten::add`，CPU 张量和 CUDA 张量可以进入不同内核。注册表把算子与各个分发键的实现对应起来。
 
@@ -32,20 +33,7 @@ PyTorch 的 Dispatcher 是一个全局单例对象，承担着**算子注册**�
 
 ## 2. 前置知识
 
-阅读本文前，建议先掌握以下内容：
-
-- **Module 5 - 01 DispatchKey 体系**：理解 DispatchKey 的分层结构（functionality key + backend bit），以及 `DispatchKeySet` 的位表示
-- **Module 0 - 03 执行流程概览**：了解从 Python 调用到 C++ 内核的整体链路
-
-关键概念回顾：
-
-```
-DispatchKeySet 内部位布局 (64-bit):
-  [高位 ← functionality bits → | ← backend bits → 低位]
-
-functionality bits: Dense, Sparse, Autograd, Python, ...
-backend bits:      CPU, CUDA, XLA, MPS, ...
-```
+先看[分发键示例](/pytorch/03-core-modules/06-dispatch-key-system/)。其中 Dense 配合 CPU 后端描述普通稠密计算，求导功能配合同一后端可以选择包装器。
 
 ---
 
@@ -119,47 +107,11 @@ struct OperatorDef final {
 ### 3.3 整体类图
 
 ```mermaid
-classDiagram
-    class Dispatcher {
-        -operators_ : list~OperatorDef~
-        -operatorLookupTable_ : LeftRight~HashMap~
-        -backendFallbackKernels_ : array~AnnotatedKernel~
-        -libraries_ : HashMap~string, string~
-        -guard_ : shared_ptr~Guard~
-        +singleton() Dispatcher&
-        +findSchemaOrThrow() OperatorHandle
-        +findOp() optional~OperatorHandle~
-        +call() Return
-        +redispatch() Return
-        +callBoxed() void
-        +registerDef() RegistrationHandleRAII
-        +registerImpl() RegistrationHandleRAII
-        +registerFallback() RegistrationHandleRAII
-    }
-
-    class OperatorDef {
-        +op : OperatorEntry
-        +def_count : size_t
-        +def_and_impl_count : size_t
-    }
-
-    class OperatorHandle {
-        -operatorDef_ : OperatorDef*
-        -operatorIterator_ : list_iterator
-        +schema() FunctionSchema
-        +operator_name() OperatorName
-        +typed~FuncType~() TypedOperatorHandle
-        +callBoxed() void
-    }
-
-    class TypedOperatorHandle~FuncType~ {
-        +call() Return
-        +redispatch() Return
-    }
-
-    Dispatcher "1" *-- "many" OperatorDef
-    OperatorHandle --> OperatorDef : "points to"
-    TypedOperatorHandle --|> OperatorHandle
+flowchart TD
+    D["Dispatcher · 登记算子"] --> E["算子记录 mm"]
+    H["调用方的 OperatorHandle"] -->|"引用"| E
+    E --> T["按键查询的函数表"]
+    T --> C["选中的 KernelFunction"]
 ```
 
 ---
@@ -265,20 +217,11 @@ class OperatorEntry final {
 这是一个关键的性能优化设计：
 
 ```mermaid
-graph LR
-    subgraph hot["热路径 - 每次调用都访问"]
-        DT["dispatchTable_<br/>array&lt;KernelFunction, N&gt;"]
-    end
-
-    subgraph cold["冷路径 - 仅注册/卸载时访问"]
-        K["kernels_<br/>HashMap&lt;DispatchKey, list&lt;AnnotatedKernel&gt;&gt;"]
-    end
-
-    K -->|"注册/卸载时<br/>重新计算"| DT
-    DT -->|"运行时<br/>直接索引查找"| KF["KernelFunction"]
-
-    style hot fill:#e8f5e9
-    style cold fill:#fff3e0
+flowchart TD
+    A["注册或卸载内核"] --> B["kernels_ · 保存注册信息"]
+    B -->|"更新受影响的项"| D["dispatchTable_"]
+    C["运行 mm 时的有效键"] -->|"索引"| D
+    D --> F["KernelFunction"]
 ```
 
 - `dispatchTable_` 是一个**固定大小的数组**，可以通过索引在 O(1) 时间内查找内核，且对 CPU 缓存友好
@@ -328,28 +271,15 @@ C10_ALWAYS_INLINE_UNLESS_MOBILE Return Dispatcher::call(
 
 ### 6.2 调用序列图
 
-```mermaid
-sequenceDiagram
-    participant User as "用户代码"
-    participant TH as "TypedOperatorHandle"
-    participant D as "Dispatcher::call()"
-    participant DKE as "DispatchKeyExtractor"
-    participant OE as "OperatorEntry::lookup()"
-    participant KF as "KernelFunction::call()"
-    participant Kernel as "实际内核"
-
-    User->>TH: op.call(args...)
-    TH->>D: Dispatcher::singleton().call(op, args...)
-    D->>DKE: getDispatchKeySetUnboxed(args...)
-    Note over DKE: 1. 遍历所有 Tensor 参数<br/>2. OR 合并 key_set()<br/>3. 合并 TLS included<br/>4. 减去 TLS excluded<br/>5. 与 nonFallthroughKeys 掩码
-    DKE-->>D: DispatchKeySet
-    D->>OE: lookup(dispatchKeySet)
-    Note over OE: 1. 计算 dispatch table 索引<br/>2. 返回 dispatchTable_[idx]
-    OE-->>D: KernelFunction&
-    D->>KF: call(op, dispatchKeySet, args...)
-    KF->>Kernel: 调用 unboxed 函数指针
-    Kernel-->>User: 返回结果
-```
+{{< trace >}}
+title: "2×3 和 3×4 的矩阵相乘"
+actors: ["调用方", "算子句柄", "分发器", "内核"]
+steps:
+  - {from: 0, to: 1, label: "mm(a,b)", detail: "两个张量共享中间维度 3。"}
+  - {from: 1, to: 2, label: "传入张量参数", detail: "句柄定位到 mm 的记录。"}
+  - {from: 2, to: 3, label: "按有效键查入口", detail: "可能经过求导包装，后面单独展开。"}
+  - {from: 3, to: 0, label: "交回 2×4 结果", detail: "沿调用链返回。"}
+{{< /trace >}}
 
 ### 6.3 三步分解
 
@@ -441,22 +371,14 @@ inline DispatchKeySet computeDispatchKeySet(
 
 ```mermaid
 flowchart TD
-    A["输入参数 args..."] --> B["multi_dispatch_key_set()"]
-    B --> C["遍历每个参数"]
-    C --> D{"是 Tensor 类型?"}
-    D -->|"是"| E["ks = ks | arg.key_set()"]
-    D -->|"否"| F["跳过"]
-    E --> G["得到原始 DispatchKeySet ks"]
-    F --> G
-    G --> H["computeDispatchKeySet()"]
-    H --> I["读取 TLS"]
-    I --> J["ks = ks | tls.included_"]
-    J --> K["ks = ks - tls.excluded_"]
-    K --> L["ks = ks & nonFallthroughKeys_"]
-    L --> M["最终 DispatchKeySet"]
-
-    style A fill:#e3f2fd
-    style M fill:#e8f5e9
+    A["读下一个参数"] --> T{"张量或张量列表？"}
+    T -->|"张量"| B["合并它的键"]
+    T -->|"列表"| C["逐个合并张量的键"]
+    T -->|"其余"| D["不贡献张量键"]
+    B --> E["全部参数处理完成后合入 TLS"]
+    C --> E
+    D --> E
+    E --> F["应用本算子的过滤掩码"]
 ```
 
 ---
@@ -564,28 +486,16 @@ inline Return Dispatcher::redispatch(
 
 {{< trace >}}
 title: "一次 CPU mm 的重新分发"
-actors: ["调用方", "Dispatcher", "AutogradCPU", "CPU 内核"]
+actors: ["调用方", "分发器", "求导包装", "CPU 内核"]
 steps:
-  - from: 0
-    to: 1
-    label: "提交 a 与 b"
-    detail: "两个 CPU 张量参与矩阵乘，开启梯度记录。"
-  - from: 1
-    to: 2
-    label: "选中求导包装"
-    detail: "调度的有效键集合让该算子的 Autograd 处理器先取得控制。"
-  - from: 2
-    to: 1
-    label: "向低优先级分发"
-    detail: "包装器对已处理的求导层执行 redispatch，避免再次进入自己。"
-  - from: 1
-    to: 3
-    label: "运行矩阵乘"
-    detail: "CPU 实现消费输入，产生矩阵乘的前向结果。"
-  - from: 2
-    to: 0
-    label: "返回带历史的输出"
-    detail: "求导包装把结果与反向节点关联，之后的 backward 可以找到该算子的依赖。"
+  - {from: 0, to: 1, label: "提交 a、b", detail: "普通 CPU 路径，开启梯度且输入需要求导。"}
+  - {from: 1, to: 2, label: "选 AutogradCPU", detail: "准备反向节点需要的状态。"}
+  - {from: 2, to: 1, label: "排除已处理层", detail: "将收窄的键集合传回分发器。"}
+  - {from: 1, to: 3, label: "选择 CPU", detail: "执行矩阵乘。"}
+  - {from: 3, to: 1, label: "返回 2×4 张量", detail: "前向计算已结束。"}
+  - {from: 1, to: 2, label: "结果回到包装层", detail: "将结果与反向历史关联。"}
+  - {from: 2, to: 1, label: "带历史的输出", detail: "分发器取得本次调用结果。"}
+  - {from: 1, to: 0, label: "交回调用者", detail: "调用者从输出的 grad_fn 查到矩阵乘反向节点。"}
 {{< /trace >}}
 
 Autograd 内核的伪代码结构如下：
@@ -614,16 +524,7 @@ at::Tensor autograd_mm(
 
 ### 9.4 Redispatch 链路的一般模式
 
-```mermaid
-flowchart LR
-    A["Dispatcher::call()"] --> B["最高优先级内核<br/>如 Python / Autocast"]
-    B -->|"redispatch"| C["AutogradCPU 内核"]
-    C -->|"redispatch"| D["ADInplaceOrView 内核"]
-    D -->|"redispatch"| E["CPU 内核<br/>（真正计算）"]
-
-    style A fill:#e3f2fd
-    style E fill:#c8e6c9
-```
+包装层是否出现取决于输入与上下文。重复调用一个未收窄键集合的普通入口，可能再次选中同一包装层。
 
 每一层通过 `ks & after_XXX_keyset` 或 `ks.remove(key)` 来移除自己对应的键，确保 `lookup()` 在下一次调用时选中更低优先级的内核。
 

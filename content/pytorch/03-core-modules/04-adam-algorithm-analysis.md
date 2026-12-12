@@ -1,5 +1,6 @@
 ---
 title: "Adam 算法分析"
+description: "以 w=2 的第一步为例，比较 Adam 与 AdamW 的衰减、矩估计和最终权重。"
 weight: 4
 ---
 
@@ -75,21 +76,33 @@ $$\theta_t = \theta_{t-1} - \gamma \cdot \lambda \cdot \theta_{t-1} - \gamma \cd
 
 {{< stateboard >}}
 title: "同一权重，两种衰减位置"
-rows: ["方法", "进矩估计的 g", "衰减后参数"]
+rows: ["方法", "进矩估计的梯度", "当前权重"]
 steps:
-  - title: "两条路径起步"
-    detail: "取 w=2，原始梯度 g=1，权重衰减系数 0.1，学习率 0.01。"
+  - title: "从同一点出发"
+    detail: "初始矩均为零，原始梯度 1，学习率 0.01，衰减系数 0.1。"
     cells: [["Adam", "AdamW"], ["1", "1"], ["2", "2"]]
-    focus: [[0, 0], [0, 1]]
-  - title: "准备矩估计"
-    detail: "耦合式 Adam 把 λw=0.2 加到梯度；AdamW 仍把原始梯度送入矩估计。"
-    cells: [["Adam", "AdamW"], ["1.2", "1"], ["2", "2"]]
-    focus: [[1, 0], [1, 1]]
-  - title: "AdamW 单独衰减"
-    detail: "AdamW 先将参数乘以 1−0.01×0.1，得到 1.998，再应用自适应梯度更新。"
+    focus: [[2, 0], [2, 1]]
+  - title: "分开处理衰减"
+    detail: "Adam 的梯度加入 0.2。AdamW 的参数先乘 0.999。"
     cells: [["Adam", "AdamW"], ["1.2", "1"], ["2", "1.998"]]
-    focus: [[2, 1]]
+    focus: [[1, 0], [2, 1]]
+  - title: "应用自适应更新"
+    detail: "第一步偏差校正后，正梯度除以自身绝对值约等于 1。忽略极小的 ε，两边各减 0.01。"
+    cells: [["Adam", "AdamW"], ["1.2", "1"], ["1.990", "1.988"]]
+    focus: [[2, 0], [2, 1]]
 {{< /stateboard >}}
+
+```python
+import torch
+for cls in (torch.optim.Adam, torch.optim.AdamW):
+    w = torch.tensor(2., requires_grad=True)
+    opt = cls([w], lr=0.01, weight_decay=0.1)
+    w.backward()  # 标量损失就是 w，梯度为 1
+    opt.step()
+    print(cls.__name__, round(w.item(), 3))
+```
+
+两边第一步的自适应更新量接近，内部积累的矩却不相同，后续差异要结合梯度历史来算。
 
 ### 2.3 源码实现
 
@@ -195,8 +208,8 @@ def _init_group(self, group, params_with_grad, grads, exp_avgs,
             state = self.state[p]
             if len(state) == 0:
                 # 首次访问，初始化状态
-                state["step"] = torch.zeros(()) if not (capturable or fused)
-                                else torch.zeros((), device=p.device)
+                state["step"] = (torch.zeros(()) if not (capturable or fused)
+                                 else torch.zeros((), device=p.device))
                 state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
                 state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
                 if group["amsgrad"]:
@@ -261,46 +274,14 @@ def step(self, closure=None):
 
 ### 5.1 算法流程图
 
-```mermaid
-flowchart TB
-    A["adam() 入口函数"] --> B{"检查 fused?"}
-    B -->|"True"| C["调用 fused CUDA kernel"]
-    B -->|"False"| D{"检查 foreach?"}
-    D -->|"True"| E["_multi_tensor_adam()"]
-    D -->|"False/None"| F{"自动检测"}
-    F --> G["_default_to_fused_or_foreach()"]
-    G -->|"foreach=True"| E
-    G -->|"全部 False"| H["_single_tensor_adam()"]
+以支持这些选项的设备和参数为前提。显式关闭与保持未指定有不同含义。默认路径还取决于可用实现，详见 [Adam 接口](https://docs.pytorch.org/docs/2.15/generated/torch.optim.Adam.html)。
 
-    subgraph single["_single_tensor_adam - 逐参数循环"]
-        direction TB
-        H1["for i, param in enumerate(params)"] --> H2["step_t += 1"]
-        H2 --> H3["weight_decay 处理"]
-        H3 --> H4["exp_avg.lerp_(grad, 1-beta1)"]
-        H4 --> H5["exp_avg_sq.mul_(beta2).addcmul_(grad, grad)"]
-        H5 --> H6["bias_correction"]
-        H6 --> H7["param.addcdiv_(exp_avg, denom, value=-step_size)"]
-    end
-
-    subgraph multi["_multi_tensor_adam - foreach 批量操作"]
-        direction TB
-        E1["_group_tensors_by_device_and_dtype()"] --> E2["torch._foreach_add_(steps, 1)"]
-        E2 --> E3["torch._foreach_lerp_(exp_avgs, grads, 1-beta1)"]
-        E3 --> E4["torch._foreach_mul_ / _foreach_addcmul_"]
-        E4 --> E5["torch._foreach_sqrt_ / _foreach_div_"]
-        E5 --> E6["torch._foreach_add_(params, ...)"]
-    end
-
-    subgraph fused_impl["fused - 单 CUDA kernel"]
-        direction TB
-        C1["torch._fused_adam_()"] --> C2["单次 kernel launch"]
-        C2 --> C3["所有参数在一个 kernel 中完成更新"]
-    end
-
-    H --> single
-    E --> multi
-    C --> fused_impl
-```
+| 设置 | 意图 |
+| --- | --- |
+| fused=True | 请求融合实现 |
+| foreach=True | 请求成组张量操作 |
+| 都为 False | 逐参数处理 |
+| 都未指定 | 让当前版本依据设备和参数选择 |
 
 ### 5.2 `_single_tensor_adam` 核心实现
 
@@ -353,7 +334,9 @@ for i, param in enumerate(params):
 
 `foreach` 版本通过 `torch._foreach_*` 操作同时处理所有参数：
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 def _multi_tensor_adam(params, grads, exp_avgs, exp_avg_sqs, ...):
     # 按设备和数据类型分组
     grouped_tensors = Optimizer._group_tensors_by_device_and_dtype(
@@ -387,40 +370,13 @@ def _multi_tensor_adam(params, grads, exp_avgs, exp_avg_sqs, ...):
 
 ### 5.4 三种实现的性能对比
 
-```mermaid
-flowchart LR
-    subgraph single_perf["single_tensor"]
-        direction TB
-        S1["参数 1 - op1"] --> S2["参数 1 - op2"]
-        S2 --> S3["参数 1 - op3"]
-        S3 --> S4["参数 2 - op1"]
-        S4 --> S5["参数 2 - op2"]
-        S5 --> S6["参数 2 - op3"]
-        S6 --> S7["参数 N - op1"]
-        S7 --> S8["..."]
-    end
+| 示意操作 | 逐参数 | foreach | fused |
+| --- | --- | --- | --- |
+| 更新一阶矩 | 逐个参数更新 | 同组一起更新 | 可与后续步骤融合 |
+| 更新二阶矩 | 逐个参数更新 | 同组一起更新 | 可与其他算术共用内核 |
+| 参数写回 | 每个参数独立处理 | 对张量列表操作 | 按支持的分组执行 |
 
-    subgraph foreach_perf["foreach / multi_tensor"]
-        direction TB
-        F1["所有参数 - op1 (1次 kernel)"] --> F2["所有参数 - op2 (1次 kernel)"]
-        F2 --> F3["所有参数 - op3 (1次 kernel)"]
-    end
-
-    subgraph fused_perf["fused"]
-        direction TB
-        U1["所有参数 - 所有 op (1次 kernel)"]
-    end
-
-    single_perf -.->|"N*K 次 kernel launch"| foreach_perf
-    foreach_perf -.->|"K 次 kernel launch"| fused_perf
-    fused_perf -.->|"1 次 kernel launch"| END["最优性能"]
-```
-
-| 实现方式 | Kernel Launch 次数 | 内存开销 | 适用场景 |
-|---------|-------------------|---------|---------|
-| single_tensor | N * K（N 参数，K 操作） | 最小 | CPU / TorchScript / differentiable |
-| foreach | K（K 操作） | 约 sizeof(params) 额外内存 | GPU 默认选择 |
-| fused | 1 | 最小 | 需显式指定 `fused=True` |
+不同设备与 dtype 可能拆成多组。实际启动次数还取决于参数规模、后端和实现。比较时从相同初始权重、状态与梯度出发，先核对更新结果，再用 profiler 统计启动次数和耗时。
 
 ## 6. `capturable` 和 `differentiable` 模式
 
@@ -513,7 +469,7 @@ optimizer.step()  # 追踪此处
 Adam 在 PyTorch 中的实现体现了多层次的工程优化：
 
 1. **算法层面**：标准 Adam + AMSGrad + 解耦权重衰减（AdamW），通过 `decoupled_weight_decay` 标志统一在同一个代码路径中。
-2. **性能层面**：single_tensor / foreach / fused 三种实现覆盖了从调试到极致性能的全部场景。
+2. **执行方式**：逐参数、foreach 和 fused 改变的是工作如何分组。
 3. **硬件适配**：`capturable` 支持 CUDA Graph，`grad_scale/found_inf` 支持 AMP，`_group_tensors_by_device_and_dtype` 处理混合设备场景。
 4. **编译集成**：通过 `_disable_dynamo_if_unsupported` 和 `graph_break()` 与 torch.compile 协调工作。
 5. **数值稳定性**：复数参数通过 `view_as_real` 处理，偏差校正确保训练初期的稳定性。

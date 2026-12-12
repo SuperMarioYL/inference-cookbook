@@ -5,12 +5,10 @@ description: "先从 PyO3 理解调用边界，再以一对 echo 服务与客户
 weight: -1
 ---
 
-先从 PyO3 理解调用边界，再以一对 echo 服务与客户端理解 endpoint 的注册、查找及释放。要加载模型，直接阅读本章最后的单机示例。
+Python 客户端先等服务出现，再发起调用，最后逐项取值。可以单独验证其中任一步。
 
-1. [Rust-Python 互操作](/dynamo/06-python-sdk/01-rust-python-interop/)
-2. [PyO3 绑定实现](/dynamo/06-python-sdk/02-pyo3-bindings/)
-3. [用 Python 注册流式 endpoint](/dynamo/06-python-sdk/03-service-decorators/)
-4. [Python 客户端、端点与服务生命周期](/dynamo/06-python-sdk/04-dynamo-service-class/)
-5. [在本机启动 Dynamo frontend 和 worker](/dynamo/06-python-sdk/05-cli-tools/)
+1. 只调用现成 SDK，先跑[两个终端的回显](/dynamo/06-python-sdk/03-service-decorators/)。
+2. 处理超时时，记录[哪一次等待未返回](/dynamo/06-python-sdk/04-dynamo-service-class/)，再核对[异步绑定签名](/dynamo/06-python-sdk/02-pyo3-bindings/)。
+3. 研究扩展构建或事件循环时，读[跨语言调用](/dynamo/06-python-sdk/01-rust-python-interop/)。要验证 HTTP 到模型，则按[GPU 单机示例](/dynamo/06-python-sdk/05-cli-tools/)启动服务。
 
 [上一章 · 分布式通信与数据传输导读](/dynamo/05-distributed-communication/readme/) · [下一章 · HTTP 接口与流式响应导读](/dynamo/07-http-api-layer/readme/)

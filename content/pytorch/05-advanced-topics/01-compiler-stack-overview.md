@@ -1,5 +1,6 @@
 ---
 title: "编译器栈概览"
+description: "在 CPU 上观察 Dynamo 首次捕获、复用和静态长度失配，区分图数与生成的内核数。"
 weight: 1
 ---
 
@@ -7,7 +8,7 @@ weight: 1
 
 ## 三次调用，何时复用
 
-让 `f(x) = x.sin() + 1` 在静态形状下依次接收长度 4、4、8 的 CPU 张量。第一次捕获图，第二次输入值变了但形状、dtype 等条件一致，第三次尺寸变化触发新的专门化。编译计数应为 1、1、2。
+把 `f(x)=x.sin()+1` 依次用于长度 4、4、8 的 CPU 张量。这里选 `dynamic=False`，自定义后端 observe 收到一张 FX 图就记一次，直接返回原图的 forward。计数 1、1、2 描述捕获次数，不能据此推断生成的内核数。
 
 {{< mechanism "torch-compile" >}}
 
@@ -30,16 +31,17 @@ for length in (4, 4, 8):
 assert len(captures) == 2
 ```
 
-自定义 backend 返回 `graph.forward`，所以计数表示 Dynamo 产生了几张图。要观察 Inductor 生成的代码，去掉 `backend=observe`，并在启动 Python 前设置 `TORCH_LOGS="recompiles,output_code"`。`dynamic=None` 是默认策略；形状变化可能让 Dynamo 生成适用于一组尺寸的符号图，结果与本例显式设置 `dynamic=False` 时不同。
+要观察 Inductor 生成的代码，去掉 `backend=observe`，并在启动 Python 前设置 `TORCH_LOGS="recompiles,output_code"`。`dynamic=None` 是默认策略；形状变化可能让 Dynamo 生成适用于一组尺寸的符号图，结果与本例显式设置 `dynamic=False` 时不同。
 
 ## 图捕获、求导、代码生成
 
 ```mermaid
-flowchart LR
-    F["Python 函数"] --> D["Dynamo / FX 图与 guard"]
-    D --> A["AOTAutograd 图处理"]
-    A --> I["Inductor lowering 与调度"]
-    I --> T["目标设备内核或已有算子库"]
+flowchart TD
+    F["Python 函数"] --> D["Dynamo 捕获 FX 图"]
+    D -->|"本例"| O["observe · 记录图"]
+    O --> R["返回 graph.forward"]
+    D -->|"默认后端示例"| A["AOTAutograd 处理图"]
+    A --> I["Inductor 生成代码或调库"]
 ```
 
 Dynamo 的图捕获与后端代码生成是两个接口。常用的 Inductor 路线通过 AOTAutograd 处理图与需要的梯度，在训练路径构造前向、反向图。Inductor 决定能融合哪些算子，再按设备与操作选择实现。CPU 可用 C++，GPU 可用 Triton，也可调库或选择特定模板；2.15 还在相应 Blackwell 量化 GEMM 路径中使用 NVGEMM。[Inductor 源码](https://github.com/pytorch/pytorch/tree/v2.15.0/torch/_inductor) · [2.15 发布说明](https://pytorch.org/blog/pytorch-2-15-release-blog/)

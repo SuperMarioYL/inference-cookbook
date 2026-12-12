@@ -1,53 +1,28 @@
 ---
 title: "Backward 代码路径调试"
+description: "跟踪平方与线性分支的梯度，按依赖计数、合并和入队位置设置反向断点。"
 weight: 1
 ---
 
 ## 概述
 
-执行 `loss.backward()` 后，可以在同一次调用中看到两件事：反向算子的依赖什么时候满足，叶子参数的梯度什么时候写入 `.grad`。
+在[引擎执行机制](/pytorch/02-fundamentals/06-engine-execution/) 的 CPU 例子里，u=2x、y=u²+3u，x=1 时，两条分支分别贡献 4 和 3。要找出共享节点何时执行，可以跟踪三个量。`dependencies_` 表示还有多少份梯度没到，输入缓冲保存已经到达的数值，队列记录可以执行的节点。
 
 ---
 
 ## 1. 全局调用链概览
 
 ```mermaid
-sequenceDiagram
-    participant User as Python 用户代码
-    participant Tensor as Tensor.backward()
-    participant PyAG as torch.autograd.backward()
-    participant CppAG as torch::autograd::backward()
-    participant Engine as Engine::execute()
-    participant GTask as GraphTask
-    participant TMain as thread_main()
-    participant EvalFn as evaluate_function()
-    participant AccGrad as AccumulateGrad
-
-    User->>Tensor: loss.backward()
-    Tensor->>PyAG: torch.autograd.backward(self, ...)
-    PyAG->>PyAG: _make_grads() 构造初始梯度
-    PyAG->>CppAG: _engine_run_backward()
-    CppAG->>CppAG: run_backward() 构建 root edges
-    CppAG->>Engine: Engine::get_default_engine().execute()
-    Engine->>Engine: compute_dependencies() BFS 遍历
-    Engine->>GTask: 创建 GraphTask
-    Engine->>Engine: execute_with_graph_task()
-    Engine->>TMain: thread_main(graph_task)
-
-    loop 工作循环
-        TMain->>TMain: local_ready_queue->pop()
-        TMain->>EvalFn: evaluate_function(func, inputs)
-        EvalFn->>EvalFn: call_function() 执行节点
-        EvalFn->>EvalFn: 分发输出到下游节点
-        EvalFn->>TMain: 就绪节点推入 ReadyQueue
-    end
-
-    TMain->>AccGrad: 叶子节点累积梯度
-    AccGrad->>AccGrad: tensor.grad += gradient
-    TMain->>GTask: outstanding_tasks_ == 0
-    GTask->>Engine: mark_as_completed_and_run_post_processing()
-    Engine->>User: 梯度写入 tensor.grad
+flowchart TD
+    A["Tensor.backward"] --> B["torch.autograd.backward"]
+    B --> C["原生引擎入口"]
+    C --> D["Engine::execute"]
+    D --> E["准备依赖与初始任务"]
+    E --> F["线程处理 NodeTask"]
+    F --> G["AccumulateGrad 写入叶张量"]
 ```
+
+在 [engine.cpp](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/csrc/autograd/engine.cpp) 查 `execute`、`compute_dependencies` 和 `evaluate_function`。下图跟踪的是同一次反向任务。
 
 ---
 
@@ -226,24 +201,13 @@ auto Engine::compute_dependencies(
 
 {{< trace >}}
 title: "共享节点怎样等齐两个梯度"
-actors: ["输出节点", "分支 A", "分支 B", "共享节点"]
+actors: ["输出", "平方项", "线性项", "共享节点"]
 steps:
-  - from: 0
-    to: 1
-    label: "下传梯度"
-    detail: "假设输出是两个分支之和，两端都接收到种子梯度 1。"
-  - from: 0
-    to: 2
-    label: "进入另一分支"
-    detail: "两个分支引用同一中间张量，各自产生一个贡献。"
-  - from: 1
-    to: 3
-    label: "写入第一份贡献"
-    detail: "依赖计数从 2 变为 1，尚不能调度共享节点。"
-  - from: 2
-    to: 3
-    label: "合并第二份贡献"
-    detail: "计数降到 0，共享节点进入 ready 队列，使用合并后的梯度继续反传。"
+  - {from: 0, to: 1, label: "种子 1", detail: "加法向两条输入边分别回传 1。"}
+  - {from: 0, to: 2, label: "种子 1", detail: "两份贡献可以先后以不同次序到达。"}
+  - {from: 1, to: 3, label: "加 4，余 1 项", detail: "本次示意平方项先到，du 当前为 4。"}
+  - {from: 2, to: 3, label: "再加 3，余 0 项", detail: "输入缓冲已得到 7，允许把共享节点加入就绪队列。"}
+  - {from: 3, to: 3, label: "dx = 2 × 7", detail: "执行共享节点，得到 14。"}
 {{< /trace >}}
 
 `dependencies_` 映射记录了每个节点需要接收多少个上游梯度才能开始执行。当一个节点的依赖计数递减到 0 时，它就被推入就绪队列。
@@ -450,35 +414,14 @@ void Engine::evaluate_function(
 
 ```mermaid
 flowchart TD
-    subgraph exec["evaluate_function 执行流程"]
-        POP["从 ReadyQueue\n弹出 NodeTask"] --> SYNC["同步 CUDA Stream Events"]
-        SYNC --> CALL["call_function()\n执行节点的 backward"]
-        CALL --> RELEASE["释放保存的中间变量\n(keep_graph=false 时)"]
-        RELEASE --> NAN["异常检测模式下\n检查输出是否含 NaN"]
-        NAN --> SCATTER["遍历 next_edges\n分发输出梯度"]
-    end
-
-    subgraph dispatch["梯度分发逻辑"]
-        SCATTER --> DEP_DEC["递减目标节点的\ndependencies 计数"]
-        DEP_DEC --> CHECK{"deps == 0?"}
-        CHECK -->|"是"| READY["节点就绪"]
-        CHECK -->|"否"| NOT_READY["节点未就绪"]
-
-        READY --> HAS_BUF{"already in\nnot_ready_?"}
-        NOT_READY --> HAS_BUF2{"already in\nnot_ready_?"}
-
-        HAS_BUF -->|"否"| NEW_BUF["创建 InputBuffer\n添加梯度\n推入 ReadyQueue"]
-        HAS_BUF -->|"是"| ACC_BUF["追加到 InputBuffer\n推入 ReadyQueue\n从 not_ready_ 移除"]
-
-        HAS_BUF2 -->|"否"| NEW_WAIT["创建 InputBuffer\n添加梯度\n存入 not_ready_"]
-        HAS_BUF2 -->|"是"| ACC_WAIT["追加到 InputBuffer\n继续等待"]
-    end
-
-    style READY fill:#c8e6c9,stroke:#43a047
-    style NOT_READY fill:#fff3e0,stroke:#ff9800
-    style NEW_BUF fill:#c8e6c9,stroke:#43a047
-    style ACC_BUF fill:#c8e6c9,stroke:#43a047
+    A["执行本节点"] --> B["得到给下游的贡献"]
+    B --> C["更新输入缓冲和依赖计数"]
+    C --> D{"所有贡献到齐？"}
+    D -->|"否"| E["保留缓冲，等待另一条边"]
+    D -->|"是"| F["将下游任务加入就绪队列"]
 ```
+
+图示省略跨设备流同步。检查当前例子时，将断点限定到同一共享节点，才能得到 2、1、0 这组计数。
 
 ### 8.1 call_function() 内部
 

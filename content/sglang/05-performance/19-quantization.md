@@ -1,345 +1,78 @@
 ---
 title: "量化"
 weight: 3
+description: "用两个输入通道比较缩放和舍入的误差，再分开核算权重、激活和 KV 的成本。"
 ---
 
-## 先辨别权重、激活与 KV 的格式
+一个模型标为“4 位”时，先看被压缩的是哪些张量。保存的权重、每次前向产生的激活值和跨轮保留的 KV 可以采用不同格式。同样大小的模型文件，也可能由不同设备内核执行。
 
-量化模型文件描述权重与 scale 的编码，模型执行后端决定支持的 kernel，KV 精度则另外配置。复现实验时同时记录三者，避免把权重压缩率直接换算成请求吞吐或质量变化。 [0.5.23 支持格式](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/advanced_features/quantization.mdx)
+## 用两维点积理解通道缩放
 
-## 量化原理
-
-### 为什么需要量化
-
-```mermaid
-graph TB
-    subgraph problem["内存瓶颈"]
-        MODEL["70B 模型"]
-        FP16["FP16: 140GB"]
-        GPU["GPU: 80GB"]
-
-        MODEL --> FP16
-        FP16 -.->|"无法装载"| GPU
-    end
-```
-
-**动机**：
-- 减少内存占用
-- 提高推理速度
-- 降低部署成本
-
-### 量化方式
-
-```mermaid
-graph LR
-    subgraph quant["量化类型"]
-        W["权重量化"]
-        A["激活量化"]
-        KV["KV Cache 量化"]
-    end
-```
-
-| 类型 | 说明 | 影响 |
-|------|------|------|
-| 权重量化 | 量化模型参数 | 减少存储 |
-| 激活量化 | 量化中间结果 | 减少计算 |
-| KV Cache 量化 | 量化 KV 缓存 | 减少内存 |
-
----
-
-## 支持的量化格式
-
-### FP8
-
-8 位浮点数，精度损失小：
-
-```
-FP8 E4M3: 1 符号 + 4 指数 + 3 尾数
-FP8 E5M2: 1 符号 + 5 指数 + 2 尾数
-
-内存节省: 50% (vs FP16)
-精度损失: ~1%
-```
-
-### INT8
-
-8 位整数，需要缩放因子：
-
-```
-量化: x_int8 = round(x / scale)
-反量化: x = x_int8 * scale
-
-内存节省: 50%
-精度损失: 1-3%
-```
-
-### INT4/FP4
-
-4 位量化，最大压缩：
-
-```
-内存节省: 75%
-精度损失: 2-5%
-需要特殊内核支持
-```
-
-### AWQ (Activation-aware Weight Quantization)
+取输入 `x=[4,1]` 和权重 `w=[0.6,1]`，点积是 3.4。第一维输入较大，权重误差会被放大四倍。把第一维输入除以 2、对应权重乘以 2，浮点点积保持不变。现在比较两条路径的低位误差。
 
 {{< stateboard >}}
-title: 通道缩放怎样保留点积
-rows: ["输入 x", "权重 w", "乘积"]
+title: "通道缩放怎样改变舍入误差"
+rows: ["项目", "原始路径", "先做缩放"]
 steps:
-  - title: "原始点积"
-    detail: "两维输入 x=[4,1]、权重 w=[0.5,1]，点积是 2+1=3。"
-    cells: [["4", "1"], ["0.5", "1"], ["2", "1"]]
-    focus: [[2, 0], [2, 1]]
-  - title: "按通道缩放"
-    detail: "令首通道的缩放系数为 2，把它的权重乘 2、输入除 2。"
-    cells: [["2", "1"], ["1", "1"], ["2", "1"]]
-    focus: [[0, 0], [1, 0]]
-  - title: "再量化权重"
-    detail: "浮点点积仍为 3。AWQ 用校准激活选择通道缩放，再用实际低比特权重评估量化误差。"
-    cells: [["2", "1"], ["量化", "量化"], ["待评估", "待评估"]]
-    focus: [[1, 0], [1, 1]]
+  - title: "等价改写"
+    detail: "左侧第一项为 4×0.6，右侧为 2×1.2。第二项都为 1。"
+    cells: [["第一项", "第二项", "点积"], ["4×0.6", "1", "3.4"], ["2×1.2", "1", "3.4"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "量化再还原"
+    detail: "为隔离舍入效果，固定步长 0.25 和整数范围 −7 到 7。第一项的权重分别恢复为 0.5 和 1.25。"
+    cells: [["第一项", "第二项", "点积"], ["4×0.5", "1", "3"], ["2×1.25", "1", "3.5"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "计算绝对误差"
+    detail: "与原始点积 3.4 相比，本例从 0.4 缩小到 0.1。实际选择系数需用校准数据，其他输入可能得到不同结果。"
+    cells: [["点积", "目标", "误差"], ["3", "3.4", "0.4"], ["3.5", "3.4", "0.1"]]
+    focus: [[1, 2], [2, 2]]
 {{< /stateboard >}}
 
-特点：
-- 基于激活分布优化
-- 保护重要权重
-- INT4 精度接近 FP16
-
-### GPTQ
-
-训练后量化方法：
-
 ```python
-# GPTQ 量化过程
-1. 逐层处理
-2. 使用校准数据
-3. 最小化量化误差
-4. 生成量化模型
+from math import isclose
+
+def restore(value):
+    code = min(7, max(-7, round(value / 0.25)))
+    return code * 0.25
+
+def projection(scale):
+    return (4 / scale) * restore(0.6 * scale) + restore(1.0)
+
+assert isclose(projection(1), 3.0)
+assert isclose(projection(2), 3.5)
 ```
 
----
+这只演示 AWQ 一类方法利用激活大小调整通道的直觉。真实量化器会选择分组和缩放，不能由一条数据推断整体精度。GPTQ 还会利用校准输入的统计信息，在量化一部分权重后补偿其余权重产生的输出误差。
 
-## SGLang 配置
+## 八位格式怎样分配位数
 
-### 启动参数
+| 格式 | 第 7 位 | 高位部分 | 低位部分 |
+|---|---|---|---|
+| E4M3 | 符号 | 第 6–3 位是 4 位指数 | 第 2–0 位是 3 位尾数 |
+| E5M2 | 符号 | 第 6–2 位是 5 位指数 | 第 1–0 位是 2 位尾数 |
+
+同占 8 位，E5M2 将一位从尾数分给指数，扩大可表达的范围。相对于 FP16，八位表示的元素数据占一半。质量变化要在相同评测集上比较。
+
+## 核算实际容量
+
+| 70B 模型的理想权重载荷 | 每参数位数 | 裸数据约 |
+|---|---:|---:|
+| FP16、BF16 | 16 | 140 GB |
+| 整体按 8 位计 | 8 | 70 GB |
+| 整体按 4 位计 | 4 | 35 GB |
+
+压到 70 GB 并不能直接推出适合 80 GB 单卡。还要检查未量化层、分组比例、零点、加载峰值、图缓冲和 KV 容量。[KV 占用例子](/sglang/03-memory-cache/09-kv-cache-basics/)说明为什么长输入时另一部分成本会快速增长。
+
+## 启动时先核对三项
+
+1. 读取检查点量化描述，区分预量化权重和加载时转换。AWQ、GPTQ 已有各自的打包格式，不能只换一个方法名就互换文件。
+2. 核实硬件与量化后端支持相应的权重和激活组合。在 0.5.23 的[平台与矩阵核对照](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/advanced_features/quantization.mdx)查看格式、设备和所需依赖。
+3. 单独检查 `--kv-cache-dtype`，再对照[启动参数](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/advanced_features/server_arguments.mdx)和实际后端。更改权重类型不会自动保证 KV 也按相同比例压缩。
+
+在支持相应格式且已有本地 AWQ 权重时，可按下面方式指定目录。使用之前把环境变量指向实际检查点。
 
 ```bash
-# FP8 量化
-python -m sglang.launch_server \
-    --model-path meta-llama/Llama-3.1-8B-Instruct \
-    --quantization fp8
-
-# AWQ 量化
-python -m sglang.launch_server \
-    --model-path TheBloke/Llama-2-7B-AWQ \
-    --quantization awq
-
-# GPTQ 量化
-python -m sglang.launch_server \
-    --model-path TheBloke/Llama-2-7B-GPTQ \
-    --quantization gptq
+sglang serve --model-path "${AWQ_MODEL_DIR:?请先设置 AWQ_MODEL_DIR}" --quantization awq
 ```
 
-### KV Cache 量化
-
-```bash
-# FP8 KV Cache
-python -m sglang.launch_server \
-    --model-path meta-llama/Llama-3.1-8B-Instruct \
-    --kv-cache-dtype fp8_e5m2
-
-# 可用 KV Cache 类型
-# fp8_e5m2: FP8 E5M2 格式
-# fp8_e4m3: FP8 E4M3 格式
-```
-
----
-
-## 量化实现
-
-### FP8 量化
-
-```python
-class FP8QuantizedLinear(nn.Module):
-    def __init__(self, weight, scale):
-        self.weight_fp8 = weight.to(torch.float8_e4m3fn)
-        self.scale = scale
-
-    def forward(self, x):
-        # 反量化计算
-        weight = self.weight_fp8.to(x.dtype) * self.scale
-        return F.linear(x, weight)
-```
-
-### AWQ 量化
-
-```python
-class AWQLinear(nn.Module):
-    def __init__(self, qweight, scales, zeros, group_size):
-        self.qweight = qweight      # INT4 打包权重
-        self.scales = scales        # 缩放因子
-        self.zeros = zeros          # 零点
-        self.group_size = group_size
-
-    def forward(self, x):
-        # 使用 AWQ 内核
-        return awq_gemm(x, self.qweight, self.scales, self.zeros)
-```
-
-### KV Cache 量化
-
-```python
-class QuantizedKVCache:
-    def __init__(self, dtype=torch.float8_e5m2):
-        self.dtype = dtype
-        self.k_scale = None
-        self.v_scale = None
-
-    def store(self, k, v, indices):
-        # 量化存储
-        k_scale = k.abs().max() / 127
-        v_scale = v.abs().max() / 127
-
-        self.k_cache[indices] = (k / k_scale).to(self.dtype)
-        self.v_cache[indices] = (v / v_scale).to(self.dtype)
-        self.k_scale = k_scale
-        self.v_scale = v_scale
-
-    def load(self, indices):
-        # 反量化加载
-        k = self.k_cache[indices].to(torch.float16) * self.k_scale
-        v = self.v_cache[indices].to(torch.float16) * self.v_scale
-        return k, v
-```
-
----
-
-## 性能影响
-
-### 权重张量的理论存储量
-
-| 模型 | FP16 | FP8 | INT4 |
-|------|------|-----|------|
-| 7B | 14GB | 7GB | 3.5GB |
-| 13B | 26GB | 13GB | 6.5GB |
-| 70B | 140GB | 70GB | 35GB |
-
-### 在你的模型上验证速度与质量
-
-固定同一输入轨迹与采样参数，从权重加载显存、可分配的 KV 空间和相同并发下的吞吐三个角度比较。低精度能减少要读取的权重字节，但 kernel 是否利用了目标格式、反量化成本，以及模型受计算还是带宽限制，会改变结果。用同一套带正确答案的任务另测质量，分别记录模型检查点、校准方式与量化内核。
-
-## 最佳实践
-
-### 选择量化方法
-
-```mermaid
-graph TB
-    START["选择量化"]
-
-    Q1{"内存限制?"}
-    Q2{"精度要求?"}
-    Q3{"已有量化模型?"}
-
-    FP8["FP8"]
-    AWQ["AWQ INT4"]
-    GPTQ["GPTQ INT4"]
-    FP16["不量化"]
-
-    START --> Q1
-    Q1 -->|"严格"| Q2
-    Q1 -->|"宽松"| FP16
-
-    Q2 -->|"高"| FP8
-    Q2 -->|"中"| Q3
-
-    Q3 -->|"有 AWQ"| AWQ
-    Q3 -->|"有 GPTQ"| GPTQ
-    Q3 -->|"无"| FP8
-```
-
-### 配置建议
-
-| 场景 | 推荐配置 |
-|------|----------|
-| 高精度推理 | FP8 权重 + FP16 KV |
-| 高吞吐服务 | FP8 权重 + FP8 KV |
-| 边缘部署 | AWQ INT4 |
-| 研究实验 | 不量化 |
-
-### 量化模型来源
-
-```bash
-# HuggingFace 预量化模型
-# AWQ 模型
-TheBloke/Llama-2-7B-AWQ
-TheBloke/Llama-2-13B-AWQ
-
-# GPTQ 模型
-TheBloke/Llama-2-7B-GPTQ
-TheBloke/Llama-2-13B-GPTQ
-
-# FP8 量化（运行时）
-# 使用原始模型 + --quantization fp8
-```
-
----
-
-## 高级配置
-
-### 混合精度
-
-```bash
-# 权重 FP8 + KV Cache FP8
-python -m sglang.launch_server \
-    --model-path meta-llama/Llama-3.1-8B-Instruct \
-    --quantization fp8 \
-    --kv-cache-dtype fp8_e5m2
-```
-
-### 量化感知微调
-
-```python
-# 使用量化感知训练的模型
-# 量化精度更高
-```
-
-### 校准数据
-
-```python
-# 某些量化方法需要校准数据
-# AWQ/GPTQ 在量化时使用
-```
-
----
-
-## 常见问题
-
-### 1. 量化模型加载失败
-
-```bash
-# 问题：缺少量化库
-# 解决：安装对应库
-pip install auto-awq
-pip install auto-gptq
-```
-
-### 2. 精度下降严重
-
-```python
-# 问题：某些任务对量化敏感
-# 解决：使用更高精度量化或关键层不量化
-```
-
-### 3. 性能未提升
-
-```python
-# 问题：硬件不支持量化加速
-# 解决：确认 GPU 支持 FP8/INT8 Tensor Core
-# H100/A100 支持 FP8
-# A100 支持 INT8
-```
-
----
+用同一批输入比较浮点和量化模型，保留任务质量、首 token 延迟、稳定输出速度和常驻显存。如果只减小文件却未提速，沿设备轨迹检查解包、缩放及矩阵乘的实际耗时。

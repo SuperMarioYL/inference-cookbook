@@ -25,7 +25,7 @@
 <figure id="fig-{{ $chart.title | anchorize }}" class="mechanism sequence-figure" data-mechanism>
   <div class="figure-heading" id="{{ $id }}-title">{{ $chart.title }}</div>
   <div class="diagram-viewport">
-    <svg role="img" aria-labelledby="{{ $id }}-title" viewBox="0 0 {{ $width }} {{ $height }}" style="min-width: {{ int (mul $width 0.73) }}px; max-width: {{ int (mul $width 1.12) }}px">
+    <svg role="img" aria-labelledby="{{ $id }}-title" viewBox="0 0 {{ $width }} {{ $height }}" style="max-width: {{ int (mul $width 1.12) }}px">
       <defs><marker id="{{ $id }}-tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path fill="currentColor" d="M0 0 L8 4 L0 8Z"/></marker></defs>
       {{ range $i, $actor := $actors -}}
         {{ $x := index $centres $i }}

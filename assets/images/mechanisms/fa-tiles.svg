@@ -83,5 +83,6 @@
     <text x="76" y="204" class="number" text-anchor="middle">ln 4</text>
     <text x="217" y="204" class="number" text-anchor="middle">2</text>
     <text x="356" y="204" class="number" text-anchor="middle">4.75</text>
+    <text x="226" y="235" class="number" text-anchor="middle">O = 4.75 ÷ 2 = 2.375</text>
   </g>
 </svg>

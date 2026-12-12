@@ -1,9 +1,24 @@
 ---
 title: "学习率调度器"
+description: "用四次 SGD 更新和一次中断恢复，核对 StepLR 下降前后实际采用的学习率。"
 weight: 5
 ---
 
-在一次训练 step 里，优化器使用参数组当前的学习率。调度器更新参数组后，下一步才会用到新值。
+调度器调整的是下一次更新将读到的学习率。这里每次参数更新后调用一次 StepLR，因此 step_size=2 表示两次更新。若改为每个 epoch 调一次，计数单位就变成 epoch。
+
+```python
+import torch
+w = torch.nn.Parameter(torch.tensor(1.0))
+opt = torch.optim.SGD([w], lr=0.1)
+schedule = torch.optim.lr_scheduler.StepLR(opt, step_size=2, gamma=0.1)
+for step in range(1, 5):
+    opt.zero_grad()
+    w.backward()
+    used = opt.param_groups[0]["lr"]
+    opt.step()
+    schedule.step()
+    print(step, round(used, 4), round(schedule.get_last_lr()[0], 4))
+```
 
 ## 1. LRScheduler 基类
 
@@ -229,7 +244,9 @@ $$\eta_{t+1} = \eta_{min} + (\eta_t - \eta_{min}) \cdot \frac{1 + \cos\left(\fra
 - 支持 `cos` 和 `linear` 两种退火策略
 - 可选三阶段模式（`three_phase=True`）
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 class OneCycleLR(LRScheduler):
     def __init__(self, optimizer, max_lr, total_steps=None,
                  epochs=None, steps_per_epoch=None, pct_start=0.3,
@@ -363,22 +380,14 @@ scheduler = SequentialLR(optimizer, [warmup, main], milestones=[5])
 
 ## 4. 调度器类型决策流程
 
-```mermaid
-flowchart TD
-    A["选择学习率调度策略"] --> B{"是否需要根据指标动态调整?"}
-    B -->|"Yes"| C["ReduceLROnPlateau"]
-    B -->|"No"| D{"是否需要 Warmup?"}
-    D -->|"Yes"| E{"Warmup + 哪种退火?"}
-    E -->|"余弦退火"| F["SequentialLR(LinearLR + CosineAnnealingLR)"]
-    E -->|"1Cycle 策略"| G["OneCycleLR (内置 Warmup)"]
-    E -->|"阶梯衰减"| H["SequentialLR(LinearLR + StepLR)"]
-    D -->|"No"| I{"衰减模式?"}
-    I -->|"固定间隔衰减"| J["StepLR / MultiStepLR"]
-    I -->|"每 epoch 衰减"| K["ExponentialLR"]
-    I -->|"平滑余弦下降"| L["CosineAnnealingLR"]
-    I -->|"自定义函数"| M["LambdaLR"]
-    I -->|"周期性重启"| N["CosineAnnealingWarmRestarts"]
-```
+| 更新序号 | 本次使用 | 调度后 | 保存后恢复应采用 |
+| --- | --- | --- | --- |
+| 1 | 0.1 | 0.1 | 0.1 |
+| 2 | 0.1 | 0.01 | 0.01 |
+| 3 | 0.01 | 0.01 | 0.01 |
+| 4 | 0.01 | 0.001 | 0.001 |
+
+例如在第 2 步结束后保存，恢复后的第 3 步应使用 0.01。固定间隔下降可用 StepLR，需要验证集指标驱动则选择 ReduceLROnPlateau，预热后切换到余弦策略可组合 LinearLR 与 CosineAnnealingLR。
 
 ## 5. 序列化与恢复
 
@@ -413,7 +422,7 @@ scheduler.load_state_dict(checkpoint["scheduler"])
 optimizer.load_state_dict(checkpoint["optimizer"])
 ```
 
-必须先加载 scheduler 再加载 optimizer，因为 scheduler 初始化会覆写 `param_group["lr"]`，而 `optimizer.load_state_dict()` 会恢复正确的学习率值。
+先构造调度器，再恢复保存的优化器，避免调度器初始化覆盖已恢复的学习率。上面的顺序同时装回两份状态。用下一步真实读取的学习率与连续训练对照。
 
 ## 6. 辅助机制
 
@@ -448,3 +457,5 @@ PyTorch 的学习率调度器系统的设计特点：
 3. **灵活组合**：通过 `SequentialLR` 和 `ChainedScheduler` 可以构建任意复杂的学习率策略。
 4. **安全检查**：自动检测 `optimizer.step()` 和 `scheduler.step()` 的调用顺序。
 5. **特殊调度器**：`ReduceLROnPlateau` 和 `OneCycleLR` 各有独特的 `step()` 签名和行为。
+
+核对 [StepLR](https://docs.pytorch.org/docs/2.15/generated/torch.optim.lr_scheduler.StepLR.html) 的计数和 [优化器的状态恢复](/pytorch/03-core-modules/03-optimizer-base-class/)。

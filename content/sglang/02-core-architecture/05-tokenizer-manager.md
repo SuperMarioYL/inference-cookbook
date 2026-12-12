@@ -1,780 +1,108 @@
 ---
 title: "TokenizerManager"
 weight: 2
+description: "跟着 R7 和 R8 的状态表，观察分词、异步等待、流式返回和取消为何可以各自推进。"
 ---
 
-## 以请求标识关联输入和响应
+两条 HTTP 请求进入同一个批次，R8 先有结果。前端如何保证它不会唤醒 R7 的连接？在 SGLang 0.5.23，TokenizerManager 还持有一张以请求标识 `rid` 为键的表。每条请求有自己的待取输出和等待事件。
 
-两条 HTTP 请求可能出现在同一设备批次，却必须返回各自的流。在 0.5.23 的 TokenizerManager 中，先追踪请求进入、完成分词和投递的分支，再查它按请求标识如何等待输出。下文用简化流程解释这个边界，调试实际对象请以该版本定义为准。 [输入输出入口](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py)
+## 先找到那一行状态
 
-## TokenizerManager 职责
-
-TokenizerManager 是 SGLang 的请求入口，负责：
-
-```mermaid
-graph TB
-    subgraph responsibilities["核心职责"]
-        R1["请求接收与验证"]
-        R2["Tokenization"]
-        R3["请求状态管理"]
-        R4["ZMQ 通信"]
-        R5["流式输出处理"]
-        R6["多模态处理"]
-    end
-
-    subgraph interactions["交互对象"]
-        HTTP["HTTP Server"]
-        SCHED["Scheduler"]
-        DT["Detokenizer"]
-    end
-
-    HTTP --> R1
-    R1 --> R2
-    R2 --> R4
-    R4 --> SCHED
-    DT --> R4
-    R4 --> R5
-    R5 --> HTTP
-```
-
----
-
-## 初始化流程
-
-### 初始化链
-
-**关键文件**：`python/sglang/srt/managers/tokenizer_manager.py`
-
-```mermaid
-graph TB
-    subgraph init["初始化流程"]
-        I1["init_model_config"]
-        I2["init_tokenizer_and_processor"]
-        I3["init_ipc_channels"]
-        I4["init_running_status"]
-        I5["init_request_logging"]
-        I6["init_weight_update"]
-        I7["init_lora"]
-        I8["init_metric_collector"]
-        I9["init_request_dispatcher"]
-
-        I1 --> I2 --> I3 --> I4 --> I5 --> I6 --> I7 --> I8 --> I9
-    end
-```
-
-### 核心属性
-
-```python
-class TokenizerManager:
-    def __init__(self, server_args, port_args, model_overide_args=None):
-        # 请求状态管理
-        self.rid_to_state: Dict[str, ReqState] = {}
-
-        # IPC 通信
-        self.recv_from_detokenizer: zmq.Socket  # PULL
-        self.send_to_scheduler: zmq.Socket      # PUSH
-
-        # Tokenizer
-        self.tokenizer: PreTrainedTokenizer
-        self.processor: Optional[BaseProcessor]  # 多模态处理器
-
-        # 异步事件
-        self.event_loop: asyncio.AbstractEventLoop
-        self.asyncio_tasks: set
-
-        # 状态同步
-        self.model_update_lock: RWLock          # 权重更新锁
-        self.is_pause: bool                      # 暂停标志
-        self.is_pause_cond: asyncio.Condition   # 暂停条件
-```
-
----
-
-## Tokenization 流程
-
-### 输入格式检测
-
-```python
-class InputFormat(Enum):
-    SINGLE_STRING = 1       # "Hello world"
-    BATCH_STRINGS = 2       # ["Hello", "World"]
-    CROSS_ENCODER_PAIRS = 3 # [["query", "doc"]]
-```
-
-### 智能 Tokenizer 选择
-
-```mermaid
-graph TB
-    INPUT["输入"]
-    CHECK{"检查格式"}
-
-    SINGLE["单字符串"]
-    BATCH["字符串列表"]
-    PAIRS["句对"]
-
-    ASYNC["异步 Tokenizer"]
-    SYNC["同步 Tokenizer"]
-    CROSS["交叉编码器"]
-
-    INPUT --> CHECK
-    CHECK -->|"SINGLE_STRING"| SINGLE
-    CHECK -->|"BATCH_STRINGS"| BATCH
-    CHECK -->|"CROSS_ENCODER_PAIRS"| PAIRS
-
-    SINGLE --> ASYNC
-    BATCH --> SYNC
-    PAIRS --> CROSS
-```
-
-### Tokenization 实现
-
-```python
-def _tokenize_texts(self, texts, is_embedding=False):
-    # 检测输入格式
-    input_format = self._detect_input_format(texts)
-
-    if input_format == InputFormat.SINGLE_STRING:
-        # 单个字符串：使用异步 tokenizer（如果可用）
-        if self.async_dynamic_batch_tokenizer:
-            return await self.async_dynamic_batch_tokenizer.encode(texts)
-        else:
-            return self.tokenizer.encode(texts)
-
-    elif input_format == InputFormat.BATCH_STRINGS:
-        # 批量字符串：使用常规 tokenizer
-        return self.tokenizer(texts, return_tensors=None)["input_ids"]
-
-    elif input_format == InputFormat.CROSS_ENCODER_PAIRS:
-        # 句对：返回 token_type_ids
-        return self.tokenizer(
-            texts[0], texts[1],
-            return_token_type_ids=True
-        )
-```
-
-### 完整请求处理
-
-```python
-async def _tokenize_one_request(self, obj: GenerateReqInput):
-    # 1. 获取输入
-    if obj.text is not None:
-        input_ids = self._tokenize_texts(obj.text)
-    elif obj.input_ids is not None:
-        input_ids = obj.input_ids
-    else:
-        raise ValueError("text or input_ids required")
-
-    # 2. 多模态处理
-    if obj.image_data or obj.audio_data or obj.video_data:
-        # 验证多模态限制
-        self._validate_mm_limits(obj)
-
-        # 异步处理多模态数据
-        mm_inputs = await self.mm_processor.process(
-            obj.image_data, obj.audio_data, obj.video_data
-        )
-    else:
-        mm_inputs = None
-
-    # 3. 验证请求
-    self._validate_one_request(obj, input_ids)
-
-    # 4. 创建内部请求对象
-    return TokenizedGenerateReqInput(
-        rid=obj.rid,
-        input_ids=input_ids,
-        sampling_params=obj.sampling_params,
-        mm_inputs=mm_inputs,
-        # ...
-    )
-```
-
----
-
-## ReqState 生命周期
-
-### 数据结构
-
-```python
-@dataclass
-class ReqState:
-    # 基本状态
-    out_list: List[Dict]        # 输出列表
-    finished: bool              # 是否完成
-    event: asyncio.Event        # 异步事件
-    obj: GenerateReqInput       # 原始请求
-
-    # 时间戳
-    created_time: float         # 创建时间
-    finished_time: float = 0.0  # 完成时间
-    first_token_time: float = 0.0  # 首 token 时间 (TTFT)
-    last_time: float = 0.0      # 最后更新时间
-
-    # 性能计数
-    request_sent_to_scheduler_ts: float = 0.0
-    response_sent_to_client_ts: float = 0.0
-
-    # 累积输出
-    text: str = ""              # 输出文本
-    output_ids: List[int] = []  # 输出 token IDs
-    last_output_offset: int = 0 # 流式输出偏移
-
-    # Logprob 数据
-    input_token_logprobs_val: List[float] = field(default_factory=list)
-    output_token_logprobs_val: List[float] = field(default_factory=list)
-```
-
-### 生命周期状态图
+[ReqState 定义](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L268-L287)包括待取输出 `out_list`、完成标记 `finished`、异步事件 `event` 与原始输入。`dispatched` 记录投递进度，`abort_sent` 用来识别已经发出的取消。事件只负责通知，具体结果还得从该请求的数据里取。
 
 {{< stateboard >}}
-title: 两个请求分别等待自己的结果
-rows: ["R7", "R8"]
+title: "两个请求分别等待自己的结果"
+rows: ["请求", "待取结果", "等待者"]
 steps:
-  - title: "同时进入"
-    detail: "两个客户端各有一个独立的请求标识与等待状态。"
-    cells: [["已登记", "等待"], ["已登记", "等待"]]
-    focus: [[0, 0], [1, 0]]
-  - title: "先返回 R8"
-    detail: "收到的一批输出中只有 R8，前端只唤醒 R8 的等待者。"
-    cells: [["已登记", "等待"], ["已登记", "有增量"]]
-    focus: [[1, 1]]
-  - title: "R7 结束"
-    detail: "R7 的终止信息到达，前端完成 R7 的响应；R8 还会接收后续结果。"
-    cells: [["已完成", "终止"], ["已登记", "等待"]]
+  - title: "同时登记"
+    detail: "前端为 R7 与 R8 分别建立状态。两个输出列表起初都为空。"
+    cells: [["R7", "R8"], ["·", "·"], ["等待", "等待"]]
     focus: [[0, 0], [0, 1]]
-  - title: "R8 也结束"
-    detail: "第二个连接读到完成标记，各自的请求状态得以清理。"
-    cells: [["已完成", "终止"], ["已完成", "终止"]]
-    focus: [[1, 0], [1, 1]]
+  - title: "先返回 R8"
+    detail: "收到的结果只包含 R8，接收方按 rid 把增量交给 R8 的等待者。"
+    cells: [["R7", "R8"], ["·", "第一段"], ["等待", "已唤醒"]]
+    focus: [[1, 1], [2, 1]]
+  - title: "消费增量"
+    detail: "R8 取走可用内容后继续等待。R7 没有读到任何一段 R8 的输出。"
+    cells: [["R7", "R8"], ["·", "·"], ["等待", "等待"]]
+    focus: [[1, 1], [2, 1]]
+  - title: "R7 先结束"
+    detail: "R7 的终止结果已交给它自己的输出通道。R8 仍然可以接收下一批。"
+    cells: [["R7", "R8"], ["·", "·"], ["已结束", "等待"]]
+    focus: [[2, 0]]
 {{< /stateboard >}}
 
-### 生命周期代码
-
-**创建阶段**：
+下面用标准库模拟两条通道。它只演示状态隔离和通知，省去服务端的批量合并、流式缓冲及结束处理。
 
 ```python
-def _send_one_request(self, obj, tokenized_obj, created_time=None):
-    # 发送到 Scheduler
-    self.send_to_scheduler.send_pyobj(tokenized_obj)
+import asyncio
+from dataclasses import dataclass, field
 
-    # 创建状态对象
-    state = ReqState(
-        out_list=[],
-        finished=False,
-        event=asyncio.Event(),
-        obj=obj,
-        created_time=created_time or time.time(),
-    )
-    state.request_sent_to_scheduler_ts = time.time()
+@dataclass
+class Inbox:
+    pending: list[str] = field(default_factory=list)
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
 
-    # 注册到状态字典
-    self.rid_to_state[obj.rid] = state
+async def demo():
+    states = {rid: Inbox() for rid in ["R7", "R8"]}
+    receiver = states["R8"]
+    receiver.pending.append("第一段")
+    receiver.ready.set()
+    await receiver.ready.wait()
+    assert not states["R7"].ready.is_set()
+    assert states["R7"].pending == []
+    assert receiver.pending.pop(0) == "第一段"
+    receiver.ready.clear()
+    print("R7 仍在等，R8 已读完这一段")
 
-    return state
+asyncio.run(demo())
 ```
 
-**等待阶段**：
+`default_factory` 为每个对象创建新的列表和事件。若在 notebook 的事件循环中实验，最后一行用 `await demo()`。
 
-```python
-async def _wait_one_response(self, obj, state, request=None):
-    is_stream = getattr(obj, "stream", False)
+## 从输入走到等待者
 
-    while True:
-        try:
-            # 等待事件（带超时）
-            await asyncio.wait_for(
-                state.event.wait(),
-                timeout=_REQUEST_STATE_WAIT_TIMEOUT
-            )
-        except asyncio.TimeoutError:
-            # 检查客户端是否断开
-            if request and await request.is_disconnected():
-                self.abort_request(obj.rid)
-                raise ValueError(f"Request disconnected: {obj.rid}")
-            continue
+启动时，服务准备模型配置、分词器或多模态处理器、与调度器和反分词器之间的通信通道。运行时，前端的接收循环与每条连接的等待逻辑分开。这样一条连接的等待不会让前端停止接收下一条请求。
 
-        # 获取输出
-        out = state.out_list[-1]
-        state.out_list = []
+| 源码位置 | 调试时要看什么 |
+|---|---|
+| [generate_request](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L895-L961) | 输入如何规范化，何时登记请求，是否处于暂停或更新权重的阶段 |
+| [_tokenize_texts](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L1020-L1070) | 输入是一个字符串、一组文本还是成对文本，是否配置了异步分词 |
+| [_send_one_request](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L1769) | 交给调度器的 ID、输入长度和采样参数 |
+| [_wait_one_response](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L1936) | 当前协程持有哪一条 ReqState |
+| [handle_loop](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L2465-L2503) | 收到的批次包含哪些 rid |
+| [分发输出与通知](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L2774-L2787) | 增量何时放入列表，何时通知等待者 |
 
-        if state.finished:
-            # 记录完成时间
-            state.response_sent_to_client_ts = time.time()
-            out["meta_info"]["response_sent_to_client_ts"] = (
-                state.response_sent_to_client_ts
-            )
-            yield out
-            break
+批量分词是合并输入处理。批量响应则决定怎样收取结果。这两个选择可以分开理解。同一组 R7、R8，若调用方要求收齐，先完成的 R8 可以暂存在聚合结果里。流式路径能先交付已经就绪的一项。对照[批请求的等待分支](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L2196-L2237)，注意何时出现 `FIRST_COMPLETED`。
 
-        state.event.clear()
-
-        if is_stream:
-            # 流式：立即返回
-            yield out
-```
-
-**更新阶段**：
-
-```python
-def _handle_batch_output(self, recv_obj: BatchStrOut):
-    for i, rid in enumerate(recv_obj.rids):
-        state = self.rid_to_state.get(rid)
-        if state is None:
-            continue
-
-        # 更新累积文本
-        state.text += recv_obj.output_strs[i]
-
-        # 更新 token IDs
-        state.output_ids.extend(recv_obj.output_ids[i])
-
-        # 构建输出
-        meta_info = {
-            "id": rid,
-            "finish_reason": recv_obj.finished_reasons[i],
-            "prompt_tokens": recv_obj.prompt_tokens[i],
-            "completion_tokens": recv_obj.completion_tokens[i],
-        }
-
-        out_dict = {
-            "text": state.text,
-            "output_ids": state.output_ids.copy(),
-            "meta_info": meta_info,
-        }
-
-        # 设置完成标志
-        state.finished = recv_obj.finished_reasons[i] is not None
-
-        # 添加输出并唤醒等待者
-        state.out_list.append(out_dict)
-        state.event.set()
-
-        # 清理已完成的请求
-        if state.finished:
-            del self.rid_to_state[rid]
-```
-
----
-
-## 异步处理机制
-
-### 事件循环管理
-
-```mermaid
-graph TB
-    subgraph event_loop["事件循环"]
-        CREATE["创建事件循环"]
-        HANDLE["handle_loop 任务"]
-        WATCH["sigterm_watchdog 任务"]
-        SIGNAL["信号处理器"]
-
-        CREATE --> HANDLE
-        CREATE --> WATCH
-        CREATE --> SIGNAL
-    end
-```
-
-```python
-def auto_create_handle_loop(self):
-    if self.event_loop is not None:
-        return
-
-    loop = get_or_create_event_loop()
-
-    # 创建主处理任务
-    self.asyncio_tasks.add(
-        loop.create_task(self.handle_loop())
-    )
-
-    # 创建看门狗任务
-    self.asyncio_tasks.add(
-        loop.create_task(self.sigterm_watchdog())
-    )
-
-    # 注册信号处理器
-    if threading.current_thread() is threading.main_thread():
-        loop.add_signal_handler(signal.SIGTERM, self.sigterm_handler)
-```
-
-### 主处理循环
-
-```python
-async def handle_loop(self):
-    """接收并分发来自 Detokenizer 的结果"""
-    while True:
-        # 禁用看门狗（等待可能较长）
-        with self.soft_watchdog.disable():
-            recv_obj = await self.recv_from_detokenizer.recv_pyobj()
-
-        # 根据类型分发处理
-        self._result_dispatcher(recv_obj)
-
-        # 更新时间戳
-        self.last_receive_tstamp = time.time()
-        self.soft_watchdog.feed()
-```
-
-### 类型分发器
-
-```python
-def init_request_dispatcher(self):
-    self._result_dispatcher = TypeBasedDispatcher([
-        # 输出消息
-        ((BatchStrOut, BatchEmbeddingOut, BatchTokenIDOut),
-         self._handle_batch_output),
-
-        # 控制消息
-        (AbortReq, self._handle_abort_req),
-        (OpenSessionReqOutput, self._handle_open_session_req_output),
-        (UpdateWeightFromDiskReqOutput,
-         self._handle_update_weights_from_disk_req_output),
-
-        # 健康检查
-        (HealthCheckOutput, lambda x: None),
-    ])
-```
-
----
-
-## 批量请求处理
-
-### 批量处理流程
-
-```mermaid
-graph TB
-    BATCH["批量请求"]
-    CHECK{"使用批量 Tokenization?"}
-
-    BATCH_TOK["批量 Tokenize"]
-    SEQ_TOK["逐个 Tokenize"]
-
-    SEND["发送到 Scheduler"]
-    WAIT["等待响应"]
-
-    STREAM{"流式?"}
-    GATHER["asyncio.gather"]
-    FIRST["FIRST_COMPLETED"]
-
-    BATCH --> CHECK
-    CHECK -->|"是"| BATCH_TOK
-    CHECK -->|"否"| SEQ_TOK
-
-    BATCH_TOK --> SEND
-    SEQ_TOK --> SEND
-
-    SEND --> WAIT
-    WAIT --> STREAM
-
-    STREAM -->|"否"| GATHER
-    STREAM -->|"是"| FIRST
-```
-
-### 批量处理实现
-
-```python
-async def _handle_batch_request(self, obj, request, created_time):
-    # 检查是否使用批量 tokenization
-    if self._should_use_batch_tokenization(obj):
-        tokenized_objs = await self._batch_tokenize_and_process(obj)
-        states = self._send_batch_request(obj, tokenized_objs, created_time)
-    else:
-        # 逐个处理
-        states = []
-        for i, single_obj in enumerate(obj):
-            tokenized_obj = await self._tokenize_one_request(single_obj)
-            state = self._send_one_request(single_obj, tokenized_obj, created_time)
-            states.append(state)
-
-    # 创建响应生成器
-    generators = [
-        self._wait_one_response(obj[i], states[i], request)
-        for i in range(len(states))
-    ]
-
-    is_stream = getattr(obj, "stream", False)
-
-    if not is_stream:
-        # 非流式：等待所有完成
-        outputs = await asyncio.gather(
-            *(gen.__anext__() for gen in generators)
-        )
-        yield outputs
-    else:
-        # 流式：尽快返回可用结果
-        task_map = {
-            asyncio.create_task(gen.__anext__()): gen
-            for gen in generators
-        }
-
-        while task_map:
-            done, _ = await asyncio.wait(
-                task_map.keys(),
-                return_when=asyncio.FIRST_COMPLETED
-            )
-
-            for task in done:
-                gen = task_map.pop(task)
-                try:
-                    result = task.result()
-                    yield result
-                    # 继续等待下一个结果
-                    new_task = asyncio.create_task(gen.__anext__())
-                    task_map[new_task] = gen
-                except StopAsyncIteration:
-                    pass
-```
-
----
-
-## 流式输出处理
-
-### 流式输出流程
-
-```mermaid
-sequenceDiagram
-    participant Client
-    participant TM as TokenizerManager
-    participant SCHED as Scheduler
-    participant DT as Detokenizer
-
-    Client->>TM: stream=true
-
-    loop 生成循环
-        SCHED->>DT: BatchTokenIDOut
-        DT->>TM: BatchStrOut
-        TM->>TM: event.set()
-        TM->>TM: yield chunk
-        TM->>Client: SSE data
-    end
-
-    TM->>Client: final response
-    TM->>Client: [DONE]
-```
-
-### 增量输出处理
-
-```python
-def _handle_batch_output(self, recv_obj: BatchStrOut):
-    for i, rid in enumerate(recv_obj.rids):
-        state = self.rid_to_state.get(rid)
-
-        # 累积文本
-        state.text += recv_obj.output_strs[i]
-
-        is_stream = getattr(state.obj, "stream", False)
-
-        if self.server_args.stream_output and is_stream:
-            # 流式模式：只返回新 tokens
-            state.output_ids.extend(recv_obj.output_ids[i])
-            output_token_ids = state.output_ids[state.last_output_offset:]
-            state.last_output_offset = len(state.output_ids)
-        else:
-            # 非流式：返回所有 tokens
-            state.output_ids.extend(recv_obj.output_ids[i])
-            output_token_ids = state.output_ids.copy()
-
-        out_dict = {
-            "text": state.text,
-            "output_ids": output_token_ids,
-            "meta_info": {...},
-        }
-
-        state.out_list.append(out_dict)
-        state.event.set()
-```
-
----
-
-## 暂停与恢复
-
-### 暂停机制
-
-```python
-async def pause_generation(self, obj):
-    async with self.is_pause_cond:
-        self.is_pause = True
-
-        # 发送暂停信号到 Scheduler
-        self.send_to_scheduler.send_pyobj(PauseReq())
-
-async def continue_generation(self, obj):
-    async with self.is_pause_cond:
-        self.is_pause = False
-        self.is_pause_cond.notify_all()
-
-        # 发送继续信号到 Scheduler
-        self.send_to_scheduler.send_pyobj(ContinueReq())
-```
-
-### 请求等待暂停
-
-```python
-async def generate_request(self, obj, request=None):
-    # 等待暂停解除
-    async with self.is_pause_cond:
-        await self.is_pause_cond.wait_for(lambda: not self.is_pause)
-
-    # 继续处理请求
-    # ...
-```
-
----
-
-## 权重更新同步
-
-### 读写锁机制
-
-```mermaid
-graph TB
-    subgraph lock["RWLock 机制"]
-        READER["读者（推理请求）"]
-        WRITER["写者（权重更新）"]
-        LOCK["RWLock"]
-
-        READER -->|"reader_lock"| LOCK
-        WRITER -->|"writer_lock"| LOCK
-    end
-```
-
-```python
-class TokenizerManager:
-    def __init__(self):
-        self.model_update_lock = RWLock()
-
-async def generate_request(self, obj, request=None):
-    # 获取读锁（允许并发推理）
-    async with self.model_update_lock.reader_lock:
-        # 处理请求
-        # ...
-
-async def update_weights(self, obj):
-    # 获取写锁（独占，等待所有推理完成）
-    async with self.model_update_lock.writer_lock:
-        # 更新权重
-        # ...
-```
-
----
-
-## 请求取消
-
-### 取消流程
+## 客户端断开以后
 
 {{< trace >}}
-title: 断开的 R7 怎样退出
+title: "断开的 R7 怎样退出"
 actors: ["客户端", "分词管理器", "调度器"]
 steps:
   - from: 0
     to: 1
     label: "关闭连接"
-    detail: "R7 的响应流中断，前端观察到调用已断开。"
-  - from: 1
-    to: 2
-    label: "发送取消"
-    detail: "分词管理器把 R7 的标识转给调度器。"
-  - from: 2
-    to: 2
-    label: "清理执行状态"
-    detail: "按 R7 当时所在的队列或批次结束后续工作并回收其资源。"
+    detail: "假设 R7 已经投递给调度器，前端检测到连接断开。"
   - from: 1
     to: 1
-    label: "移除等待者"
-    detail: "前端释放与 R7 相关的响应状态，R8 等其他请求继续。"
+    label: "检查请求状态"
+    detail: "确认请求仍在登记表中，检查是否已经发送过取消。"
+  - from: 1
+    to: 2
+    label: "投递 AbortReq"
+    detail: "前端发出带 R7 标识的取消消息。调用返回并不表示远端资源已经释放。"
+  - from: 2
+    to: 2
+    label: "按当前状态处理"
+    detail: "调度端可能仍在排队，也可能已经执行。观察目标请求能否继续进入后续批次。"
+  - from: 2
+    to: 1
+    label: "终止结果"
+    detail: "图示取消先被处理的路径。若正常完成更早到达，前端也可能已经移除 R7。"
 {{< /trace >}}
 
-```python
-def abort_request(self, rid):
-    # 发送取消请求到 Scheduler
-    self.send_to_scheduler.send_pyobj(AbortReq(rid=rid))
+[abort_request](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L2241-L2265)负责投递，不会在方法结尾直接删除所有等待状态。[取消回报处理](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L3578-L3595)也要面对同一请求已正常结束的情况。要核对资源，分别观察前端登记表和调度端的请求行，不能用一个连接的关闭时刻代替两处清理。
 
-    # 清理本地状态
-    if rid in self.rid_to_state:
-        state = self.rid_to_state[rid]
-        state.finished = True
-        state.event.set()
-        del self.rid_to_state[rid]
-```
-
-### 断开检测
-
-```python
-async def _wait_one_response(self, obj, state, request):
-    while True:
-        try:
-            await asyncio.wait_for(state.event.wait(), timeout=TIMEOUT)
-        except asyncio.TimeoutError:
-            # 检查客户端是否断开
-            if request is not None and await request.is_disconnected():
-                self.abort_request(obj.rid)
-                raise ValueError(f"Request disconnected: {obj.rid}")
-            continue
-```
-
----
-
-## 监控与指标
-
-### 指标收集
-
-```python
-class TokenizerMetricsCollector:
-    def collect_metrics(self, state, recv_obj, i):
-        # Time To First Token (TTFT)
-        ttft = state.first_token_time - state.created_time
-
-        # Inter-Token Latency (ITL)
-        itl = (state.last_time - state.first_token_time) / (
-            recv_obj.completion_tokens[i] - 1
-        )
-
-        # End-to-End Latency
-        e2e = state.finished_time - state.created_time
-
-        # Decode Throughput
-        throughput = recv_obj.completion_tokens[i] / e2e
-
-        return {
-            "ttft": ttft,
-            "itl": itl,
-            "e2e_latency": e2e,
-            "throughput": throughput,
-        }
-```
-
-### 看门狗
-
-```python
-# 软看门狗：仅记录警告
-self.soft_watchdog = Watchdog.create(
-    debug_name="TokenizerManager",
-    watchdog_timeout=300,
-    soft=True
-)
-
-async def handle_loop(self):
-    while True:
-        with self.soft_watchdog.disable():
-            # 长时间等待操作
-            recv_obj = await self.recv_from_detokenizer.recv_pyobj()
-
-        # 更新心跳
-        self.soft_watchdog.feed()
-```
-
----
-
-## 核心方法速查
-
-| 方法 | 功能 | 行号 |
-|------|------|------|
-| `generate_request()` | 主入口 | 486 |
-| `_tokenize_texts()` | 智能 Tokenization | 583 |
-| `_tokenize_one_request()` | 单请求处理 | 663 |
-| `_handle_batch_request()` | 批量处理 | 1210 |
-| `_send_one_request()` | 发送到 Scheduler | 1053 |
-| `_wait_one_response()` | 等待响应 | 1096 |
-| `_handle_batch_output()` | 处理输出 | 1478 |
-| `handle_loop()` | 异步主循环 | 1469 |
-| `abort_request()` | 取消请求 | 1311 |
-
----
+若多条连接同时停住，另查暂停和权重更新。普通生成会进入[读锁保护的范围](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L938-L959)，权重更新有自己的[写入条件](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/managers/tokenizer_manager.py#L2299-L2316)。确认实际运行模式后，再判断等待来自前端或[调度准入](/sglang/02-core-architecture/06-scheduler-deep-dive/)。

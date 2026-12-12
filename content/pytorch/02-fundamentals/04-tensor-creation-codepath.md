@@ -1,11 +1,12 @@
 ---
 title: "Tensor 创建代码路径"
+description: "追踪 randn(2,3) 的绑定、设备选择、24 字节空张量与原地随机填充。"
 weight: 4
 ---
 
 > 难度：高级 | 前置知识：熟悉 TensorImpl、Storage、ScalarType/Device/Layout、Dispatcher 基本概念
 
-在默认 CPU、float32 环境里，`torch.randn(3, 4)` 需要 48 字节的元素存储。先跟踪这次分配，再跟踪生成的 12 个随机数写进了哪里。
+在默认 CPU、float32 环境里，`torch.randn(2, 3)` 需要 24 字节的元素存储。先跟踪这次分配，再跟踪生成的 6 个随机数写进了哪里。
 
 ---
 
@@ -17,26 +18,11 @@ weight: 4
 title: "randn(2, 3) 创建哪些数据"
 actors: ["调用者", "工厂算子", "分配器", "随机填充"]
 steps:
-  - from: 0
-    to: 1
-    label: "请求六个值"
-    detail: "示例指定 CPU、float32 和形状 [2,3]。"
-  - from: 1
-    to: 2
-    label: "申请存储"
-    detail: "工厂先创建空张量，逻辑数据区需要 6×4=24 字节；底层分配块可能更大。"
-  - from: 2
-    to: 1
-    label: "绑定存储"
-    detail: "连续布局的 stride 为 [3,1]，同一行内相邻列相差一个元素。"
-  - from: 1
-    to: 3
-    label: "原地填充"
-    detail: "normal_ 将正态分布的样本写入已分配的数据区。"
-  - from: 3
-    to: 0
-    label: "返回张量"
-    detail: "调用者现在可以通过 shape、stride 与 dtype 解释六个数。"
+  - {from: 0, to: 1, label: "CPU · 2×3", detail: "本例显式选择 float32 与 CPU。"}
+  - {from: 1, to: 2, label: "申请 24 B", detail: "六个元素各 4 字节，底层分配可有额外空间。"}
+  - {from: 2, to: 1, label: "绑定存储", detail: "连续张量的 stride 为 [3,1]。"}
+  - {from: 1, to: 3, label: "normal_ 原地写", detail: "随机样本直接写入上一阶段创建的数据区。"}
+  - {from: 1, to: 0, label: "返回张量", detail: "工厂交回持有该存储的张量。"}
 {{< /trace >}}
 
 ---
@@ -45,14 +31,16 @@ steps:
 
 ### 1.1 函数调度
 
-当用户在 Python 中调用 `torch.randn(3, 4)` 时，实际调用的是通过代码生成绑定到 Python 的 C++ 函数。在 `torch/__init__.py` 中，`randn` 被导入自 `torch._C._VariableFunctions`：
+观察用户可见的结果。`torch.randn` 通过 Python 绑定进入底层算子，实际名称可在本机构建中查看。
 
 ```python
-# torch/__init__.py (简化)
-from torch._C._VariableFunctions import randn
-```
+import torch
 
-`_VariableFunctions` 是在编译时自动生成的 Python C 扩展模块，其中的 `randn` 函数是一个 CPython 函数对象，直接桥接到 C++ 绑定代码。
+x = torch.randn(2, 3, dtype=torch.float32, device="cpu")
+assert x.numel() * x.element_size() == 24
+print(x.shape, x.stride())  # torch.Size([2, 3]) (3, 1)
+print(torch._C._dispatch_dump("aten::randn"))
+```
 
 ### 1.2 C++ 绑定层
 
@@ -109,34 +97,14 @@ Tensor randn(IntArrayRef size,
 对于工厂函数（如 `randn`、`zeros`、`ones` 等），由于没有输入 Tensor 来提供 DispatchKey，系统需要从 `TensorOptions` 推导：
 
 ```mermaid
-graph TD
-    START["at::randn(size, options)"]
-    START --> CHECK_OPT["从 TensorOptions 提取 device"]
-
-    CHECK_OPT --> IS_CPU{"device == CPU?"}
-    CHECK_OPT --> IS_CUDA{"device == CUDA?"}
-    CHECK_OPT --> IS_META{"device == Meta?"}
-    CHECK_OPT --> IS_OTHER{"其他设备?"}
-
-    IS_CPU -->|"Yes"| CPU_KEY["DispatchKey::CPU"]
-    IS_CUDA -->|"Yes"| CUDA_KEY["DispatchKey::CUDA"]
-    IS_META -->|"Yes"| META_KEY["DispatchKey::Meta"]
-    IS_OTHER -->|"Yes"| OTHER_KEY["对应设备的 DispatchKey"]
-
-    CPU_KEY --> AUTOGRAD{"需要梯度?"}
-    CUDA_KEY --> AUTOGRAD
-    META_KEY --> META_KERN["Meta kernel - 仅计算形状"]
-    OTHER_KEY --> AUTOGRAD
-
-    AUTOGRAD -->|"Yes"| AG_KEY["先经过 AutogradCPU/CUDA"]
-    AUTOGRAD -->|"No (默认)"| NATIVE["at::native::randn"]
-    AG_KEY --> NATIVE
-
-    NATIVE --> EMPTY_CALL["at::empty(size, options)"]
-    NATIVE --> NORMAL_CALL["result.normal_(0, 1)"]
+flowchart TD
+    A["randn · CPU 与 float32"] --> B["按工厂选项创建 empty"]
+    B --> E["6 个 float32 · 24 B"]
+    E --> F["在同一张量上执行 normal_"]
+    F --> R["返回 2×3 张量"]
 ```
 
-对于默认的 `torch.randn(3, 4)`，没有指定 `requires_grad=True`，因此不会经过 Autograd 层。最终路由到 CPU 设备的 native kernel。
+这里跟踪普通 CPU 路径的逻辑先后。是否需要梯度和派发时经过哪些包装层是不同问题，实际注册可在 [native_functions.yaml](https://github.com/pytorch/pytorch/blob/v2.15.0/aten/src/ATen/native/native_functions.yaml) 查阅。
 
 ---
 
@@ -221,7 +189,6 @@ static TensorBase _empty_generic(
 }
 ```
 
-
 ### 4.2 字节数计算
 
 对于 contiguous 布局的 Tensor，存储字节数的计算非常直接：
@@ -239,11 +206,11 @@ size_t computeStorageNbytesContiguous(
 }
 ```
 
-对于 `torch.randn(3, 4)`（默认 float32）：
-- `numel = 3 * 4 = 12`
+对于 `torch.randn(2, 3)`（默认 float32）：
+- `numel = 2 * 3 = 6`
 - `itemsize = sizeof(float) = 4`
 - `storage_offset = 0`
-- **总字节数 = 12 * 4 = 48 bytes**
+- **总字节数 = 6 * 4 = 24 bytes**
 
 ### 4.3 StorageImpl 创建与内存分配
 
@@ -278,12 +245,12 @@ StorageImpl(use_byte_size_t, size_t size_bytes, Allocator* allocator, bool resiz
 
 ### 4.5 设置 sizes 和 strides
 
-`generic_set_sizes_contiguous(size)` 设置 size 为 `{3, 4}` 并计算对应的 contiguous stride：
+`generic_set_sizes_contiguous(size)` 设置 size 为 `{2, 3}` 并计算对应的 contiguous stride：
 
 ```
-size    = [3, 4]
-stride  = [4, 1]   // stride[i] = product(size[i+1:])
-numel   = 12
+size    = [2, 3]
+stride  = [3, 1]   // stride[i] = product(size[i+1:])
+numel   = 6
 ```
 
 ---
@@ -323,7 +290,7 @@ numel   = 12
 3. 将 `TensorImpl` 的 intrusive_ptr 存入 Python 对象
 4. 引用计数从 C++ 侧转移到 Python 侧
 
-至此，用户得到了一个 shape 为 `[3, 4]`、dtype 为 `float32`、device 为 CPU、填充了标准正态随机数的 `torch.Tensor` 对象。
+至此，用户得到了一个 shape 为 `[2, 3]`、dtype 为 `float32`、device 为 CPU、填充了标准正态随机数的 `torch.Tensor` 对象。
 
 ---
 
@@ -370,7 +337,7 @@ b c10::TensorImpl::generic_set_sizes_contiguous
 
 运行：
 ```bash
-gdb --args python -c "import torch; x = torch.randn(3, 4); print(x)"
+gdb --args python -c "import torch; x = torch.randn(2, 3); print(x)"
 ```
 
 在断点处打印调用栈。对照所选设备和构建，找到请求内存的分配器与填充随机数的内核。
@@ -383,12 +350,12 @@ gdb --args python -c "import torch; x = torch.randn(3, 4); print(x)"
 
 | 函数 | 本质 | 第一步 | 第二步 |
 |------|------|--------|--------|
-| `torch.randn(3, 4)` | empty + normal_ | `at::empty(size, options)` | `result.normal_(0, 1)` |
-| `torch.zeros(3, 4)` | empty + zero_ | `at::empty(size, options)` | `result.zero_()` |
-| `torch.ones(3, 4)` | empty + fill_ | `at::empty(size, options)` | `result.fill_(1)` |
-| `torch.rand(3, 4)` | empty + uniform_ | `at::empty(size, options)` | `result.uniform_(0, 1)` |
+| `torch.randn(2, 3)` | empty + normal_ | `at::empty(size, options)` | `result.normal_(0, 1)` |
+| `torch.zeros(2, 3)` | empty + zero_ | `at::empty(size, options)` | `result.zero_()` |
+| `torch.ones(2, 3)` | empty + fill_ | `at::empty(size, options)` | `result.fill_(1)` |
+| `torch.rand(2, 3)` | empty + uniform_ | `at::empty(size, options)` | `result.uniform_(0, 1)` |
 | `torch.full(s, v)` | empty + fill_ | `at::empty(size, options)` | `result.fill_(v)` |
-| `torch.empty(3, 4)` | 仅 empty | `at::empty(size, options)` | 无（未初始化内存） |
+| `torch.empty(2, 3)` | 仅 empty | `at::empty(size, options)` | 无（未初始化内存） |
 
 所有这些工厂函数都共享同一个 `empty` 底座，区别仅在于第二步的填充方式。这种设计保持了代码的正交性 -- 内存分配逻辑只需在 `empty` 中维护一份。
 
@@ -398,11 +365,11 @@ gdb --args python -c "import torch; x = torch.randn(3, 4); print(x)"
 
 ### 10.1 内存分配的实际开销
 
-对于小 Tensor（如 `randn(3, 4)` 的 48 bytes），CPU 分配器的 `posix_memalign` 调用耗时约为数百纳秒。而对于大 Tensor（如 `randn(1000, 1000)` 的约 4MB），分配耗时可能达到微秒级。
+分配与随机填充的成本不同。测量时固定设备、形状和精度，分别计时 empty 和已分配张量上的 normal_。
 
 ### 10.2 CUDA 与 CPU 的差异
 
-如果是 `torch.randn(3, 4, device='cuda')`，关键区别在于：
+如果是 `torch.randn(2, 3, device='cuda')`，关键区别在于：
 - 分配器变为 `CUDACachingAllocator`（使用缓存池，避免频繁的 `cudaMalloc`）
 - 正态分布生成使用 GPU 端的 `curand` 库
 - DispatchKey 为 `CUDA` 而非 `CPU`
@@ -415,7 +382,7 @@ gdb --args python -c "import torch; x = torch.randn(3, 4); print(x)"
 
 ## 11. 小结
 
-`torch.randn(3, 4)` 这一行代码，在底层经历了至少 7 个主要步骤：
+`torch.randn(2, 3)` 这一行代码，在底层经历了至少 7 个主要步骤：
 
 1. **Python 层**：解析参数，调用 C++ 绑定函数
 2. **绑定层**：Python 对象转 C++ 类型，构造 TensorOptions
@@ -425,4 +392,4 @@ gdb --args python -c "import torch; x = torch.randn(3, 4); print(x)"
 6. **Normal**：获取 Generator -> 生成标准正态随机数填充
 7. **返回**：C++ Tensor 包装为 Python 对象
 
-这条完整的代码路径涉及了 Python 绑定、代码生成、算子分发、内存分配、设备抽象等 PyTorch 的多个核心子系统。掌握这条链路，将为你阅读和调试其他 PyTorch 算子打下坚实的基础。
+可以用 [Storage 示例](/pytorch/02-fundamentals/02-storage-and-allocator/) 检查视图怎样继续使用已分配的数据区。

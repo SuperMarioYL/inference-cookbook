@@ -1,70 +1,139 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 464 254" role="img" aria-labelledby="ucm-physical-slot-title">
-  <title id="ucm-physical-slot-title">连续的 token 怎样落到分散的设备块</title>
-  <desc>上方按 token 顺序排列，下面展示三个不连续的物理块号。</desc>
-  <text x="15" y="27" text-anchor="start" class="diagram-title">连续的 token 怎样落到分散的设备块</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 408 314" role="img" aria-labelledby="ucm-physical-slot-title">
+  <title id="ucm-physical-slot-title">先查块表，再看块内偏移</title>
+  <desc>上方按逻辑块顺序列出三次映射，下方放大物理块 1。</desc>
+  <text x="14" y="28" class="diagram-title" text-anchor="start">先查块表，再看块内偏移</text>
+  <text x="14" y="62" class="subhead" text-anchor="start">逻辑位置</text>
+  <text x="14" y="155" class="subhead" text-anchor="start">物理块号</text>
   <g data-frame="0">
-    <title>已有两块</title>
-    <desc>每块容纳 16 个 token。逻辑块 0、1 已经分别位于物理块 3、7。</desc>
-    <text x="16" y="60" text-anchor="start" class="subhead">请求的逻辑顺序</text>
-    <text x="16" y="173" text-anchor="start" class="subhead">设备块池</text>
-    <rect x="56" y="72" width="90" height="34" rx="5" class="stored"/>
-    <text x="101.0" y="94.0" text-anchor="middle" class="label">0–15</text>
-    <rect x="187" y="72" width="90" height="34" rx="5" class="stored"/>
-    <text x="232.0" y="94.0" text-anchor="middle" class="label">16–31</text>
-    <rect x="318" y="72" width="90" height="34" rx="5" class="idle"/>
-    <text x="363.0" y="94.0" text-anchor="middle" class="label">待增长</text>
-    <rect x="24" y="184" width="80" height="34" rx="5" class="idle"/>
-    <text x="64.0" y="206.0" text-anchor="middle" class="label">块 1</text>
-    <rect x="180" y="184" width="80" height="34" rx="5" class="stored"/>
-    <text x="220.0" y="206.0" text-anchor="middle" class="label">块 3</text>
-    <rect x="367" y="184" width="80" height="34" rx="5" class="stored"/>
-    <text x="407.0" y="206.0" text-anchor="middle" class="label">块 7</text>
-    <path d="M 101 107 C 101 132 220 141 220 181" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="1.6" opacity="0.68" stroke-dasharray="4 3"/>
-    <path d="M 232 107 C 232 132 407 141 407 181" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="1.6" opacity="0.68" stroke-dasharray="4 3"/>
-    <text x="16" y="241" text-anchor="start" class="note">逻辑块 0、1 分别映射到物理块 3、7。</text>
+    <title>读到位置 31</title>
+    <desc>块长为 16。前两个逻辑块分别映射到物理块 3 和 7。</desc>
+    <rect x="100" y="40" width="88" height="34" rx="4" class="idle"/>
+    <text x="144.0" y="62.0" class="label" text-anchor="middle">0–15</text>
+    <path d="M144 80 V126 m-5 -6 l5 6 l5 -6" class="edge"/>
+    <rect x="100" y="132" width="88" height="34" rx="4" class="stored"/>
+    <text x="144.0" y="154.0" class="label" text-anchor="middle">3</text>
+    <rect x="199" y="40" width="88" height="34" rx="4" class="idle"/>
+    <text x="243.0" y="62.0" class="label" text-anchor="middle">16–31</text>
+    <path d="M243 80 V126 m-5 -6 l5 6 l5 -6" class="edge"/>
+    <rect x="199" y="132" width="88" height="34" rx="4" class="stored"/>
+    <text x="243.0" y="154.0" class="label" text-anchor="middle">7</text>
+    <rect x="298" y="40" width="88" height="34" rx="4" class="idle"/>
+    <text x="342.0" y="62.0" class="label" text-anchor="middle">·</text>
+    <rect x="298" y="132" width="88" height="34" rx="4" class="idle"/>
+    <text x="342.0" y="154.0" class="label" text-anchor="middle">·</text>
+    <text x="14" y="203" class="subhead" text-anchor="start">块表按逻辑顺序存放</text>
+    <rect x="15" y="216" width="378" height="34" rx="4" class="idle"/>
+    <text x="204.0" y="238.0" class="label" text-anchor="middle">[ 3, 7 ]</text>
+    <text x="14" y="297" class="note" text-anchor="start">位置 31 是物理块 7 的最后一格。</text>
   </g>
   <g data-frame="1" display="none">
-    <title>增长到 token 32</title>
-    <desc>新增位置需要逻辑块 2。设备池中的可用块可以位于不同地址。</desc>
-    <text x="16" y="60" text-anchor="start" class="subhead">请求的逻辑顺序</text>
-    <text x="16" y="173" text-anchor="start" class="subhead">设备块池</text>
-    <rect x="56" y="72" width="90" height="34" rx="5" class="stored"/>
-    <text x="101.0" y="94.0" text-anchor="middle" class="label">0–15</text>
-    <rect x="187" y="72" width="90" height="34" rx="5" class="stored"/>
-    <text x="232.0" y="94.0" text-anchor="middle" class="label">16–31</text>
-    <rect x="318" y="72" width="90" height="34" rx="5" class="fresh"/>
-    <text x="363.0" y="94.0" text-anchor="middle" class="label">32–47</text>
-    <rect x="24" y="184" width="80" height="34" rx="5" class="idle"/>
-    <text x="64.0" y="206.0" text-anchor="middle" class="label">块 1</text>
-    <rect x="180" y="184" width="80" height="34" rx="5" class="stored"/>
-    <text x="220.0" y="206.0" text-anchor="middle" class="label">块 3</text>
-    <rect x="367" y="184" width="80" height="34" rx="5" class="stored"/>
-    <text x="407.0" y="206.0" text-anchor="middle" class="label">块 7</text>
-    <path d="M 101 107 C 101 132 220 141 220 181" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="1.6" opacity="0.68" stroke-dasharray="4 3"/>
-    <path d="M 232 107 C 232 132 407 141 407 181" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="1.6" opacity="0.68" stroke-dasharray="4 3"/>
-    <text x="16" y="241" text-anchor="start" class="note">token 32 越过第二块末尾，申请下一个设备块。</text>
+    <title>位置 32 需要新块</title>
+    <desc>接下来需要第三个逻辑块。分配器可以从池里取出任意合适的空闲块。</desc>
+    <rect x="100" y="40" width="88" height="34" rx="4" class="idle"/>
+    <text x="144.0" y="62.0" class="label" text-anchor="middle">0–15</text>
+    <path d="M144 80 V126 m-5 -6 l5 6 l5 -6" class="edge"/>
+    <rect x="100" y="132" width="88" height="34" rx="4" class="stored"/>
+    <text x="144.0" y="154.0" class="label" text-anchor="middle">3</text>
+    <rect x="199" y="40" width="88" height="34" rx="4" class="idle"/>
+    <text x="243.0" y="62.0" class="label" text-anchor="middle">16–31</text>
+    <path d="M243 80 V126 m-5 -6 l5 6 l5 -6" class="edge"/>
+    <rect x="199" y="132" width="88" height="34" rx="4" class="stored"/>
+    <text x="243.0" y="154.0" class="label" text-anchor="middle">7</text>
+    <rect x="298" y="40" width="88" height="34" rx="4" class="fresh"/>
+    <text x="342.0" y="62.0" class="number" text-anchor="middle">32–47</text>
+    <rect x="298" y="132" width="88" height="34" rx="4" class="idle"/>
+    <text x="342.0" y="154.0" class="label" text-anchor="middle">待分配</text>
+    <text x="14" y="203" class="subhead" text-anchor="start">块表按逻辑顺序存放</text>
+    <rect x="15" y="216" width="378" height="34" rx="4" class="idle"/>
+    <text x="204.0" y="238.0" class="label" text-anchor="middle">[ 3, 7, 待分配 ]</text>
+    <text x="14" y="297" class="note" text-anchor="start">物理块不需要连续。</text>
   </g>
   <g data-frame="2" display="none">
-    <title>写入块表</title>
-    <desc>引擎把物理块 1 分给逻辑块 2。模型沿映射找到本次回填或写入的地址。</desc>
-    <text x="16" y="60" text-anchor="start" class="subhead">请求的逻辑顺序</text>
-    <text x="16" y="173" text-anchor="start" class="subhead">设备块池</text>
-    <rect x="56" y="72" width="90" height="34" rx="5" class="stored"/>
-    <text x="101.0" y="94.0" text-anchor="middle" class="label">0–15</text>
-    <rect x="187" y="72" width="90" height="34" rx="5" class="stored"/>
-    <text x="232.0" y="94.0" text-anchor="middle" class="label">16–31</text>
-    <rect x="318" y="72" width="90" height="34" rx="5" class="fresh"/>
-    <text x="363.0" y="94.0" text-anchor="middle" class="label">32–47</text>
-    <rect x="24" y="184" width="80" height="34" rx="5" class="fresh"/>
-    <text x="64.0" y="206.0" text-anchor="middle" class="label">块 1</text>
-    <rect x="180" y="184" width="80" height="34" rx="5" class="stored"/>
-    <text x="220.0" y="206.0" text-anchor="middle" class="label">块 3</text>
-    <rect x="367" y="184" width="80" height="34" rx="5" class="stored"/>
-    <text x="407.0" y="206.0" text-anchor="middle" class="label">块 7</text>
-    <path d="M 101 107 C 101 132 220 141 220 181" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="1.6" opacity="0.68" stroke-dasharray="4 3"/>
-    <path d="M 232 107 C 232 132 407 141 407 181" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="1.6" opacity="0.68" stroke-dasharray="4 3"/>
-    <path d="M 363 107 C 363 132 64 141 64 181" fill="none" stroke="var(--figure-edge,#547078)" stroke-width="3" opacity="1" stroke-dasharray="none"/>
-    <circle cx="64" cy="176" r="5" class="packet" data-dx="299" data-dy="-67"/>
-    <text x="16" y="241" text-anchor="start" class="note">逻辑块 2 映射到物理块 1；token 32 写在块内偏移 0。</text>
+    <title>把 1 写入块表</title>
+    <desc>引擎给逻辑块 2 分到了物理块 1。下标 32 对应该块的首格。</desc>
+    <rect x="100" y="40" width="88" height="34" rx="4" class="idle"/>
+    <text x="144.0" y="62.0" class="label" text-anchor="middle">0–15</text>
+    <path d="M144 80 V126 m-5 -6 l5 6 l5 -6" class="edge"/>
+    <rect x="100" y="132" width="88" height="34" rx="4" class="stored"/>
+    <text x="144.0" y="154.0" class="label" text-anchor="middle">3</text>
+    <rect x="199" y="40" width="88" height="34" rx="4" class="idle"/>
+    <text x="243.0" y="62.0" class="label" text-anchor="middle">16–31</text>
+    <path d="M243 80 V126 m-5 -6 l5 6 l5 -6" class="edge"/>
+    <rect x="199" y="132" width="88" height="34" rx="4" class="stored"/>
+    <text x="243.0" y="154.0" class="label" text-anchor="middle">7</text>
+    <rect x="298" y="40" width="88" height="34" rx="4" class="fresh"/>
+    <text x="342.0" y="62.0" class="number" text-anchor="middle">32–47</text>
+    <path d="M342 80 V126 m-5 -6 l5 6 l5 -6" class="edge"/>
+    <rect x="298" y="132" width="88" height="34" rx="4" class="fresh"/>
+    <text x="342.0" y="154.0" class="number" text-anchor="middle">1</text>
+    <text x="14" y="201" class="subhead" text-anchor="start">放大物理块 1</text>
+    <text x="390" y="201" class="note" text-anchor="end">每格 1 个位置</text>
+    <rect x="13" y="213" width="22" height="31" rx="4" class="fresh"/>
+    <rect x="37" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="61" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="85" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="109" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="133" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="157" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="181" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="205" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="229" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="253" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="277" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="301" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="325" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="349" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="373" y="213" width="22" height="31" rx="4" class="idle"/>
+    <text x="24" y="266" class="note" text-anchor="middle">0</text>
+    <text x="120" y="266" class="note" text-anchor="middle">4</text>
+    <text x="216" y="266" class="note" text-anchor="middle">8</text>
+    <text x="312" y="266" class="note" text-anchor="middle">12</text>
+    <text x="384" y="266" class="note" text-anchor="middle">15</text>
+    <text x="24" y="234" class="number" text-anchor="middle">32</text>
+    <text x="14" y="297" class="note" text-anchor="start">32 ÷ 16 = 2 余 0，块表第 3 项是 1。</text>
+  </g>
+  <g data-frame="3" display="none">
+    <title>再找到位置 44</title>
+    <desc>沿用同一张表。44 的商为 2，余数 12，实际落在块 1 的第 13 格。</desc>
+    <rect x="100" y="40" width="88" height="34" rx="4" class="idle"/>
+    <text x="144.0" y="62.0" class="label" text-anchor="middle">0–15</text>
+    <path d="M144 80 V126 m-5 -6 l5 6 l5 -6" class="edge"/>
+    <rect x="100" y="132" width="88" height="34" rx="4" class="stored"/>
+    <text x="144.0" y="154.0" class="label" text-anchor="middle">3</text>
+    <rect x="199" y="40" width="88" height="34" rx="4" class="idle"/>
+    <text x="243.0" y="62.0" class="label" text-anchor="middle">16–31</text>
+    <path d="M243 80 V126 m-5 -6 l5 6 l5 -6" class="edge"/>
+    <rect x="199" y="132" width="88" height="34" rx="4" class="stored"/>
+    <text x="243.0" y="154.0" class="label" text-anchor="middle">7</text>
+    <rect x="298" y="40" width="88" height="34" rx="4" class="fresh"/>
+    <text x="342.0" y="62.0" class="number" text-anchor="middle">32–47</text>
+    <path d="M342 80 V126 m-5 -6 l5 6 l5 -6" class="edge"/>
+    <rect x="298" y="132" width="88" height="34" rx="4" class="fresh"/>
+    <text x="342.0" y="154.0" class="number" text-anchor="middle">1</text>
+    <text x="14" y="201" class="subhead" text-anchor="start">放大物理块 1</text>
+    <text x="390" y="201" class="note" text-anchor="end">每格 1 个位置</text>
+    <rect x="13" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="37" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="61" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="85" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="109" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="133" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="157" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="181" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="205" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="229" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="253" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="277" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="301" y="213" width="22" height="31" rx="4" class="fresh"/>
+    <rect x="325" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="349" y="213" width="22" height="31" rx="4" class="idle"/>
+    <rect x="373" y="213" width="22" height="31" rx="4" class="idle"/>
+    <text x="24" y="266" class="note" text-anchor="middle">0</text>
+    <text x="120" y="266" class="note" text-anchor="middle">4</text>
+    <text x="216" y="266" class="note" text-anchor="middle">8</text>
+    <text x="312" y="266" class="note" text-anchor="middle">12</text>
+    <text x="384" y="266" class="note" text-anchor="middle">15</text>
+    <text x="312" y="234" class="number" text-anchor="middle">44</text>
+    <text x="14" y="297" class="note" text-anchor="start">44 ÷ 16 = 2 余 12，仍在物理块 1。</text>
   </g>
 </svg>

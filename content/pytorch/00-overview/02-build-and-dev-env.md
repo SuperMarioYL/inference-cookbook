@@ -1,8 +1,10 @@
 ---
 title: "开发环境搭建"
+description: "分开验证现成 wheel 和本地源码构建，用加载路径、版本和 CPU 梯度确认环境。"
 weight: 2
 ---
 
+只运行 Python 例子，完成下一节的 wheel 检查即可。要改 C++ 内核或加入原生断点，可在独立虚拟环境中从固定 tag 构建。两条路线都应从源码目录外检查加载路径。
 ## 安装运行环境
 
 只运行本栏 Python 示例可以使用 wheel。PyTorch 2.15 发布版提供 Python 3.11–3.15 支持；设备、操作系统与 Python ABI 一起决定可用 wheel。下面的例子面向有对应 wheel 的 Apple Silicon，计算显式放在 CPU 上。Linux CUDA 或 ROCm 环境应在官方安装页选择相应索引。[2.15 环境说明](https://pytorch.org/blog/pytorch-2-15-release-blog/) · [安装选择器](https://pytorch.org/get-started/locally/)
@@ -40,11 +42,13 @@ USE_CUDA=0 MAX_JOBS=4 python -m pip install --no-build-isolation -v -e .
 ```
 
 ```mermaid
-flowchart LR
-    P["pip editable 安装"] --> S["pyproject.toml / scikit-build-core"]
-    S --> C["CMake 配置"]
-    C --> G["torchgen 生成注册和绑定源码"]
-    G --> B["编译、链接并安装二进制库"]
+flowchart TD
+    P["pip 可编辑安装"] --> C["构建后端与 CMake"]
+    C --> G["torchgen 生成绑定和注册"]
+    G --> B["编译并链接原生库"]
+    B --> V["检查 torch.__file__ 和版本"]
+    E["仅改 Python 源文件"] --> V
+    N["改原生实现"] --> C
 ```
 
 `pyproject.toml` 声明了 PEP 517 backend 和从 `MAX_JOBS` 到构建并发的映射。需要调试符号时在第一次配置前设置 `DEBUG=1` 或 `REL_WITH_DEB_INFO=1`；已经生成的 CMake cache 会影响后续配置。纯 Python 修改可直接从 editable 安装中观察；原生文件改动需要重新构建。[固定构建配置](https://github.com/pytorch/pytorch/blob/v2.15.0/pyproject.toml)

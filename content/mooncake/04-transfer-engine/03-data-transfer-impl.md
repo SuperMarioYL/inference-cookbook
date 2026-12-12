@@ -1,271 +1,63 @@
 ---
 title: "数据传输实现"
 weight: 3
+description: "从两个 64 KiB 切片的偏移、链路和完成记录，解释多网卡选择与批次进度。"
 ---
 
-#### 10.1 传输提交流程
+一笔 128 KiB 的写入，能否让两张网卡各传一半？要先确认请求是否被拆成两片、两个候选路径都可访问这段内存，以及所用算法是否会把第二片分到其他链路。传输成功也要等所需的片都完成。
 
-```cpp
-Status RdmaTransport::submitTransfer(
-    BatchID batch_id, const std::vector<TransferRequest>& entries) {
+## 先把地址对应起来
 
-    auto& batch_desc = toBatchDesc(batch_id);
+为了手算，假设源、目的各自只跨一个已经注册的连续区域，示例固定每片 64 KiB，不考虑其他对齐与边界限制。
 
-    for (size_t i = 0; i < entries.size(); i++) {
-        auto& task = batch_desc.task_list[i];
-        const auto& request = entries[i];
+| 切片 | 源偏移 | 目标偏移 | 长度 |
+|---|---:|---:|---:|
+| S0 | 0 | 0 | 65536 B |
+| S1 | 65536 | 65536 | 65536 B |
 
-        task.request = &request;
-        task.total_bytes = request.length;
-        task.batch_id = batch_id;
-
-        // 获取目标 Segment 信息
-        auto segment_desc = metadata_->getSegmentDesc(request.target_id);
-        if (!segment_desc) {
-            return Status::InvalidArgument("Segment not found");
-        }
-
-        // 分片：将大传输拆分为多个 Slice
-        std::vector<Slice*> slices = createSlices(request, segment_desc);
-        task.slice_count = slices.size();
-        task.slice_list = std::move(slices);
-    }
-
-    // 提交到 RDMA 层
-    return submitToRdma(batch_desc);
-}
+```python
+length = 128 * 1024
+limit = 64 * 1024
+regions = [(offset, min(limit, length - offset))
+           for offset in range(0, length, limit)]
+assert regions == [(0, 65536), (65536, 65536)]
+assert sum(size for _, size in regions) == length
 ```
 
-#### 10.2 Slice 创建
+在[经典 RDMA transport](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-transfer-engine/src/transport/rdma_transport/rdma_transport.cpp) 中，还要确认当前地址所在的注册区域、对应访问键和网卡上下文。示例只演示连续区间的覆盖关系，真实实现的分片可能受这些边界限制。
 
-```cpp
-std::vector<Slice*> RdmaTransport::createSlices(
-    const TransferRequest& request,
-    const std::shared_ptr<SegmentDesc>& segment_desc) {
+## 什么时候会换一条 rail
 
-    std::vector<Slice*> slices;
-    size_t offset = 0;
-    size_t remaining = request.length;
-
-    while (remaining > 0) {
-        // 确定本次 Slice 大小
-        size_t slice_size = std::min(remaining, kMaxSliceSize);
-
-        // 从线程本地缓存分配 Slice
-        Slice* slice = getSliceCache().allocate();
-
-        slice->source_addr = (char*)request.source + offset;
-        slice->length = slice_size;
-        slice->opcode = request.opcode;
-        slice->target_id = request.target_id;
-        slice->status = Slice::PENDING;
-
-        // 选择最优路径
-        auto path = selectOptimalPath(request.source, segment_desc);
-        slice->peer_nic_path = path.peer_nic_path;
-        slice->rdma.dest_addr = request.target_offset + offset;
-        slice->rdma.source_lkey = path.source_lkey;
-        slice->rdma.dest_rkey = path.dest_rkey;
-        slice->rdma.retry_cnt = 0;
-        slice->rdma.max_retry_cnt = kDefaultMaxRetry;
-
-        slices.push_back(slice);
-        offset += slice_size;
-        remaining -= slice_size;
-    }
-
-    return slices;
-}
-```
-
-#### 10.3 拓扑感知路径选择
-
-```cpp
-struct TransferPath {
-    std::string peer_nic_path;
-    uint32_t source_lkey;
-    uint32_t dest_rkey;
-    int context_index;
-};
-
-TransferPath RdmaTransport::selectOptimalPath(
-    void* source_addr,
-    const std::shared_ptr<SegmentDesc>& segment_desc) {
-
-    TransferPath best_path;
-    int min_distance = INT_MAX;
-
-    // 获取源地址的 NUMA 节点
-    int source_numa = getNumaNode(source_addr);
-
-    for (size_t i = 0; i < context_list_.size(); ++i) {
-        auto& context = context_list_[i];
-
-        // 计算本地 NIC 到源地址的距离
-        int local_distance = context->getNumaDistance(source_numa);
-
-        // 遍历远程设备
-        for (const auto& device : segment_desc->devices) {
-            // 计算到远程 NIC 的网络距离（同交换机、跨交换机等）
-            int network_distance = getNetworkDistance(
-                context->deviceName(), device.name);
-
-            int total_distance = local_distance + network_distance;
-
-            if (total_distance < min_distance) {
-                min_distance = total_distance;
-                best_path.peer_nic_path = device.name;
-                best_path.source_lkey = context->lkey(source_addr);
-                best_path.dest_rkey = device.rkey;
-                best_path.context_index = i;
-            }
-        }
-    }
-
-    return best_path;
-}
-```
-
-路径选择示意图：
+rail 表示这里的一条网络通路。假设源数据在 NUMA 域 0，两条可达路径每传一片花费一个时间单位，跨域代价也按一个单位估算。只选最近网卡时，拓扑不变就没有换路的理由。如果允许考虑已排队的工作，结论会改变。
 
 {{< mechanism "mooncake-numa-rails" >}}
 
-#### 10.4 RDMA 操作提交
+图中第二步假设较近链路要等三片，代价为 3 + 1，较远链路没有排队，代价为 1 + 1。这是解释[负载感知选路](/mooncake/05-tent/01-design-overview/)的教学模型，不能当作所有经典 TE 后端都会轮换网卡的保证。实测时记录分片的设备对、长度、投递时刻和完成时刻。
 
-```cpp
-int RdmaEndPoint::submitPostSend(
-    std::vector<Slice*>& slice_list,
-    std::vector<Slice*>& failed_slice_list) {
+## 完成队列如何推进一个批次
 
-    RWSpinlock::ReadGuard guard(lock_);
+下面假设只有一个任务，它包含 S0、S1 两片。每次成功只把对应区间计入有效字节。失败后能否重试取决于后端、错误类型和当前策略。
 
-    if (!connected()) {
-        for (auto slice : slice_list) {
-            failed_slice_list.push_back(slice);
-        }
-        return -1;
-    }
-
-    int submitted = 0;
-    for (auto slice : slice_list) {
-        // 选择 QP（负载均衡）
-        int qp_index = submitted % qp_list_.size();
-        ibv_qp* qp = qp_list_[qp_index];
-
-        // 检查 QP 深度
-        if (wr_depth_list_[qp_index] >= max_wr_depth_) {
-            failed_slice_list.push_back(slice);
-            continue;
-        }
-
-        // 构建 Work Request
-        ibv_send_wr wr = {};
-        ibv_sge sge = {};
-
-        sge.addr = (uint64_t)slice->source_addr;
-        sge.length = slice->length;
-        sge.lkey = slice->rdma.source_lkey;
-
-        wr.wr_id = (uint64_t)slice;
-        wr.next = nullptr;
-        wr.sg_list = &sge;
-        wr.num_sge = 1;
-        wr.opcode = (slice->opcode == TransferRequest::WRITE)
-                        ? IBV_WR_RDMA_WRITE
-                        : IBV_WR_RDMA_READ;
-        wr.send_flags = IBV_SEND_SIGNALED;
-
-        wr.wr.rdma.remote_addr = slice->rdma.dest_addr;
-        wr.wr.rdma.rkey = slice->rdma.dest_rkey;
-
-        // 提交
-        ibv_send_wr* bad_wr;
-        int ret = ibv_post_send(qp, &wr, &bad_wr);
-
-        if (ret == 0) {
-            slice->status = Slice::POSTED;
-            wr_depth_list_[qp_index]++;
-            submitted++;
-        } else {
-            failed_slice_list.push_back(slice);
-        }
-    }
-
-    return submitted;
-}
-```
-
-#### 10.5 Completion Queue 处理
-
-```cpp
-void RdmaContext::pollCompletionQueue() {
-    ibv_wc wc[kPollBatchSize];
-
-    while (running_) {
-        int num_completions = ibv_poll_cq(cq_, kPollBatchSize, wc);
-
-        for (int i = 0; i < num_completions; ++i) {
-            Slice* slice = (Slice*)wc[i].wr_id;
-
-            // 递减 QP 深度
-            __atomic_fetch_sub(slice->rdma.qp_depth, 1, __ATOMIC_RELAXED);
-
-            if (wc[i].status == IBV_WC_SUCCESS) {
-                slice->markSuccess();
-            } else {
-                LOG(WARNING) << "RDMA completion error: "
-                            << ibv_wc_status_str(wc[i].status);
-
-                // 重试逻辑
-                if (slice->rdma.retry_cnt < slice->rdma.max_retry_cnt) {
-                    slice->rdma.retry_cnt++;
-                    slice->status = Slice::PENDING;
-                    resubmitSlice(slice);
-                } else {
-                    slice->markFailed();
-                }
-            }
-        }
-
-        if (num_completions == 0) {
-            // 短暂休眠避免忙等
-            std::this_thread::yield();
-        }
-    }
-}
-```
-
-CQ 轮询流程：
-
-{{< trace >}}
-title: "完成队列如何推进一个批次"
-actors: ["RNIC", "CQ worker", "Slice", "批次"]
+{{< stateboard >}}
+title: "第二片重试时，第一片无需重复计数"
+rows: ["S0", "S1", "有效字节", "任务"]
 steps:
-  - from: 0
-    to: 1
-    label: "返回 CQE"
-    detail: "完成事件带着工作请求标识和操作状态。"
-  - from: 1
-    to: 2
-    label: "找回 slice"
-    detail: "worker 通过该标识定位这次传输的一部分。"
-  - from: 2
-    to: 3
-    label: "更新计数"
-    detail: "成功完成的 slice 计入任务，其他未完成部分仍在运行。"
-  - from: 3
-    to: 3
-    label: "报告结果"
-    detail: "批次所有必需部分满足完成条件后，对外报告成功；错误按相应失败路径处理。"
-{{< /trace >}}
+  - title: "已提交"
+    detail: "投递成功不代表数据已经到达目标。"
+    cells: [["在途"], ["在途"], ["0"], ["等待"]]
+    focus: [[0, 0], [1, 0]]
+  - title: "第一片完成"
+    detail: "第一片已经写完，第二片仍有工作在途。"
+    cells: [["成功"], ["在途"], ["65536"], ["等待"]]
+    focus: [[0, 0], [2, 0]]
+  - title: "第二片可重试"
+    detail: "示例假设该错误符合重试条件。失败的尝试不增加有效字节。"
+    cells: [["成功"], ["重试"], ["65536"], ["等待"]]
+    focus: [[1, 0]]
+  - title: "重试成功"
+    detail: "第二片覆盖剩余区间，完成 128 KiB。若重试被终止并报错，则该任务失败。"
+    cells: [["成功"], ["成功"], ["131072"], ["成功"]]
+    focus: [[1, 0], [2, 0], [3, 0]]
+{{< /stateboard >}}
 
-#### 10.6 本章小结
-
-1. **层次模型**：Batch -> Task -> Slice 三层结构
-2. **Slice 缓存**：线程本地缓存减少分配开销
-3. **事件驱动**：高效的批次完成通知机制
-4. **并行注册**：多 Context 并行内存注册
-5. **拓扑感知**：选择最优 NIC 路径
-6. **CQ 处理**：批量轮询与重试机制
-
-这些设计使 Transfer Engine 能够充分利用 RDMA 硬件能力，实现接近线速的数据传输。
+读 [`submitPostSend`](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-transfer-engine/src/transport/rdma_transport/rdma_endpoint.cpp#L1318-L1438) 时，观察 `wr_id` 怎样关联切片。再看 [worker 的完成处理](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/mooncake-transfer-engine/src/transport/rdma_transport/worker_pool.cpp#L1117-L1220)如何区分正常、失败及待处理的工作。若出现一直等不齐的批次，用[两项一成一败的例子](/mooncake/12-code-walkthrough/04-rdma-transfer-trace/)核对完成和成功的区别。

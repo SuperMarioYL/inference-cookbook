@@ -1,628 +1,98 @@
 ---
 title: "多模态"
 weight: 3
+description: "把一张 336×336 的 RGB 图切成 196 行，核对三通道展平、视觉投影和文本占位。"
 ---
 
-## 从输入预处理追到模型的视觉位置
+聊天请求里只有一个图像标记，模型却可能要为这张图片处理很多位置。估算上下文之前，先弄清输入的像素怎样变成一组视觉向量，哪些向量最终进入语言模型。
 
-同一个文字提示配不同图片时，视觉输入也必须参与对应状态的区分。先检查模型 processor、聊天模板和媒体地址是否解析成功，再看视觉 token 的数量和其对上下文长度与显存的影响。 [0.5.23 视觉请求](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/advanced_features/vlm_query.mdx)
+## 先把一张图切开
 
-## 多模态架构
+本例只验证一种固定分块方式。将图片转成 RGB，调整到 336×336，每边按 24 个像素切一段，得到 14 行、14 列，共 196 个不重叠的 patch（图像小块）。
 
-### VLM 基本结构
+{{< mechanism "sglang-rgb-patches" >}}
 
-```mermaid
-graph TB
-    subgraph vlm["VLM 架构"]
-        IMAGE["图像输入"]
-        TEXT["文本输入"]
+每块有 24×24＝576 个像素，每个像素有 R、G、B 三个分量。用通道优先的顺序重排，展平后每行有 3×576＝1728 个值。下面以整数代替像素强度，便于核对每个分量来自哪里。
 
-        VISION["视觉编码器<br/>Vision Encoder"]
-        PROJ["投影层<br/>Projector"]
-        LLM["语言模型<br/>LLM"]
+```python
+import torch
 
-        IMAGE --> VISION
-        VISION --> PROJ
-        PROJ --> LLM
-        TEXT --> LLM
-
-        LLM --> OUTPUT["输出"]
-    end
+image = torch.arange(3 * 336 * 336).reshape(3, 336, 336)
+p = 24
+tiles = image.unfold(1, p, p).unfold(2, p, p)
+assert tiles.shape == (3, 14, 14, 24, 24)
+patches = tiles.permute(1, 2, 0, 3, 4).reshape(196, 1728)
+assert patches.numel() == image.numel() == 338688
+assert torch.equal(patches[0].reshape(3, p, p), image[:, :p, :p])
+assert torch.equal(patches[1].reshape(3, p, p), image[:, :p, p:2*p])
+assert patches[0, 576] == image[1, 0, 0]
 ```
 
-### 支持的模型
+`unfold` 在高、宽两轴各开一个窗口。`permute` 把块所在的行和列放到最前，之后才能直接按块展平。若先把整个画面拍成一条长向量再每隔 1728 个值切分，取到的像素就不再组成这个正方形。
 
-| 模型 | 视觉编码器 | 支持格式 |
-|------|-----------|---------|
-| LLaVA | CLIP ViT | 图像 |
-| Qwen2-VL | ViT | 图像/视频 |
-| InternVL | InternViT | 图像/视频 |
-| Pixtral | 自定义 ViT | 图像 |
-| MiniCPM-V | SigLip | 图像/视频 |
+## 从像素到语言模型输入
 
----
+假设视觉编码器为每块保留一个位置，输出宽度 1024，投影层把每行映射到语言模型的宽度 4096。为便于核数，不加额外分类位置，也不合并相邻块。
 
-## 图像处理流程
+| 步骤 | 数据形状 | 这一层改变了什么 |
+|---|---|---|
+| 图片预处理 | 3×336×336 | 颜色、归一化和尺寸 |
+| 切块并展平 | 196×1728 | 排列顺序 |
+| patch 嵌入与视觉编码 | 196×1024 | 每块的表示及块间上下文 |
+| 视觉投影 | 196×4096 | 每行宽度，与文本嵌入一致 |
 
-### 完整流程
-
-{{< trace >}}
-title: 一张图片和一个问题如何拼成输入
-actors: ["请求", "视觉处理", "视觉编码", "语言模型"]
+{{< stateboard >}}
+title: "一张图片和一个问题如何拼成输入"
+rows: ["片段", "前端", "模型位置"]
 steps:
-  - from: 0
-    to: 1
-    label: "送入图片"
-    detail: "输入含一张图与用户的问题，预处理器按模型要求解码并调整图像。"
-  - from: 1
-    to: 2
-    label: "视觉特征"
-    detail: "图片被组织为像素张量或 patch，送进视觉编码器。"
-  - from: 2
-    to: 3
-    label: "映射到模型空间"
-    detail: "模型的视觉投影将特征转为语言模型可以消费的表示。"
-  - from: 0
-    to: 3
-    label: "放回对应位置"
-    detail: "文本模板中的图像标记与相应视觉表示对应，语言模型在共同上下文上生成回答。"
-{{< /trace >}}
+  - title: "渲染聊天模板"
+    detail: "为演算方便，模板前部用 2 个位置，问题部分用 4 个位置，另有一个图像标记。"
+    cells: [["前部", "图片", "问题"], ["2", "1", "4"], ["·", "·", "·"]]
+    focus: [[1, 1]]
+  - title: "对齐图像表示"
+    detail: "本例把标记对应到 196 个视觉向量。文字位置仍按原顺序保留。"
+    cells: [["前部", "图片", "问题"], ["2", "1", "4"], ["2", "196", "4"]]
+    focus: [[2, 1]]
+  - title: "确定问题起点"
+    detail: "从 0 编号，第一个问题位置变为 198，最后一个位置为 201。语言模型本次共用 202 个位置。"
+    cells: [["前部", "图片", "问题"], ["2", "1", "4"], ["0–1", "2–197", "198–201"]]
+    focus: [[2, 0], [2, 1], [2, 2]]
+{{< /stateboard >}}
 
-### 图像加载
+真实模型可能合并视觉位置、保留额外标记或走独立的跨注意力路径。以所选模型的 processor 和模板结果为准。尤其要分清“变宽”和“变长”，投影宽度翻了四倍，并不意味着输入位置也翻四倍。
 
-```python
-class ImageProcessor:
-    def __init__(self, config):
-        self.image_size = config.image_size
-        self.patch_size = config.patch_size
-        self.mean = config.image_mean
-        self.std = config.image_std
+## 在服务端验证一张本地图片
 
-    def load_image(self, image_input):
-        """加载图像"""
-        if isinstance(image_input, str):
-            if image_input.startswith("http"):
-                # URL 加载
-                response = requests.get(image_input)
-                image = Image.open(BytesIO(response.content))
-            elif image_input.startswith("data:image"):
-                # Base64 解码
-                data = image_input.split(",")[1]
-                image = Image.open(BytesIO(base64.b64decode(data)))
-            else:
-                # 文件路径
-                image = Image.open(image_input)
-        else:
-            image = image_input
-
-        return image.convert("RGB")
-
-    def preprocess(self, image):
-        """预处理"""
-        # Resize
-        image = image.resize((self.image_size, self.image_size))
-
-        # 转换为 tensor
-        tensor = torch.from_numpy(np.array(image)).float()
-        tensor = tensor.permute(2, 0, 1)  # HWC -> CHW
-
-        # 归一化
-        tensor = (tensor / 255.0 - self.mean) / self.std
-
-        return tensor
-```
-
-### Patch 分割
-
-```mermaid
-graph TB
-    subgraph patch["Patch 分割"]
-        IMAGE["336×336 图像"]
-        GRID["14×14 网格"]
-        PATCHES["196 个 Patches<br/>每个 24×24"]
-        FLATTEN["展平<br/>196 × 576"]
-
-        IMAGE --> GRID
-        GRID --> PATCHES
-        PATCHES --> FLATTEN
-    end
-```
+使用已启动的视觉语言模型，先检查 `/v1/models`。下面假定本机端口 30000 上的服务公布名称为 `Qwen/Qwen2-VL-7B-Instruct`，没有启用鉴权。安装 Python 的 openai 客户端，准备一张可读的 JPEG 文件 `image.jpg`。这一段验证聊天接口，模型的切块参数不沿用上面的教学设定。
 
 ```python
-def create_patches(self, image_tensor):
-    """创建图像 patches"""
-    # image_tensor: (C, H, W)
-    C, H, W = image_tensor.shape
-    P = self.patch_size
+from base64 import b64encode
+from pathlib import Path
+from openai import OpenAI
 
-    # 分割成 patches
-    patches = image_tensor.unfold(1, P, P).unfold(2, P, P)
-    # (C, H/P, W/P, P, P)
-
-    # 重排
-    patches = patches.permute(1, 2, 0, 3, 4).contiguous()
-    # (H/P, W/P, C, P, P)
-
-    num_patches = (H // P) * (W // P)
-    patch_dim = C * P * P
-
-    patches = patches.view(num_patches, patch_dim)
-    return patches
-```
-
----
-
-## 视觉编码
-
-### Vision Transformer
-
-```mermaid
-graph TB
-    subgraph vit["Vision Transformer"]
-        PATCHES["Patches"]
-        EMBED["Patch Embedding"]
-        POS["位置编码"]
-        BLOCKS["Transformer Blocks"]
-        FEAT["视觉特征"]
-
-        PATCHES --> EMBED
-        EMBED --> POS
-        POS --> BLOCKS
-        BLOCKS --> FEAT
-    end
-```
-
-### 编码实现
-
-```python
-class VisionEncoder(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.patch_embed = nn.Linear(
-            config.patch_dim,
-            config.hidden_size
-        )
-        self.pos_embed = nn.Parameter(
-            torch.zeros(1, config.num_patches + 1, config.hidden_size)
-        )
-        self.cls_token = nn.Parameter(
-            torch.zeros(1, 1, config.hidden_size)
-        )
-        self.blocks = nn.ModuleList([
-            TransformerBlock(config)
-            for _ in range(config.num_layers)
-        ])
-
-    def forward(self, patches):
-        # patches: (B, N, patch_dim)
-        B = patches.shape[0]
-
-        # Patch embedding
-        x = self.patch_embed(patches)  # (B, N, hidden_size)
-
-        # 添加 CLS token
-        cls_tokens = self.cls_token.expand(B, -1, -1)
-        x = torch.cat([cls_tokens, x], dim=1)
-
-        # 添加位置编码
-        x = x + self.pos_embed
-
-        # Transformer blocks
-        for block in self.blocks:
-            x = block(x)
-
-        return x  # (B, N+1, hidden_size)
-```
-
----
-
-## 多模态融合
-
-### 投影层
-
-```mermaid
-graph TB
-    subgraph proj["投影层设计"]
-        VIS["视觉特征<br/>1024 维"]
-
-        MLP1["MLP 层 1"]
-        GELU["GELU 激活"]
-        MLP2["MLP 层 2"]
-
-        LLM_DIM["LLM 维度<br/>4096 维"]
-
-        VIS --> MLP1
-        MLP1 --> GELU
-        GELU --> MLP2
-        MLP2 --> LLM_DIM
-    end
-```
-
-```python
-class MultiModalProjector(nn.Module):
-    def __init__(self, vision_dim, llm_dim):
-        super().__init__()
-        self.projector = nn.Sequential(
-            nn.Linear(vision_dim, llm_dim),
-            nn.GELU(),
-            nn.Linear(llm_dim, llm_dim)
-        )
-
-    def forward(self, vision_features):
-        return self.projector(vision_features)
-```
-
-### Embedding 合并
-
-```python
-def merge_embeddings(
-    self,
-    input_ids,
-    image_features,
-    image_positions
-):
-    """合并文本和图像 embedding"""
-    # 获取文本 embedding
-    text_embeds = self.embed_tokens(input_ids)
-
-    # 在指定位置插入图像特征
-    for batch_idx, (img_feat, positions) in enumerate(
-        zip(image_features, image_positions)
-    ):
-        for pos, feat in zip(positions, img_feat):
-            # 替换 <image> token 位置
-            text_embeds[batch_idx, pos:pos+len(feat)] = feat
-
-    return text_embeds
-```
-
----
-
-## 视频处理
-
-### 帧采样
-
-```mermaid
-graph TB
-    subgraph video["视频处理"]
-        VIDEO["视频输入"]
-        SAMPLE["帧采样<br/>N 帧"]
-        FRAMES["帧序列<br/>[F1, F2, ..., FN]"]
-        ENCODE["逐帧编码"]
-        TEMPORAL["时序建模"]
-        FEATURES["视频特征"]
-
-        VIDEO --> SAMPLE
-        SAMPLE --> FRAMES
-        FRAMES --> ENCODE
-        ENCODE --> TEMPORAL
-        TEMPORAL --> FEATURES
-    end
-```
-
-### 视频处理实现
-
-```python
-class VideoProcessor:
-    def __init__(self, config):
-        self.num_frames = config.num_frames
-        self.image_processor = ImageProcessor(config)
-
-    def sample_frames(self, video_path):
-        """均匀采样帧"""
-        import cv2
-
-        cap = cv2.VideoCapture(video_path)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-        # 均匀采样
-        indices = np.linspace(0, total_frames - 1, self.num_frames, dtype=int)
-
-        frames = []
-        for idx in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ret, frame = cap.read()
-            if ret:
-                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                frames.append(Image.fromarray(frame))
-
-        cap.release()
-        return frames
-
-    def process_video(self, video_path):
-        """处理视频"""
-        frames = self.sample_frames(video_path)
-
-        # 处理每一帧
-        processed = []
-        for frame in frames:
-            tensor = self.image_processor.preprocess(frame)
-            processed.append(tensor)
-
-        return torch.stack(processed)  # (num_frames, C, H, W)
-```
-
----
-
-## API 使用
-
-### 图像理解
-
-```python
-import openai
-
-client = openai.Client(base_url="http://localhost:30000/v1")
-
-# 使用 URL
-response = client.chat.completions.create(
-    model="Qwen/Qwen2-VL-7B-Instruct",
-    messages=[
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "https://example.com/image.jpg"}
-                },
-                {
-                    "type": "text",
-                    "text": "描述这张图片的内容"
-                }
-            ]
-        }
-    ]
+client = OpenAI(base_url="http://127.0.0.1:30000/v1", api_key="EMPTY")
+model = "Qwen/Qwen2-VL-7B-Instruct"
+assert model in {item.id for item in client.models.list().data}
+encoded = b64encode(Path("image.jpg").read_bytes()).decode("ascii")
+image_url = {"url": "data:image/jpeg;base64," + encoded}
+reply = client.chat.completions.create(
+    model=model,
+    messages=[{"role": "user", "content": [
+        {"type": "image_url", "image_url": image_url},
+        {"type": "text", "text": "图中最显眼的物体是什么？"},
+    ]}],
+    max_tokens=64,
 )
-
-# 使用 Base64
-import base64
-
-with open("image.jpg", "rb") as f:
-    image_data = base64.b64encode(f.read()).decode()
-
-response = client.chat.completions.create(
-    model="Qwen/Qwen2-VL-7B-Instruct",
-    messages=[
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:image/jpeg;base64,{image_data}"
-                    }
-                },
-                {"type": "text", "text": "这是什么?"}
-            ]
-        }
-    ]
-)
+print(reply.choices[0].message.content)
+print(reply.usage)
 ```
 
-### 视频理解
+先固定问题，分别发送两张明显不同的图片。若得到完全相同的回答，先核对媒体是否真的进入模板、处理器返回的网格尺寸是否合理、缓存是否区分两份视觉输入。仅凭一个输出不能定位故障。
 
-```python
-# 视频输入
-response = client.chat.completions.create(
-    model="Qwen/Qwen2-VL-7B-Instruct",
-    messages=[
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "video_url",
-                    "video_url": {"url": "https://example.com/video.mp4"}
-                },
-                {"type": "text", "text": "总结这个视频的内容"}
-            ]
-        }
-    ]
-)
-```
+## 宽图、视频和容量
 
-### 多图输入
+宽图填充为正方形会产生额外空白，切成多张子图则可能增加视觉位置。记录原始宽高、实际处理尺寸、切片数量和合并后的序列长度，再与首 token 延迟对照。
 
-```python
-response = client.chat.completions.create(
-    model="Qwen/Qwen2-VL-7B-Instruct",
-    messages=[
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "image1.jpg"}
-                },
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "image2.jpg"}
-                },
-                {
-                    "type": "text",
-                    "text": "比较这两张图片的区别"
-                }
-            ]
-        }
-    ]
-)
-```
+如果从 16 帧视频中每隔 4 帧取一张，选中 0、4、8、12。沿用每帧 196 个位置且没有时空合并的例子，四帧共 784 个位置。真实视频模型可能在时间轴上合并若干帧。先看处理器输出，再给文本与生成预留剩余上下文。
 
----
-
-## 性能优化
-
-### 图像缓存
-
-```python
-class ImageCache:
-    def __init__(self, max_size=1000):
-        self.cache = {}
-        self.max_size = max_size
-        self.lru = []
-
-    def get_or_process(self, image_input, processor):
-        """获取缓存或处理图像"""
-        cache_key = self._get_key(image_input)
-
-        if cache_key in self.cache:
-            self._update_lru(cache_key)
-            return self.cache[cache_key]
-
-        # 处理图像
-        features = processor(image_input)
-
-        # 缓存
-        self._add_to_cache(cache_key, features)
-
-        return features
-```
-
-### 批量处理
-
-```python
-def batch_process_images(self, images):
-    """批量处理图像"""
-    # 预处理
-    tensors = [self.preprocess(img) for img in images]
-    batch = torch.stack(tensors)
-
-    # 批量编码
-    with torch.no_grad():
-        features = self.vision_encoder(batch)
-        projected = self.projector(features)
-
-    return projected
-```
-
-### 动态分辨率
-
-```mermaid
-graph TB
-    subgraph dynamic["动态分辨率"]
-        INPUT["输入图像<br/>任意尺寸"]
-
-        CHECK{{"宽高比检查"}}
-
-        PAD["填充到正方形"]
-        TILE["分块处理"]
-
-        ENCODE["编码"]
-
-        INPUT --> CHECK
-        CHECK -->|"接近正方形"| PAD
-        CHECK -->|"长宽比大"| TILE
-        PAD --> ENCODE
-        TILE --> ENCODE
-    end
-```
-
-```python
-def dynamic_preprocess(self, image):
-    """动态分辨率预处理"""
-    W, H = image.size
-    aspect_ratio = W / H
-
-    if 0.8 <= aspect_ratio <= 1.2:
-        # 接近正方形，直接 resize
-        return self.preprocess(image)
-    else:
-        # 分块处理
-        tiles = self.create_tiles(image)
-        return [self.preprocess(tile) for tile in tiles]
-```
-
----
-
-## 内存优化
-
-### 图像特征压缩
-
-```python
-class FeatureCompressor:
-    def __init__(self, compression_ratio=4):
-        self.ratio = compression_ratio
-
-    def compress(self, features):
-        """压缩特征"""
-        B, N, D = features.shape
-        new_N = N // self.ratio
-
-        # 平均池化压缩
-        features = features.view(B, new_N, self.ratio, D)
-        compressed = features.mean(dim=2)
-
-        return compressed
-```
-
-### KV Cache 优化
-
-```python
-# 视觉 token 通常在序列开头，可以优先缓存
-# 使用 RadixAttention 时，图像前缀可以被复用
-
-# 示例：多个请求使用相同图像
-image_prefix_hash = hash(image_data)
-cached_kv = radix_cache.get(image_prefix_hash)
-
-if cached_kv is not None:
-    # 复用图像的 KV Cache
-    pass
-```
-
----
-
-## 配置参数
-
-### 启动参数
-
-```bash
-python -m sglang.launch_server \
-    --model-path Qwen/Qwen2-VL-7B-Instruct \
-    --chat-template qwen2-vl \
-    --mem-fraction-static 0.8 \
-    --max-running-requests 32
-```
-
-### 模型特定配置
-
-| 模型 | 推荐配置 |
-|------|---------|
-| LLaVA-1.5 | `--chat-template llava-v1` |
-| Qwen2-VL | `--chat-template qwen2-vl` |
-| InternVL2 | `--chat-template internvl2` |
-
----
-
-## 常见问题
-
-### 1. 图像加载失败
-
-```python
-# 检查图像格式
-# 支持: JPEG, PNG, WebP, GIF (静态)
-
-# 检查 URL 可访问性
-import requests
-response = requests.get(image_url)
-print(response.status_code)
-```
-
-### 2. OOM 错误
-
-```bash
-# 减少批次大小
---max-running-requests 16
-
-# 降低图像分辨率
-# 使用更小的模型
-```
-
-### 3. 推理速度慢
-
-```python
-# 启用图像缓存
-# 使用批量处理
-# 考虑使用 FP16/INT8 量化
-```
-
----
-
+[0.5.23 视觉请求与模型示例](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/advanced_features/vlm_query.mdx) · [服务入口和模型名](/sglang/01-getting-started/02-quick-start/) · [显存与 KV 估算](/sglang/03-memory-cache/09-kv-cache-basics/)

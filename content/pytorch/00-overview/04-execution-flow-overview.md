@@ -1,161 +1,71 @@
 ---
 title: "执行流程概览"
+description: "用一个标量权重验证反向传播、清零与更新顺序，再区分 eager、图捕获和编译复用。"
 weight: 4
 ---
 
-同一个训练循环在 eager 模式下逐个执行算子。用 `torch.compile` 包装后，TorchDynamo 可以捕获一段算子交给后端，后续调用满足 guard 时可复用编译结果。
-
----
+训练一步会改变什么？先取只有一个权重的模型，令损失等于权重的平方。用 CPU 跑一次，不加动量与权重衰减，学习率为 0.1。
 
 ## 1. Eager Mode 端到端执行流程
 
-一个最简单的 PyTorch 训练循环通常包含四步：
+Eager 模式下，Python 执行到张量操作时就发起相应计算。下面的四个断言分别检查清零、前向、反向、更新。
 
 ```python
-x = torch.randn(32, 784)           # 1. 创建张量
-output = model(x)                   # 2. 前向传播
-loss = criterion(output, target)
-loss.backward()                     # 3. 反向传播
-optimizer.step()                    # 4. 参数更新
+import torch
+
+w = torch.nn.Parameter(torch.tensor(2.0))
+optimizer = torch.optim.SGD([w], lr=0.1)
+optimizer.zero_grad(set_to_none=True)
+assert w.grad is None
+loss = w.square()
+assert loss.item() == 4 and w.grad_fn is None
+loss.backward()
+assert w.grad.item() == 4 and w.item() == 2
+optimizer.step()
+torch.testing.assert_close(w, torch.tensor(1.6))
+print(round(w.item(), 2), loss.item(), w.grad.item())  # 1.6 4.0 4.0
 ```
 
-这四步看似简单，实际上每一步都涉及从 Python 层到 C++ 层的深层调用链。我们逐一拆解。
+此时变量 `loss` 仍是更新前算出的 4。再次执行 `w.square()` 才得到约 2.56。若把 `zero_grad` 移到 `backward` 和 `step` 中间，这一步的梯度就丢了。多个微批共用一次更新时，在第一份微批之前清零，全部反向完成后才更新。[SGD 调用示例](https://docs.pytorch.org/docs/2.15/generated/torch.optim.SGD.html)
 
 ### 1.1 张量创建 - `torch.randn()` 的完整路径
 
-当调用 `torch.randn(32, 784)` 时，执行流程如下：
-
-1. **Python 入口**：`torch.randn` 定义在 `torch/__init__.py` 中，实际是一个从 C++ 绑定层导出的函数。其类型签名可在 `torch/_C/_VariableFunctions.pyi` 中找到。
-
-2. **C++ 绑定层**：通过 pybind11 桥接，调用进入 `torch/csrc/autograd/generated/python_torch_functions_*.cpp`（由 torchgen 自动生成）。
-
-3. **Dispatcher 分发**：进入 C10 Dispatcher（`aten/src/ATen/core/dispatch/Dispatcher.h`），根据 dispatch key（CPU、CUDA、AutogradCPU 等）路由到具体 kernel。
-
-4. **Kernel 执行**：`aten::randn` 的定义在 `aten/src/ATen/native/native_functions.yaml` 第 4925 行附近。其 dispatch 策略是 `CompositeExplicitAutograd`，意味着它由更基础的算子组合而成 —— 内部实际调用 `aten::empty` 分配内存，然后调用 `aten::normal_` 填充随机数。
-
-5. **TensorImpl 分配**：`aten::empty` 最终创建一个 `c10::TensorImpl` 对象（`c10/core/TensorImpl.h`），其中包含 `Storage`（持有实际内存指针）、`dtype`、`device`、`strides` 等元信息。
-
-{{< trace >}}
-title: "创建一个 CPU 张量时传过哪些信息"
-actors: ["Python", "工厂入口", "存储", "返回值"]
-steps:
-  - from: 0
-    to: 1
-    label: "指定形状"
-    detail: "请求形状 [2,3] 的 float32 张量。"
-  - from: 1
-    to: 2
-    label: "安排数据区"
-    detail: "逻辑容量按 6 个元素计算，TensorImpl 记录尺寸与步幅。"
-  - from: 2
-    to: 1
-    label: "提供可写区域"
-    detail: "执行 randn 时，随机填充内核把样本写到该张量。"
-  - from: 1
-    to: 3
-    label: "交回对象"
-    detail: "随后访问元素时使用张量元数据解释底层存储。"
-{{< /trace >}}
+从固定标量换到一批输入，`torch.randn(2, 3, dtype=torch.float32)` 请求六个数。工厂函数先取得逻辑容量 24 字节的空张量，再由 `normal_` 写入正态样本。沿 [Tensor 创建路径](/pytorch/02-fundamentals/04-tensor-creation-codepath/) 可以分别观察分配器和随机填充。
 
 ### 1.2 前向传播 - `model(x)` 的调用链
 
-当调用 `model(x)` 时，触发的是 `nn.Module.__call__`，定义在 `torch/nn/modules/module.py` 中：
+模型通常把计算封装在 `nn.Module.forward` 里。调用 `model(x)` 时，模块会安排已有的前后置 hook。以一个需要求导的 CPU 矩阵乘为例，分发器把求导包装和设备计算接起来。
 
-1. **`__call__` 入口**：Python 的 `__call__` 被重载为 `_wrapped_call_impl`（约第 1775 行）。该方法会检查是否有 `_compiled_call_impl`（`torch.compile` 编译后的入口），如果没有则走 `_call_impl`。
+{{< trace >}}
+title: "一次前向如何产生带历史的输出"
+actors: ["调用方", "模块", "求导包装", "CPU 实现"]
+steps:
+  - {from: 0, to: 1, label: "model(x)", detail: "先执行已注册的前置 hook，再进入 forward。"}
+  - {from: 1, to: 2, label: "mm(x, w)", detail: "分发器根据算子、输入和线程状态选择实现。此处开启了梯度记录。"}
+  - {from: 2, to: 3, label: "重新分发", detail: "包装层让下层实现计算矩阵乘，避免再次进入自己。"}
+  - {from: 3, to: 2, label: "返回结果", detail: "设备实现给出前向张量。"}
+  - {from: 2, to: 1, label: "关联反向节点", detail: "记录后续反向需要的输入及张量关系。"}
+  - {from: 1, to: 0, label: "交回输出", detail: "已有的后置 hook 有机会替换返回值。"}
+{{< /trace >}}
 
-2. **`_call_impl` 执行**（第 1783 行）：
-   - 如果没有任何 hook（`_forward_hooks`, `_backward_hooks` 等），直接调用 `self.forward(*args, **kwargs)`，这是最快路径。
-   - 如果存在 hook，按顺序执行：forward_pre_hook → forward → forward_hook → 注册 backward_hook。
-
-3. **算子调度**：`forward()` 中的每个 PyTorch 操作（如 `F.linear`、`torch.relu`）都会独立经过 Dispatcher 分发到对应设备的 kernel。这就是 **Eager Mode** 的核心特征 —— **逐算子执行**，每个操作立即计算并返回结果。
-
-4. **Autograd 记录**：在 Dispatcher 的 `Autograd*` dispatch key 层，每个需要求导的操作会记录一个 `autograd::Node`（也称 `Function`）到计算图中。每个 Node 保存了反向传播所需的 saved tensors 和 grad_fn。
-
-```mermaid
-sequenceDiagram
-    participant User as "用户代码"
-    participant Call as "Module.__call__"
-    participant Hooks as "Hook 系统"
-    participant Forward as "Module.forward"
-    participant Dispatch as "C10 Dispatcher"
-    participant Autograd as "Autograd 引擎"
-    participant Kernel as "ATen Kernel"
-
-    User->>Call: model(x)
-    Call->>Call: _wrapped_call_impl()
-    Call->>Call: _call_impl()
-    Call->>Hooks: 执行 forward_pre_hooks
-    Call->>Forward: self.forward(x)
-
-    loop 逐算子执行
-        Forward->>Dispatch: F.linear(x, weight, bias)
-        Dispatch->>Autograd: AutogradCPU dispatch key
-        Autograd->>Autograd: 记录 grad_fn 到计算图
-        Autograd->>Kernel: 调用实际计算 kernel
-        Kernel-->>Forward: 返回结果张量
-    end
-
-    Forward-->>Call: 返回 output
-    Call->>Hooks: 执行 forward_hooks
-    Call-->>User: 返回最终 output
-```
+图省略了绑定层。对照 [模块调用](/pytorch/03-core-modules/02-module-hooks-system/) 和 [分发器](/pytorch/03-core-modules/07-dispatcher-core/) 可以找到两处独立的控制点。
 
 ### 1.3 反向传播 - `loss.backward()` 的执行过程
 
-`loss.backward()` 触发自动微分引擎执行反向传播：
-
-1. **Python 入口**：`torch.Tensor.backward()` 调用 `torch.autograd.backward()`（`torch/autograd/__init__.py` 第 253 行），最终调用 `_engine_run_backward`。
-
-2. **C++ Engine 执行**：`torch::autograd::Engine`（`torch/csrc/autograd/engine.h` 第 130 行）是反向传播的核心调度器。`Engine::execute()` 方法执行以下操作：
-   - 从 loss 的 `grad_fn` 开始，**逆拓扑序遍历**计算图。
-   - 对每个 `Node`，调用其 `apply()` 方法计算局部梯度。
-   - 将梯度沿边传播给输入节点。
-   - 对于叶子节点（`requires_grad=True` 的参数），将梯度累加到 `.grad` 属性中。
-
-3. **多线程执行**：Engine 使用线程池来并行执行独立的反向节点。每个设备（CPU/CUDA）有各自的工作线程。CUDA 设备上的操作通过 CUDA stream 异步执行。
-
-4. **梯度累加**：对于叶子张量，梯度默认是**累加**而非替换的。这就是为什么需要在每次迭代前调用 `optimizer.zero_grad()`。
+回到标量例子，`loss.backward()` 从 1 开始沿计算图反传。平方的导数是 2w，因此 w=2 时，累加到 `w.grad` 的值为 4。反向执行器负责在依赖满足时安排各节点。
 
 ```mermaid
-sequenceDiagram
-    participant User as "用户代码"
-    participant Backward as "torch.autograd.backward"
-    participant Engine as "C++ Engine"
-    participant Node1 as "Node - CrossEntropyLoss"
-    participant Node2 as "Node - Linear"
-    participant Node3 as "Node - ReLU"
-    participant Leaf as "叶子节点 - Parameter"
-
-    User->>Backward: loss.backward()
-    Backward->>Engine: Engine::execute(root_edges)
-    Engine->>Engine: 逆拓扑排序计算图
-
-    Engine->>Node1: node.apply(grad_output)
-    Node1-->>Engine: 返回 grad_input
-
-    Engine->>Node2: node.apply(grad_output)
-    Node2->>Node2: 计算 weight.grad 和 bias.grad
-    Node2-->>Engine: 返回 grad_input
-
-    Engine->>Node3: node.apply(grad_output)
-    Node3-->>Engine: 返回 grad_input
-
-    Engine->>Leaf: 累加梯度到 param.grad
-    Engine-->>Backward: 反向传播完成
-    Backward-->>User: 返回
+flowchart TD
+    L["标量损失 · 种子 1"] --> S["平方的反向计算"]
+    S -->|"1 × 2w = 4"| A["AccumulateGrad"]
+    A --> W["写入 w.grad"]
 ```
+
+在叶张量上读取 `w.grad_fn` 得到 `None`。从 `loss.grad_fn.next_functions` 顺着边才会找到给叶张量累加梯度的节点。若同一变量用在两条分支，先看[两个贡献怎样合并](/pytorch/02-fundamentals/06-engine-execution/)。
 
 ### 1.4 参数更新 - `optimizer.step()` 的流程
 
-优化器的更新步骤相对直接：
-
-1. **`zero_grad()`**：遍历所有管理的参数，将 `.grad` 清零（或设为 `None`，取决于 `set_to_none` 参数）。
-
-2. **`step()`**：每个优化器（SGD、Adam 等）实现自己的 `step()` 方法（位于 `torch/optim/` 目录）。以 Adam 为例：
-   - 读取每个参数的 `.grad`。
-   - 更新 state 中的一阶矩估计（`exp_avg`）和二阶矩估计（`exp_avg_sq`）。
-   - 根据 Adam 公式计算更新量并 **in-place** 修改参数值。
-   - 多数优化器内部会根据设备类型调用融合 kernel（`torch/optim/_multi_tensor/` 或直接通过 `foreach` 算子）以提升性能。
+`optimizer.step()` 读取参数的 `.grad`。本例执行 `2 − 0.1 × 4 = 1.6`。带动量或 Adam 的更新还会读写优化器状态。[优化器教程](/pytorch/01-introduction/04-optimizer-tutorial/) 展示了各步骤留下的值。
 
 ---
 
@@ -207,37 +117,17 @@ Inductor（`torch/_inductor/compile_fx.py`）是 `torch.compile` 的默认后端
    - **GPU**：生成 Triton kernel 代码（`torch/_inductor/codegen/triton.py`），Triton 是一种 Python-like 的 GPU 编程语言，由编译器自动处理 tiling、内存合并等优化。
    - **CPU**：生成 C++/OpenMP kernel 代码（`torch/_inductor/codegen/cpp.py`），利用向量化指令（AVX2/AVX-512）和多线程并行。
 
-4. **编译与缓存**：生成的代码被编译为可执行的 kernel，并缓存到磁盘（默认在 `~/.cache/torch_inductor/`）以加速后续运行。
+4. **编译与缓存**：生成物可按配置存入磁盘缓存。定位本次使用的文件时，以 `TORCH_LOGS="output_code"` 输出的实际路径为准。
 
 ```mermaid
-flowchart LR
-    A["Python 源代码"] --> B["TorchDynamo"]
-    B --> |"字节码追踪"| C["FX Graph"]
-    C --> D["AOTAutograd"]
-    D --> |"前向/反向分割"| E["Forward Graph"]
-    D --> |"前向/反向分割"| F["Backward Graph"]
-    E --> G["Inductor"]
-    F --> G
-    G --> |"GPU 路径"| H["Triton Kernel"]
-    G --> |"CPU 路径"| I["C++ Kernel"]
-    H --> J["编译后代码"]
-    I --> J
-    J --> K["缓存与执行"]
-
-    subgraph dynamo["Dynamo 阶段"]
-        B
-        C
-    end
-    subgraph aot["AOTAutograd 阶段"]
-        D
-        E
-        F
-    end
-    subgraph inductor["Inductor 阶段"]
-        G
-        H
-        I
-    end
+flowchart TD
+    F["执行包装后的 Python 函数"] --> D["Dynamo 捕获 FX 图"]
+    D --> A{"需要求导吗？"}
+    A -->|"训练示例"| T["AOTAutograd 处理前向与反向"]
+    A -->|"仅推理"| I["处理前向图"]
+    T --> G["Inductor 调度与生成代码"]
+    I --> G
+    G --> X["调用生成的内核或已有算子库"]
 ```
 
 ### 2.4 Guard 机制 - 编译有效性守卫
@@ -249,82 +139,43 @@ flowchart LR
 - 闭包中捕获的 Python 变量值是否发生变化。
 - 全局配置状态是否改变。
 
-每次调用编译后的函数时，Guard 会首先被检查。如果所有 Guard 通过，直接执行缓存的编译代码；如果任何 Guard 失败，触发 **重编译（recompilation）**，Dynamo 重新追踪并编译新的版本。
+一次调用可以检查同一段代码已有的多个结果。某条目的条件不满足时，还会尝试其他候选。全部失配且允许继续编译时，才重新捕获。参见[长度从 4 变成 8 再回到 4](/pytorch/05-advanced-topics/06-guard-mechanism/)。
 
 ---
 
 ## 3. 训练循环状态机
 
-整个训练过程可以用一个状态机来描述，涵盖 Eager 和 Compiled 两种模式的差异：
+前向可以逐算子执行，也可以调用已编译的模型。两种路径都需要先得到本轮损失，再用反向产生的梯度更新参数。
 
-```mermaid
-stateDiagram-v2
-    [*] --> 初始化
-    初始化 --> 数据加载 : 模型和优化器就绪
-
-    state 训练循环 {
-        数据加载 --> 前向传播 : 获取 batch
-
-        state 前向传播 {
-            state fork_forward <<fork>>
-            [*] --> fork_forward
-            fork_forward --> Eager前向 : 无 torch.compile
-            fork_forward --> 编译前向 : 有 torch.compile
-
-            state Eager前向 {
-                [*] --> 逐算子Dispatch
-                逐算子Dispatch --> 逐算子Dispatch : 下一个算子
-                逐算子Dispatch --> [*]
-            }
-
-            state 编译前向 {
-                [*] --> Guard检查
-                Guard检查 --> 执行缓存Kernel : Guard 通过
-                Guard检查 --> 重编译 : Guard 失败
-                重编译 --> 执行缓存Kernel
-                执行缓存Kernel --> [*]
-            }
-        }
-
-        前向传播 --> 损失计算 : output
-        损失计算 --> 反向传播 : loss
-
-        state 反向传播 {
-            [*] --> Engine调度
-            Engine调度 --> 计算局部梯度
-            计算局部梯度 --> 累加到叶子节点
-            累加到叶子节点 --> [*]
-        }
-
-        反向传播 --> 参数更新 : gradients
-
-        state 参数更新 {
-            [*] --> 清零梯度
-            清零梯度 --> 计算更新量
-            计算更新量 --> 原地更新参数
-            原地更新参数 --> [*]
-        }
-
-        参数更新 --> 数据加载 : 下一个 iteration
-    }
-
-    训练循环 --> [*] : 训练结束
-```
+{{< stateboard >}}
+title: "普通 SGD 的一次更新"
+rows: ["执行阶段", "权重 w", "本次损失", "w.grad"]
+steps:
+  - title: "清旧梯度"
+    detail: "本例每个 batch 更新一次。"
+    cells: [["zero_grad"], ["2"], ["·"], ["None"]]
+    focus: [[3, 0]]
+  - title: "选择前向路径"
+    detail: "选择 eager 或已编译的同一计算，得到相同的损失。"
+    cells: [["前向"], ["2"], ["4"], ["None"]]
+    focus: [[2, 0]]
+  - title: "累加梯度"
+    detail: "平方的导数为 2w，权重仍未改变。"
+    cells: [["backward"], ["2"], ["4"], ["4"]]
+    focus: [[3, 0]]
+  - title: "使用梯度"
+    detail: "读取 4 后更新权重，保留已有梯度直到下一轮清零。"
+    cells: [["step"], ["1.6"], ["4"], ["4"]]
+    focus: [[1, 0]]
+{{< /stateboard >}}
 
 ---
 
 ## 4. Eager vs Compiled - 关键差异对比
 
-
-
 ### 4.1 执行粒度
 
-| 维度 | Eager Mode | Compiled Mode |
-|------|-----------|---------------|
-| **执行单元** | 单个算子 | 融合后的子图（多算子 kernel） |
-| **调度频率** | 每个算子都经过 Dispatcher | 整个子图一次调度 |
-| **Python 开销** | 每个算子都有 Python ↔ C++ 切换 | 仅在子图边界有 Python 交互 |
-| **内存分配** | 每个算子独立分配中间结果 | 融合 kernel 内部复用寄存器/共享内存 |
+Eager 按代码逐个发起操作。编译后，允许融合的运算可能合为一个内核，一张图也可能调用多个库函数。发生图中断时，程序还会回到 Python 继续执行。
 
 ### 4.2 Autograd 行为
 
@@ -336,12 +187,7 @@ stateDiagram-v2
 
 ### 4.3 性能特征
 
-| 维度 | Eager Mode | Compiled Mode |
-|------|-----------|---------------|
-| **首次执行** | 无额外开销 | 编译开销（秒级） |
-| **稳态性能** | 受限于算子调用开销 | 接近硬件峰值 |
-| **内存效率** | 中间结果多次分配释放 | 融合减少内存分配 |
-| **调试友好性** | 可逐行 pdb 调试 | 需要专用工具（TORCH_COMPILE_DEBUG） |
+分别记录首次耗时与固定输入预热后的耗时，先确认输出与梯度一致。编译时间、图中断和重复编译都会影响收益，不能只凭生成了代码就推断提速。
 
 ### 4.4 关键源码文件对照
 
@@ -383,16 +229,10 @@ Eager 模式下的计算图由 `autograd::Node`（`torch/csrc/autograd/function.
 
 - 每个 Node 实现 `apply()` 方法，计算局部雅可比 - 向量积。
 - Node 之间通过 `Edge`（`next_functions`）连接，形成反向计算图。
-- 叶子节点的 `grad_fn` 为 `AccumulateGrad`，负责将梯度累加到 `Tensor.grad`。
+- 叶张量的 `grad_fn` 为 `None`，指向它的反向边可连接 `AccumulateGrad`，由该节点更新 `.grad`。
 
 ---
 
 ## 6. 总结
 
-PyTorch 的执行流程可以简明概括为两条路径：
-
-- **Eager 路径**：Python → C++ Binding → Dispatcher → Kernel，每个算子独立执行，动态构建 Autograd 图，灵活但有性能开销。
-
-- **Compiled 路径**：Python → Dynamo 追踪 → FX Graph → AOTAutograd 分割 → Inductor 代码生成 → 优化 Kernel，以子图为单位执行，首次有编译开销但稳态性能更优。
-
-理解这两条路径的差异和交互点，是深入 PyTorch 源码分析的基础。后续模块文档将分别深入每个子系统的实现细节。
+对一次训练迭代，先检查损失的计算时刻，再看参数梯度是否仍然存在。若 eager 与编译后的执行差异来自输入条件，可从 [图捕获与后端代码生成](/pytorch/05-advanced-topics/01-compiler-stack-overview/) 的最小实验继续。

@@ -1,5 +1,6 @@
 ---
 title: "术语表"
+description: "查阅因果掩码、缓存追加、行归一化和精度转换的定义与数值示例。"
 weight: 1
 ---
 
@@ -19,13 +20,20 @@ weight: 1
 注意力沉积。指在滑动窗口注意力中，保留序列开头若干 token 的注意力连接，即使它们不在窗口范围内。`sink_token_length` 在所读版本中是 Hopper 内部 mask 结构的字段，FA2 的公开 `flash_attn_func` 没有这一参数。FA4 的 `learnable_sink` 则是参与归一化的每头 sink logit，与保留开头若干真实 token 的窗口语义不同。[Hopper mask](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/mask.h) · [FA4 接口](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/flash_attn/cute/interface.py)
 
 ### AppendKV
-追加 KV。在推理中将新的 K/V token 追加到已有的 KV Cache 中。`flash_attn_with_kvcache` 通过 `k` 和 `v` 参数实现原地更新。
+追加当前 token 的 K 和 V。调用方传入已有长度，接口原地写入，随后由调用方更新下一次调用的长度。见[跨页例子](/flashattention/06-advanced-features/02-kv-cache-inference/)。
 
 ### Block Table
 页表。Paged KV Cache 中用于记录每个序列使用了哪些物理页的索引表。形状为 `(batch_size, max_num_blocks_per_seq)`，`int32` 类型。
 
 ### Causal Masking
-因果遮蔽。限制位置 $i$ 只能注意到位置 $j \le i$ 的注意力模式。用于自回归语言模型。Flash Attention 中对齐到注意力矩阵的右下角。
+因果遮蔽。以 FA2 的右下对齐为例，查询行 i 可以读取满足 `j ≤ i + Sk − Sq` 的有效键。Sq 和 Sk 分别为查询、键长度。只有等长时才简化成 `j ≤ i`。
+
+| Sq=2、Sk=5 | 可见位置 | 项数 |
+| --- | --- | --- |
+| 第 0 行 | K0 至 K3 | 4 |
+| 第 1 行 | K0 至 K4 | 5 |
+
+在 [FAQ](/flashattention/08-appendix/03-faq/) 中用相同的显式布尔矩阵验证输出。
 
 ### ClusterShape
 集群形状。Hopper 架构中 Thread Block Cluster 的配置，用于 TMA 多播优化。常见值 `(1, 1, 1)` 或 `(2, 1, 1)`。
@@ -84,7 +92,7 @@ Warp Group 内重叠。一种流水线优化，在同一个 Consumer Warp Group 
 对数-求和-指数。Softmax 的副产品 $\text{LSE}_i = \log \sum_j \exp(S_{ij})$。在 Split-KV 合并和反向传播中使用。形状 `(batch, num_heads, seqlen_q)`。
 
 ### Max_offset
-最大偏移量。FP8 模式下的 Softmax 优化技巧。通过从 max 中减去固定偏移（默认 8），将 $e^{x-\max}$ 的范围从 $[0, 1]$ 扩展到 $[0, 256]$，提升 E4M3 表示精度。
+指数偏移。以 2 为底做指数时给指数加 8，权重就乘以 256。它能降低小权重舍入为零的概率，归一化需使用同一尺度。见 [E4M3FN 数字示例](/flashattention/06-advanced-features/04-fp8-support/)。
 
 ### MHA (Multi-Head Attention)
 多头注意力。标准 Transformer 注意力机制，Q/K/V 拥有相同数量的头。

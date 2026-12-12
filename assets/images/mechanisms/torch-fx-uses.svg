@@ -14,7 +14,7 @@
     <rect x="326" y="89" width="99" height="34" rx="4" class="idle"/><text x="375.5" y="111" class="label" text-anchor="middle">output</text>
     <path d="M99,107 L111,107" class="edge" marker-end="url(#torch-fx-uses-end)"/>
     <path d="M155 89 V76 H375 V86" class="edge" marker-end="url(#torch-fx-uses-end)"/>
-    <text x="18" y="212" class="note" text-anchor="start">output 读取 neg(x)</text>
+    <text x="18" y="212" class="note" text-anchor="start">x=2，output 读取 neg(x)，结果为 −2</text>
   </g>
   <g data-frame="1" display="none">
     <title>插入 abs</title>
@@ -28,7 +28,7 @@
     <path d="M99,107 L111,107" class="edge" marker-end="url(#torch-fx-uses-end)"/>
     <path d="M58 125 V142 H260 V128" class="edge" marker-end="url(#torch-fx-uses-end)"/>
     <path d="M155 89 V76 H375 V86" class="edge" marker-end="url(#torch-fx-uses-end)"/>
-    <text x="18" y="212" class="note" text-anchor="start">abs(x) 已插入，output 仍读取 neg</text>
+    <text x="18" y="212" class="note" text-anchor="start">新增 abs，output 仍读 neg，neg 有 1 个使用者</text>
   </g>
   <g data-frame="2" display="none">
     <title>迁移使用者</title>
@@ -42,7 +42,7 @@
     <path d="M99,107 L111,107" class="edge" marker-end="url(#torch-fx-uses-end)"/>
     <path d="M58 125 V142 H260 V128" class="edge" marker-end="url(#torch-fx-uses-end)"/>
     <path d="M261 89 V76 H375 V86" class="edge" marker-end="url(#torch-fx-uses-end)"/>
-    <text x="18" y="212" class="note" text-anchor="start">旧引用已改到 abs；neg 没有用户</text>
+    <text x="18" y="212" class="note" text-anchor="start">output 改读 abs，neg 的使用者数变为 0</text>
   </g>
   <g data-frame="3" display="none">
     <title>删除旧节点</title>
@@ -54,6 +54,6 @@
     <rect x="326" y="89" width="99" height="34" rx="4" class="fresh"/><text x="375.5" y="111" class="label" text-anchor="middle">output</text>
     <path d="M58 125 V142 H260 V128" class="edge" marker-end="url(#torch-fx-uses-end)"/>
     <path d="M261 89 V76 H375 V86" class="edge" marker-end="url(#torch-fx-uses-end)"/>
-    <text x="18" y="212" class="note" text-anchor="start">移除 neg，再生成 GraphModule.forward</text>
+    <text x="18" y="212" class="note" text-anchor="start">重新生成 forward 后，输入 2 得到 2</text>
   </g>
 </svg>

@@ -1,5 +1,6 @@
 ---
 title: "FX 图系统教程"
+description: "用同一表达式对照 Tracer.trace、symbolic_trace、Graph 与可运行的 GraphModule。"
 weight: 2
 ---
 
@@ -9,33 +10,26 @@ weight: 2
 
 ## 1. 概述
 
-当你编写一个 `nn.Module`，PyTorch 默认以**即时执行（eager）** 模式运行 —— 每行 Python 代码立即产出结果。这对调试友好，但编译器无法看到"全貌"，也就无法做跨算子的优化。
+一张 FX 图记录了操作和输入关系。要像模型一样执行它，需要持有图和生成代码的 GraphModule。下面两种入口对同一个函数工作，返回值类型不同。
 
-FX 解决的正是这个问题：它提供了一套 **Python-to-Python** 的变换工具链，能够将 `nn.Module` 的 `forward` 方法"录制"为一张中间表示（IR）图，然后在图上做分析或变换，最后再生成等价的 Python 代码。
+```python
+import torch
+from torch import fx
 
-```mermaid
-flowchart LR
-    subgraph user["用户代码"]
-        A["nn.Module\nforward()"]
-    end
+def f(x):
+    return (x + 1).relu()
 
-    subgraph fx["FX 工具链"]
-        B["symbolic_trace()\n符号追踪"]
-        C["Graph IR\n中间表示"]
-        D["图变换\n分析 / 优化"]
-        E["代码生成\nGraphModule.code"]
-    end
-
-    subgraph output["输出"]
-        F["变换后的\nGraphModule"]
-    end
-
-    A --> B --> C --> D --> E --> F
-
-    style user fill:#E8F4FD,stroke:#2196F3
-    style fx fill:#FFF3E0,stroke:#FF9800
-    style output fill:#E8F5E9,stroke:#4CAF50
+graph = fx.Tracer().trace(f)
+traced = fx.symbolic_trace(f)
+assert isinstance(graph, fx.Graph)
+assert isinstance(traced, fx.GraphModule)
+x = torch.tensor([-2., 3.])
+torch.testing.assert_close(traced(x), f(x))
+print(traced.graph)
+print(traced.code)
 ```
+
+打印结果应当包含输入、加一、relu 和返回值。下面再换成带参数的模块，观察如何引用子模块和权重。
 
 FX 的三大组件：
 
@@ -106,30 +100,18 @@ print(traced.code)
 
 ### 3.2 符号追踪的工作原理
 
-`symbolic_trace(m)` 等价于 `Tracer().trace(m)`。它的核心思想是**符号执行**：不使用真实张量，而是向 `forward()` 传入 `Proxy` 对象。`Proxy` 重载了所有算术、比较、属性访问等魔术方法，每次操作都会在内部的 `Graph` 上插入一个 `Node`。
+`Tracer().trace(m)` 产生 Graph。`symbolic_trace(m)` 还将图与根对象封装成 GraphModule。追踪时，Proxy 在遇到可记录的操作时把节点接到图中。
 
 > 源码位置：`torch/fx/_symbolic_trace.py`（第 258 行起 `Tracer` 类定义，第 1321 行 `symbolic_trace` 函数）
 
 {{< trace >}}
 title: "执行符号输入怎样记录一张 FX 图"
-actors: ["Python 函数", "Proxy", "FX Graph", "GraphModule"]
+actors: ["表达式", "Proxy", "Graph", "GraphModule"]
 steps:
-  - from: 0
-    to: 1
-    label: "接收占位输入"
-    detail: "对可追踪的 f(x)=x.sin()+1 调用 symbolic_trace，x 在追踪中由 Proxy 表示。"
-  - from: 1
-    to: 2
-    label: "记录 sin"
-    detail: "调用代理的 sin 方法，新增 call_method 节点；结果也由 Proxy 表示。"
-  - from: 1
-    to: 2
-    label: "记录加一"
-    detail: "把上一节点作为输入，建立 add 节点，随后添加 output。"
-  - from: 2
-    to: 3
-    label: "生成前向"
-    detail: "GraphModule 持有这张图，并能用真实张量执行生成的 forward。"
+  - {from: 0, to: 1, label: "接收 x", detail: "回到开篇函数 f，追踪器为形参建立占位节点。"}
+  - {from: 1, to: 2, label: "记录 x + 1", detail: "生成 call_function 节点，参数指向占位节点和常量 1。"}
+  - {from: 1, to: 2, label: "调用 relu", detail: "生成 call_method 节点，输入是刚才的加法结果。"}
+  - {from: 2, to: 3, label: "生成 forward", detail: "以 relu 结果为输出，实际传入 [-2,3] 得到 [0,4]。"}
 {{< /trace >}}
 
 ### 3.3 符号追踪的局限
@@ -185,36 +167,12 @@ traced.forward    # 由代码生成的可调用 forward 方法
 ### 4.3 Graph、Node 与 GraphModule 的关系
 
 ```mermaid
-flowchart TB
-    subgraph gm["GraphModule (nn.Module)"]
-        direction TB
-        G["Graph"]
-        CODE["code 属性\n(生成的 Python 代码)"]
-        FWD["forward 方法\n(从 code 编译)"]
-        PARAMS["原始模块的参数\nlinear.weight 等"]
-    end
-
-    subgraph graph_detail["Graph 内部"]
-        direction LR
-        N1["Node: placeholder\n(x)"]
-        N2["Node: get_attr\n(param)"]
-        N3["Node: call_function\n(add)"]
-        N4["Node: call_module\n(linear)"]
-        N5["Node: call_method\n(clamp)"]
-        N6["Node: output"]
-        N1 --> N3
-        N2 --> N3
-        N3 --> N4
-        N4 --> N5
-        N5 --> N6
-    end
-
-    G --> graph_detail
-    G -.->|"代码生成"| CODE
-    CODE -.->|"exec 编译"| FWD
-
-    style gm fill:#E8F4FD,stroke:#2196F3
-    style graph_detail fill:#FFF3E0,stroke:#FF9800
+flowchart TD
+    M["GraphModule"] --> G["graph · 节点与输入边"]
+    M --> F["forward · 可执行代码"]
+    G --> E["原地修改节点"]
+    E --> L["graph.lint 检查结构"]
+    L -->|"recompile"| F
 ```
 
 ---
@@ -276,30 +234,15 @@ graph():
 ```
 
 ```mermaid
-flowchart LR
-    subgraph opcodes["六种操作码在图中的角色"]
-        direction LR
-        PH["placeholder\n函数入口"]
-        GA["get_attr\n获取参数"]
-        CF["call_function\n调用函数"]
-        CM["call_module\n调用子模块"]
-        CME["call_method\n调用方法"]
-        OUT["output\n函数出口"]
-    end
-
-    PH -->|"数据流"| CF
-    GA -->|"数据流"| CF
-    CF --> CM
-    CM --> CME
-    CME --> OUT
-
-    style PH fill:#E8F4FD,stroke:#2196F3
-    style GA fill:#E8F4FD,stroke:#2196F3
-    style CF fill:#FFF3E0,stroke:#FF9800
-    style CM fill:#FFF3E0,stroke:#FF9800
-    style CME fill:#FFF3E0,stroke:#FF9800
-    style OUT fill:#E8F5E9,stroke:#4CAF50
+flowchart TD
+    A["placeholder · x"] --> C["call_function · add"]
+    B["get_attr · param"] --> C
+    C --> D["call_module · linear"]
+    D --> F["call_method · clamp"]
+    F --> G["output · 返回 clamp"]
 ```
+
+这个模块恰好用到六种操作码。开头的 f 没有子模块和参数，不会产生这里的 call_module 与 get_attr。
 
 ---
 
@@ -393,33 +336,7 @@ FX 诞生的初衷是：**在保留 Python 灵活性的前提下，提供编译�
 
 在 PyTorch 2.x 的编译栈中，FX Graph 是连接前端（Dynamo）和后端（Inductor）的**核心中间表示**。
 
-```mermaid
-flowchart TB
-    subgraph frontend["前端"]
-        A["用户代码\n@torch.compile"]
-        B["TorchDynamo\nPython 字节码分析"]
-    end
-
-    subgraph ir["中间表示"]
-        C["FX Graph\n(ATen-level IR)"]
-        D["图优化 Pass\n(Decomposition / Fusion)"]
-    end
-
-    subgraph backend["后端"]
-        E["Inductor\n代码生成"]
-        F["Triton kernel\n/ C++ kernel"]
-    end
-
-    A --> B
-    B -->|"捕获计算图"| C
-    C --> D
-    D --> E
-    E --> F
-
-    style frontend fill:#E8F4FD,stroke:#2196F3
-    style ir fill:#FFF3E0,stroke:#FF9800
-    style backend fill:#E8F5E9,stroke:#4CAF50
-```
+开头的 symbolic_trace 由调用者主动请求追踪。`torch.compile` 走的是 Dynamo 的 Python 帧捕获入口，也会向后端交付 FX 图。可以用[观测后端](/pytorch/05-advanced-topics/01-compiler-stack-overview/)查看具体交付内容。
 
 ### 8.1 Dynamo 如何生成 FX Graph
 

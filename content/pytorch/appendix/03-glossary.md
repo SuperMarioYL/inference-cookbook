@@ -1,11 +1,12 @@
 ---
 title: "术语表"
+description: "从 Autograd、Backward、Node 等术语回到可观察的 API 与实现位置。"
 weight: 3
 ---
 
 ## 概述
 
-本术语表收录了 PyTorch 源码分析中常见的专业术语和缩写，按字母顺序排列。
+遇到一个术语时，先看它描述的是数据结构、一次调用，还是执行这次调用的系统。以 `loss.backward()` 为例，Autograd 是系统，backward 发起一次计算，Node 表示这次计算中的一个反向操作。
 
 ## A
 
@@ -16,15 +17,15 @@ weight: 3
 提前编译，与 JIT（即时编译）相对。AOT Autograd 是 PyTorch 2.0 编译器栈的一部分。
 
 ### Autograd（自动微分）
-PyTorch 的自动求导系统，负责自动计算梯度。核心组件包括计算图、反向传播引擎。
+PyTorch 的自动求导系统。需要梯度时，前向记录[反向节点和依赖边](/pytorch/02-fundamentals/05-computational-graph/)，反向由[执行器](/pytorch/02-fundamentals/06-engine-execution/)处理。
 
 ## B
 
 ### Backward（反向传播）
-从损失函数开始，沿计算图反向计算梯度的过程。
+从输出梯度沿依赖返回输入。标量损失可直接用 `loss.backward()`，需要查看梯度累加时机可查[反向断点](/pytorch/04-code-walkthrough/01-backward-codepath-debug/)。
 
 ### Boxing（装箱）
-将具体类型的参数转换为通用类型（如 IValue）的过程，用于算子分发系统。
+将具体类型的参数转换为统一值表示，例如 IValue。它解决调用约定问题，选择实现另看[分发与键过滤](/pytorch/04-code-walkthrough/09-boxing-and-fallthrough/)。
 
 ## C
 

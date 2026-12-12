@@ -1,6 +1,9 @@
 for (const figure of document.querySelectorAll("[data-mechanism]")) {
-  const frames = [...figure.querySelectorAll("svg [data-frame]")];
-  const events = [...figure.querySelectorAll("svg [data-event]")];
+  // Keep 15-unit labels readable without forcing small diagrams to scroll.
+  const svg = figure.querySelector("svg");
+  svg.style.minWidth = Math.ceil(svg.viewBox.baseVal.width * 0.81) + "px";
+  const frames = [...svg.querySelectorAll("[data-frame]")];
+  const events = [...svg.querySelectorAll("[data-event]")];
   const captions = [...figure.querySelectorAll("figcaption li")];
   const controls = figure.querySelector(".mechanism-controls");
   const counter = controls.querySelector(".step-counter");

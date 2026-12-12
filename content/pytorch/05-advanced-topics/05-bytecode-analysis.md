@@ -1,8 +1,21 @@
 ---
 title: "字节码分析机制"
+description: "逐条观察 x+y 再乘 2 的字节码、符号操作数栈和 FX 节点，区分局部赋值与张量运算。"
 weight: 5
 ---
 
+把张量 x 和 y 相加，叫作 z，再让 z 乘 2。哪一步会给 FX 图增加节点？先用当前解释器查看实际指令。不同 Python 版本可能合并加载指令，后文按逻辑动作逐步解释。
+
+```python
+import dis
+
+def f(x, y):
+    z = x + y
+    z = z * 2
+    return z
+
+dis.dis(f)
+```
 
 ---
 
@@ -20,13 +33,11 @@ TorchDynamo 的编译流程中，**符号执行**（Symbolic Execution）是最�
 | `SideEffects` | `torch/_dynamo/side_effects.py` | 追踪副作用（对象突变），保证编译正确性 |
 
 ```mermaid
-flowchart LR
-    A["Python 字节码"] --> B["InstructionTranslator"]
-    B --> C["VariableTracker 符号栈"]
-    B --> D["OutputGraph / FX 图"]
-    B --> E["SideEffects 副作用追踪"]
-    D --> F["Backend 编译器"]
-    E --> G["代码生成 - 突变回放"]
+flowchart TD
+    A["加载 x、y 的符号值"] --> S["栈顶依次是 x、y"]
+    S --> B["加法弹出两个操作数"]
+    B --> G["OutputGraph 记录 add"]
+    G --> R["将结果代理压回栈"]
 ```
 
 ---
@@ -77,44 +88,11 @@ Dynamo 的目标就是将 Python 字节码中的张量操作转化为这种 FX �
 
 ### 3.1 类层次结构
 
-```mermaid
-classDiagram
-    class BytecodeDispatchTableMeta {
-        +dispatch_table: list
-        +__init__(cls, name, bases, dct)
-    }
-    class InstructionTranslatorBase {
-        +output: OutputGraph
-        +symbolic_locals: dict
-        +symbolic_globals: dict
-        +stack: list~VariableTracker~
-        +instruction_pointer: int
-        +block_stack: list
-        +instructions: list~Instruction~
-        +step() bool
-        +run()
-        +push(val)
-        +pop()
-        +call_function(fn, args, kwargs)
-        +LOAD_FAST(inst)
-        +STORE_FAST(inst)
-        +CALL(inst)
-    }
-    class InstructionTranslator {
-        +one_graph: bool
-        +export: bool
-        +_return(inst)
-        +RETURN_VALUE(inst)
-    }
-    class InliningInstructionTranslator {
-        +inline_call(parent, fn, args, kwargs)$
-        +RETURN_VALUE(inst)
-    }
-
-    BytecodeDispatchTableMeta <|-- InstructionTranslatorBase : metaclass
-    InstructionTranslatorBase <|-- InstructionTranslator
-    InstructionTranslatorBase <|-- InliningInstructionTranslator
-```
+| 位置 | 本例的观察点 |
+| --- | --- |
+| InstructionTranslatorBase | 取出下一条指令 |
+| dispatch_table | 按操作码找到处理函数 |
+| 对应加法处理 | 读取两个符号输入并创建输出代理 |
 
 **`BytecodeDispatchTableMeta`**（元类）在类创建时为每个子类安装一个 `dispatch_table`，这是一个 256 项的列表，将 opcode 直接映射到对应的处理方法。这种设计避免了运行时字符串查找，显著提高了分发效率：
 
@@ -131,19 +109,12 @@ cls.dispatch_table = [dispatch_table.get(i) for i in range(2**8)]
 
 `InstructionTranslatorBase` 维护的关键状态如下：
 
-```
-InstructionTranslatorBase
-  |
-  |-- output: OutputGraph            # 持有 FX 图、side_effects、编译入口
-  |-- symbolic_locals: dict          # 符号化的局部变量表 (name -> VariableTracker)
-  |-- symbolic_globals: dict         # 符号化的全局变量表
-  |-- stack: list[VariableTracker]   # 符号化的操作数栈
-  |-- instructions: list[Instruction]# 待处理的字节码指令序列
-  |-- instruction_pointer: int       # 当前指令位置
-  |-- block_stack: list              # 异常处理/with 块栈
-  |-- inline_depth: int              # 当前内联深度
-  |-- current_speculation            # 投机执行状态（用于 graph break 回滚）
-```
+| 字段 | LOAD_FAST x 之前 | 之后 |
+| --- | --- | --- |
+| 指令位置 | 指向本次加载 | 推进到后续指令 |
+| symbolic_locals | 保存 x、y | 仍然保存 x、y |
+| stack | 空 | 顶端为 x 的符号对象 |
+| OutputGraph | 已有输入 | 没有新增算术节点 |
 
 其中 `symbolic_locals` 和 `stack` 是最重要的两个数据结构。它们共同构成了对 CPython 执行状态的符号化镜像。
 
@@ -165,20 +136,14 @@ def run(self) -> None:
 
 ```mermaid
 flowchart TD
-    A["step() 入口"] --> B{"instruction_pointer\n 是否为 None?"}
-    B -- "是" --> C["返回 False - 退出"]
-    B -- "否" --> D["获取当前指令\ninst = instructions[ip]\nip += 1"]
-    D --> E{"栈为空 且\n可编译部分图 且\n图非空?"}
-    E -- "是" --> F["创建投机执行检查点"]
-    E -- "否" --> G["更新 block_stack"]
-    F --> G
-    G --> H["dispatch_table[opcode](self, inst)"]
-    H --> I{"执行成功?"}
-    I -- "是" --> J["返回 not should_exit"]
-    I -- "Unsupported" --> K{"one_graph\n或 error_on_graph_break?"}
-    K -- "是" --> L["抛出异常"]
-    K -- "否" --> M["回滚到检查点\nstep_graph_break"]
-    I -- "ReturnValueOp" --> N["返回 False"]
+    A["取下一条指令"] --> B{"逻辑操作"}
+    B -->|"LOAD_FAST"| C["查局部表并压栈"]
+    B -->|"张量加法"| D["弹出两项并记录 add"]
+    B -->|"STORE_FAST"| E["弹栈并更新局部名"]
+    C --> A
+    D --> A
+    E --> A
+    B -->|"RETURN_VALUE"| F["处理返回值与图输出"]
 ```
 
 关键分发逻辑只有一行代码：
@@ -264,28 +229,14 @@ def _return(self, inst: Instruction) -> None:
 
 当符号执行遇到无法处理的情况时（如调用无法追踪的 C 扩展函数），Dynamo 需要执行 **graph break**——将已经追踪到的部分编译为一个子图，然后让剩余代码回退到 Python 解释器执行。
 
-```mermaid
-sequenceDiagram
-    participant TX as InstructionTranslator
-    participant Spec as SpeculationLog
-    participant OG as OutputGraph
-
-    TX->>TX: step() - 检测到栈为空且图非空
-    TX->>Spec: speculate() 创建检查点
-    Spec-->>TX: SpeculationEntry
-
-    TX->>TX: 继续执行后续指令...
-    TX->>TX: 遇到 Unsupported 异常
-
-    alt 存在检查点
-        TX->>Spec: fail_and_restart_analysis()
-        Spec->>TX: 回滚到检查点状态
-        TX->>OG: compile_subgraph() 编译已有部分
-        OG->>OG: 生成恢复代码（resume function）
-    else 无检查点
-        TX->>TX: 设置 skip_frame 并抛出异常
-    end
-```
+{{< trace >}}
+title: "在不能继续追踪的位置分段"
+actors: ["解释器", "投机记录", "输出图"]
+steps:
+  - {from: 0, to: 1, label: "记录可恢复位置", detail: "假设在已有张量计算后遇到不能追踪的 Python 操作。"}
+  - {from: 1, to: 0, label: "回到对应位置", detail: "如果这条路径允许重新分析，则按记录选择分段点。"}
+  - {from: 0, to: 2, label: "提交可捕获前缀", detail: "允许图中断时可以交回 Python 执行边界操作。整图模式不能这样分段。"}
+{{< /trace >}}
 
 投机执行的核心思想是：在栈为空时（这些位置是安全的分割点），Dynamo 会保存当前状态作为检查点。如果后续遇到 graph break，可以回滚到最近的检查点，将之前已追踪的部分编译出来，并生成**恢复函数**（resume function）来继续执行剩余代码。
 
@@ -318,77 +269,11 @@ class VariableTracker(metaclass=VariableTrackerMeta):
 
 ### 4.2 类继承体系
 
-```mermaid
-classDiagram
-    class VariableTracker {
-        +source: Source
-        +mutation_type: MutationType
-        +clone(**kwargs)
-        +as_proxy() Proxy
-        +python_type() type
-        +as_python_constant()
-        +call_function(tx, args, kwargs)
-        +var_getattr(tx, name)
-        +reconstruct(codegen)
-    }
-
-    class TensorVariable {
-        +proxy: fx.Proxy
-        +dtype: torch.dtype
-        +device: torch.device
-        +ndim: int
-        +size: tuple
-        +requires_grad: bool
-    }
-
-    class ConstantVariable {
-        +value: Any
-        +as_python_constant()
-    }
-
-    class ListVariable {
-        +items: list~VariableTracker~
-        +call_method(tx, name, args, kwargs)
-    }
-
-    class ConstDictVariable {
-        +items: dict
-    }
-
-    class UserDefinedObjectVariable {
-        +value: Any
-        +var_getattr(tx, name)
-    }
-
-    class BuiltinVariable {
-        +fn: callable
-        +call_function(tx, args, kwargs)
-    }
-
-    class UserFunctionVariable {
-        +fn: FunctionType
-        +call_function(tx, args, kwargs)
-    }
-
-    class SymNodeVariable {
-        +proxy: fx.Proxy
-        +sym_num: SymTypes
-    }
-
-    class NNModuleVariable {
-        +module: nn.Module
-    }
-
-    VariableTracker <|-- TensorVariable
-    VariableTracker <|-- ConstantVariable
-    VariableTracker <|-- ListVariable
-    VariableTracker <|-- ConstDictVariable
-    VariableTracker <|-- UserDefinedObjectVariable
-    VariableTracker <|-- BuiltinVariable
-    VariableTracker <|-- UserFunctionVariable
-    VariableTracker <|-- SymNodeVariable
-    VariableTracker <|-- NNModuleVariable
-```
+| 对象 | 本例的值 | 参与计算的方式 |
+| --- | --- | --- |
+| TensorVariable | x、y | 使用代理创建加法节点 |
+| ConstantVariable | 2 | 乘法的字面量参数 |
+| 结果的符号对象 | z | 先指向加法结果，再指向乘法结果 |
 
 ### 4.3 TensorVariable - FX 图节点的桥梁
 
@@ -396,7 +281,9 @@ classDiagram
 
 > 源文件：`torch/_dynamo/variables/tensor.py`
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 class TensorVariable(VariableTracker):
     """A torch.Tensor input or an intermediate value in the FX graph"""
 
@@ -411,23 +298,7 @@ class TensorVariable(VariableTracker):
 
 当一个 `TensorVariable` 参与运算时（如 `x + y`），其 `call_function` 逻辑最终会调用 `OutputGraph.create_proxy()` 来在 FX 图中创建一个 `call_function` 节点，并返回一个新的 `TensorVariable` 包裹新生成的 Proxy。
 
-{{< trace >}}
-title: "两个 TensorVariable 怎样产生加法节点"
-actors: ["解释循环", "符号张量", "OutputGraph", "新变量"]
-steps:
-  - from: 0
-    to: 1
-    label: "遇到加法"
-    detail: "Python 表达式 x+y 的操作数在追踪器中由 TensorVariable 表示。"
-  - from: 1
-    to: 2
-    label: "记录调用"
-    detail: "可追踪的张量加法把对应 FX 代理作为输入，进入当前图。"
-  - from: 2
-    to: 3
-    label: "包装结果"
-    detail: "新 FX 节点成为结果变量的代理，后续字节码继续使用结果而无需读取真实元素值。"
-{{< /trace >}}
+加法将两个符号输入交给 OutputGraph，新建一个 `operator.add` 节点并将其代理压栈。紧接着的赋值只改变局部变量表，完整记录见第 7 节。
 
 `TensorVariable` 还缓存了大量元数据（dtype, device, ndim, size, stride 等），这些信息从 `FakeTensor` 上提取。这使得很多属性查询（如 `x.dtype`、`x.shape`）可以直接在编译期求值，不需要插入 FX 节点。
 
@@ -451,19 +322,11 @@ class ConstantVariable(VariableTracker):
 
 每个 `VariableTracker` 的 `mutation_type` 属性决定了 Dynamo 如何处理对该值的修改。这是一个精巧的两维分类：
 
-```mermaid
-flowchart TD
-    subgraph mt["MutationType 分类体系"]
-        A["MutationType"] --> B["ValueMutation\n(值本身可变)"]
-        A --> C["AttributeMutation\n(属性可变)"]
-
-        B --> D["ValueMutationNew\n新建的值\n(如 list comprehension 中创建的列表)"]
-        B --> E["ValueMutationExisting\n已有的值\n(如函数参数中传入的列表)"]
-
-        C --> F["AttributeMutationNew\n新建的对象\n(如函数内 new 出的对象)"]
-        C --> G["AttributeMutationExisting\n已有的对象\n(如 self 参数)"]
-    end
-```
+| 对象来源 | 例子 | 需要保留的行为 |
+| --- | --- | --- |
+| 调用者传入列表 | items.append(z) | 返回后调用者仍能观察追加结果 |
+| 函数内部临时列表 | tmp.append(z) | 是否可见取决于对外引用与返回值 |
+| 已有对象属性 | obj.value=z | 跟踪写入对象和写入顺序 |
 
 副作用是否需要回放，取决于对象何时创建。
 
@@ -493,7 +356,9 @@ flowchart TD
 
 ### 5.2 核心结构
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 class OutputGraph(OutputGraphCommon):
     """
     Wrapper class to hold outputs of InstructionTranslator.
@@ -525,7 +390,9 @@ def create_proxy(self, *args, **kwargs) -> torch.fx.Proxy:
 
 `SubgraphTracer.create_proxy()` 的核心逻辑：
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 # SubgraphTracer._create_proxy()
 def _create_proxy(self, kind, target, args, kwargs, name=None, ...):
     # 如果在嵌套 HOP 中，需要将自由变量提升为子图输入
@@ -547,15 +414,10 @@ def _create_proxy(self, kind, target, args, kwargs, name=None, ...):
 
 ```mermaid
 flowchart TD
-    A["compile_subgraph() 入口"] --> B["清理图 - cleanup_graph()"]
-    B --> C["创建 GraphModule"]
-    C --> D["插入运行时断言\ninsert_deferred_runtime_asserts"]
-    D --> E["call_user_compiler(gm, example_inputs)"]
-    E --> F{"编译成功?"}
-    F -- "是" --> G["生成调用已编译函数的字节码"]
-    F -- "否 (可恢复)" --> H["graph break - 生成恢复代码"]
-    G --> I["生成 side_effects 回放代码"]
-    I --> J["生成恢复栈和局部变量的代码"]
+    A["确定前缀图的输入与输出"] --> B["构造 GraphModule"]
+    B --> C["调用后端获得可执行对象"]
+    C --> D["生成对应调用"]
+    D --> E["恢复后续代码需要的变量与栈"]
 ```
 
 ### 5.5 call_user_compiler - 调用后端编译器
@@ -596,26 +458,7 @@ class SideEffects:
 
 ### 6.3 追踪流程
 
-```mermaid
-flowchart TD
-    subgraph track["副作用追踪流程"]
-        A["检测到对象突变"] --> B{"对象是 New\n还是 Existing?"}
-
-        B -- "Existing" --> C["track_object_existing()\n标记 AttributeMutationExisting"]
-        B -- "New" --> D["track_object_new()\n标记 AttributeMutationNew"]
-
-        C --> E["store_attr(item, name, value)\n记录属性修改"]
-        D --> E
-
-        E --> F["编译完成后"]
-
-        F --> G{"对象是 Existing?"}
-        G -- "是" --> H["生成回放代码\nsetattr(obj, name, value)"]
-        G -- "否" --> I{"对象是否逃逸?"}
-        I -- "是" --> J["生成重建代码"]
-        I -- "否" --> K["优化掉 - 无需回放"]
-    end
-```
+沿第 4 节的列表例子看，保留副作用需要跟踪是哪一个列表、追加了哪个值以及之后谁能读到它。只要返回后仍有外部观察者，就不能仅因为没有新增 FX 节点而省去修改。
 
 ### 6.4 关键方法
 
@@ -671,86 +514,20 @@ def store_attr(self, item, name, value):
 
 ## 7. 完整符号执行流程
 
-下面以一个具体的例子串联所有组件：
+以下将开篇函数拆成独立的加载、运算和赋值。表中不计输入占位节点，栈顶在最右侧。A 表示 x+y，B 表示 A×2。
 
-```python
-@torch.compile
-def f(x, y):
-    z = x + y
-    z = z * 2
-    return z
-```
-
-对应的字节码（Python 3.11+）：
-
-```
-LOAD_FAST     x
-LOAD_FAST     y
-BINARY_OP     ADD
-STORE_FAST    z
-LOAD_FAST     z
-LOAD_CONST    2
-BINARY_OP     MULTIPLY
-STORE_FAST    z
-LOAD_FAST     z
-RETURN_VALUE
-```
-
-```mermaid
-sequenceDiagram
-    participant BC as 字节码序列
-    participant TX as InstructionTranslator
-    participant SL as symbolic_locals
-    participant STK as stack
-    participant OG as OutputGraph/FX
-
-    Note over TX: 初始化 - x, y 为 TensorVariable
-
-    BC->>TX: LOAD_FAST x
-    TX->>SL: 查找 "x"
-    SL-->>TX: TensorVariable(proxy=x)
-    TX->>STK: push(TV_x)
-
-    BC->>TX: LOAD_FAST y
-    TX->>SL: 查找 "y"
-    SL-->>TX: TensorVariable(proxy=y)
-    TX->>STK: push(TV_y)
-
-    BC->>TX: BINARY_OP ADD
-    TX->>STK: pop() -> TV_y, pop() -> TV_x
-    TX->>OG: create_proxy("call_function",\n operator.add, (x_proxy, y_proxy))
-    OG-->>TX: new_proxy_z1
-    TX->>STK: push(TensorVariable(proxy=z1))
-
-    BC->>TX: STORE_FAST z
-    TX->>STK: pop() -> TV_z1
-    TX->>SL: symbolic_locals["z"] = TV_z1
-
-    BC->>TX: LOAD_FAST z
-    TX->>SL: 查找 "z"
-    TX->>STK: push(TV_z1)
-
-    BC->>TX: LOAD_CONST 2
-    TX->>STK: push(ConstantVariable(2))
-
-    BC->>TX: BINARY_OP MULTIPLY
-    TX->>STK: pop() -> CV_2, pop() -> TV_z1
-    TX->>OG: create_proxy("call_function",\n operator.mul, (z1_proxy, 2))
-    OG-->>TX: new_proxy_z2
-    TX->>STK: push(TensorVariable(proxy=z2))
-
-    BC->>TX: STORE_FAST z
-    TX->>STK: pop() -> TV_z2
-    TX->>SL: symbolic_locals["z"] = TV_z2
-
-    BC->>TX: LOAD_FAST z
-    TX->>STK: push(TV_z2)
-
-    BC->>TX: RETURN_VALUE
-    TX->>OG: compile_subgraph()
-    OG->>OG: call_user_compiler(gm, inputs)
-    Note over OG: 生成编译后的代码
-```
+| 指令动作 | 操作数栈 | 局部 z | 新算术节点 |
+| --- | --- | --- | --- |
+| LOAD_FAST x | x | 未绑定 | 无 |
+| LOAD_FAST y | x，y | 未绑定 | 无 |
+| BINARY_OP 加法 | A | 未绑定 | add |
+| STORE_FAST z | 空 | A | 无 |
+| LOAD_FAST z | A | A | 无 |
+| LOAD_CONST 2 | A，2 | A | 无 |
+| BINARY_OP 乘法 | B | A | mul |
+| STORE_FAST z | 空 | B | 无 |
+| LOAD_FAST z | B | B | 无 |
+| RETURN_VALUE | 空 | B | 无 |
 
 最终生成的 FX 图：
 
@@ -836,8 +613,6 @@ torch._logging.set_logs(bytecode=True, graph_code=True)
 
 ## 9. 小结
 
-
-
 | 组件 | 核心思想 | 关键入口方法 |
 |------|---------|-------------|
 | **InstructionTranslator** | 用 dispatch table 逐条模拟字节码 | `step()`, `run()` |
@@ -845,33 +620,7 @@ torch._logging.set_logs(bytecode=True, graph_code=True)
 | **OutputGraph** | 通过 Proxy 机制将张量操作记录为 FX 图 | `create_proxy()`, `compile_subgraph()` |
 | **SideEffects** | 缓冲对 Python 对象的修改并在图执行后回放 | `store_attr()`, `track_object_*()` |
 
-这四个组件协同工作，使 Dynamo 能够将任意 Python 代码中的张量计算提取为高效可优化的 FX 图，同时保持非张量部分的语义正确性。理解这些组件的交互方式，是深入 PyTorch 编译器开发的基础。
-
-```mermaid
-flowchart TB
-    subgraph frame["Python 帧被 Dynamo 捕获"]
-        A["convert_frame"] --> B["InstructionTranslator 初始化"]
-        B --> C["符号执行 - run() / step()"]
-    end
-
-    subgraph exec["符号执行循环"]
-        C --> D["取指令 dispatch_table[opcode]"]
-        D --> E{"指令类型"}
-        E -- "LOAD/STORE" --> F["操作 symbolic_locals / stack"]
-        E -- "张量运算" --> G["OutputGraph.create_proxy()"]
-        E -- "函数调用" --> H["VariableTracker.call_function()"]
-        E -- "对象突变" --> I["SideEffects.store_attr()"]
-        E -- "RETURN" --> J["compile_subgraph()"]
-        E -- "不支持" --> K["Graph Break"]
-    end
-
-    subgraph compile["编译输出"]
-        J --> L["构建 GraphModule"]
-        L --> M["call_user_compiler()"]
-        M --> N["后端编译器\n(Inductor / AOTAutograd)"]
-        N --> O["生成优化后的代码"]
-    end
-```
+对应开头的函数，两个 STORE 都只更新局部名字，两个算术操作分别创建 add 和 mul。打印自己的反汇编时，先辨认这些逻辑步骤，再对照本版本如何组合加载与存储。
 
 ---
 
@@ -902,3 +651,5 @@ flowchart TB
 4. **图构建**：研究 `OutputGraph.create_proxy()` 和 `SubgraphTracer` 的交互
 5. **正确性**：分析 `SideEffects` 如何保证突变回放的正确性
 6. **高阶**：研究 graph break、投机执行和 HigherOrderOperator 处理
+
+从 [symbolic_convert.py](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/_dynamo/symbolic_convert.py) 找到 InstructionTranslator，再跟随单条指令进入相应处理函数。

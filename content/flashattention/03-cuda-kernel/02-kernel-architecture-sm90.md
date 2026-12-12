@@ -1,7 +1,10 @@
 ---
 title: "SM90 内核架构解析"
+description: "从 V 和 O 的共享地址重用追踪 K 缓冲交替、Q 覆盖许可和工作项边界。"
 weight: 2
 ---
+
+共享内存能否重用，取决于上一次读取有没有完成。这里分别看三种情况。一段地址由 V 交给输出 O，两个 K 槽交替搬入新块，相邻工作项先后把 Q 放进同一位置。每种重用都要找到自己的完成信号。
 
 ## 目录
 
@@ -126,20 +129,20 @@ static constexpr int mainloop_smem_padding = mainloop_smem_padding_ < 0 ? 0 : ma
 
 {{< stateboard >}}
 title: "同一片共享内存在两个阶段改作何用"
-rows: ["工作阶段", "共享区域", "占用者"]
+rows: ["示意地址", "存放数据", "可否改写"]
 steps:
-  - title: "主循环载入 V"
-    detail: "图中只跟踪可复用的那段地址。主循环仍需用 V tile 完成 PV。"
-    cells: [["主循环"], ["V tile"], ["PV"]]
-    focus: [[1, 0], [2, 0]]
-  - title: "最后一块消费完毕"
-    detail: "相关线程完成对 V 的读取并按内核同步后，原来的 V 数据不再需要。"
-    cells: [["交接"], ["可复用"], ["同步"]]
-    focus: [[1, 0], [2, 0]]
-  - title: "进入 epilogue"
-    detail: "采用共享内存写回的变体把转换后的 O 放进重叠区域，再写出。"
-    cells: [["epilogue"], ["O tile"], ["写回"]]
-    focus: [[1, 0], [2, 0]]
+  - title: "还在计算 PV"
+    detail: "这里只追踪 V 和 O 布局重叠的一段，四格代表地址区间。"
+    cells: [["0", "1", "2", "3"], ["V₀", "V₁", "V₂", "V₃"], ["否", "否", "否", "否"]]
+    focus: [[1, 0], [1, 1], [1, 2], [1, 3]]
+  - title: "同步完成"
+    detail: "最后一次读取结束且同步条件满足，才能覆盖。"
+    cells: [["0", "1", "2", "3"], ["·", "·", "·", "·"], ["是", "是", "是", "是"]]
+    focus: [[2, 0], [2, 1], [2, 2], [2, 3]]
+  - title: "安排写回"
+    detail: "采用共享内存中转的实现将结果放到同一段地址。"
+    cells: [["0", "1", "2", "3"], ["O₀", "O₁", "O₂", "O₃"], ["否", "否", "否", "否"]]
+    focus: [[1, 0], [1, 1], [1, 2], [1, 3]]
 {{< /stateboard >}}
 
 **为什么 smem_o 要与 smem_v 对齐？**
@@ -302,6 +305,8 @@ if constexpr (Use_TMA_KV) {
 
 ### 4.3 Pipeline 操作流程
 
+槽 0 的再次写入取决于 K0 已读完，槽 1 则独立搬入 K1。具体交错见[双缓冲时间轴](/flashattention/03-cuda-kernel/01-gpu-programming-basics/)。
+
 {{< stateboard >}}
 title: "双缓冲 stage 怎样交替复用"
 rows: ["stage 0", "stage 1", "计算组"]
@@ -446,27 +451,14 @@ Arch: {80, 90} × Element: {FP16, BF16, FP8} × HeadDim: {64, 128, 192, 256}
 为了控制编译时间和二进制大小，Flash Attention 使用条件编译宏（如 `FLASHATTENTION_DISABLE_HDIM256`）禁用不常用的变体。
 
 ```mermaid
-graph TB
-    subgraph dispatch["运行时 → 编译时分发"]
-        RT["运行时参数"]
-        RT --> ARCH{"Arch?"}
-        ARCH -->|"SM90"| SM90["SM90 路径"]
-        ARCH -->|"SM80"| SM80["SM80 路径"]
-
-        SM90 --> DTYPE{"Element?"}
-        DTYPE -->|"FP16"| FP16["FP16 内核"]
-        DTYPE -->|"BF16"| BF16["BF16 内核"]
-        DTYPE -->|"FP8"| FP8["FP8 内核"]
-
-        FP16 --> HDIM{"HeadDim?"}
-        HDIM -->|"≤64"| H64["d=64 模板"]
-        HDIM -->|"≤128"| H128["d=128 模板"]
-        HDIM -->|"≤256"| H256["d=256 模板"]
-
-        H128 --> FEAT{"Split × PagedKV × ..."}
-        FEAT --> KERNEL["具体内核实例"]
-    end
+flowchart TD
+    A["示例 · SM90 稠密前向"] --> B["核对 FP16 类型与头维 128"]
+    B --> C["检查因果、分页与拆分配置"]
+    C --> D["匹配已实例化的模板"]
+    D --> E["确定 tile、调度和流水线"]
 ```
+
+具体组合受构建开关限制。查 [Hopper 启动模板](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/flash_fwd_launch_template.h) 时要同时带上这些输入。
 
 ---
 
@@ -487,16 +479,16 @@ enum class FwdNamedBarriers {
 
 **QueryEmpty 屏障的工作流**：
 
-```
-Tile 0:
-  Producer → 加载 Q_0 到 smem_q
-  Producer → signal barrier_Q（Q_0 就绪）
-  Consumer → wait barrier_Q → 使用 Q_0 → signal QueryEmpty（Q_0 已消费）
-
-Tile 1:
-  Producer → wait QueryEmpty → 加载 Q_1 到 smem_q（覆盖 Q_0）
-  ...
-```
+{{< trace >}}
+title: "从 Q0 交接到 Q1"
+actors: ["生产组", "计算组"]
+steps:
+  - {from: 0, to: 0, label: "装入 Q0", detail: "目标是这组查询共用的 smem_q。"}
+  - {from: 0, to: 1, label: "barrier_Q 就绪", detail: "搬运完成，允许计算组开始读取。"}
+  - {from: 1, to: 1, label: "处理 Q0", detail: "后续可见 KV 都可能继续读取同一份 Q。"}
+  - {from: 1, to: 0, label: "QueryEmpty", detail: "Q0 不再被使用，同一块地址允许覆盖。"}
+  - {from: 0, to: 0, label: "写入 Q1", detail: "将下一项查询数据放到 smem_q。"}
+{{< /trace >}}
 
 ### 7.2 反向内核的命名屏障
 
@@ -575,24 +567,13 @@ void operator()(Params const& params, char* smem_buf) {
 
 {{< trace >}}
 title: "一个 Hopper tile 在内核中遇到哪些角色"
-actors: ["调度器", "搬运组", "计算组", "输出"]
+actors: ["调度器", "搬运组", "计算组", "写回"]
 steps:
-  - from: 0
-    to: 1
-    label: "取下一个工作项"
-    detail: "工作项指定 Q 块、head 和 batch；mask、边界决定本次要访问多少 K/V 块。"
-  - from: 1
-    to: 2
-    label: "交付共享缓冲"
-    detail: "数据到齐后，消费者取该 stage 的 K/V，继续执行矩阵乘。"
-  - from: 2
-    to: 1
-    label: "结束读取"
-    detail: "缓冲交还生产者，后续工作项可以复用共享内存。"
-  - from: 2
-    to: 3
-    label: "整理输出"
-    detail: "最后一个可见 K/V 块处理完，写回对应行的 O。"
+  - {from: 0, to: 1, label: "分配 Q0 与头号", detail: "工作项确定一段输出行和可见的 KV 范围。"}
+  - {from: 1, to: 2, label: "KV0 已就绪", detail: "计算第一份贡献。"}
+  - {from: 2, to: 1, label: "消费完成", detail: "归还用完的缓冲。"}
+  - {from: 1, to: 2, label: "交付 KV1", detail: "本例只有两对 KV，继续更新同一份行状态。"}
+  - {from: 2, to: 3, label: "归一化 O0", detail: "全部可见块处理完后，输出当前查询行。"}
 {{< /trace >}}
 
 ### 8.3 Consumer 主循环细节

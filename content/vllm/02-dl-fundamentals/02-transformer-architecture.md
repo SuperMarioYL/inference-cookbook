@@ -1,590 +1,121 @@
 ---
 title: "Transformer 架构详解"
 weight: 2
+description: "从一组四位置输入运行一个因果解码块，追踪归一化、残差、位置、分头与门控前馈。"
 ---
 
-给模型输入“北京的冬天”，每个位置先从词表取得向量，再经过一层层注意力和前馈网络。最后一个位置的输出用来预测下一个 token。这里从张量形状入手，把这一次前向拆开看。
+给模型四个位置，最后一个位置怎样读取前三个位置的信息？在 Transformer 的同一层中，注意力负责跨位置组合，前馈网络逐位置处理。两个子层都有旁路，让原始表示与新结果相加。
 
-## 1. Transformer 的诞生背景
+## 先确定是哪种 Transformer
 
-### 1.1 RNN/LSTM 的局限
+循环网络要等前一个隐状态才能计算下一个。自注意力在输入已经给定时，可以同时算出多个位置的查询。生成下一个尚未确定的 token 仍要等待此前的采样。
 
-在 Transformer 之前，序列建模主要依赖 RNN（循环神经网络）和 LSTM（长短期记忆网络）：
+| 结构 | 输入之间怎样交流 | 用途示例 |
+|---|---|---|
+| 编码器 | 每一行可以读取整段可见输入 | 文本表示 |
+| 编码器与解码器 | 编码源序列，目标端因果自注意力后还可查询源序列 | 翻译 |
+| 仅解码器 | 每行只看当前与过去的位置 | Llama 一类自回归生成 |
 
-```mermaid
-graph LR
-    subgraph rnn_seq["RNN 的顺序处理"]
-        X1[x₁] --> H1[h₁] --> H2[h₂] --> H3[h₃] --> H4[h₄]
-        X2[x₂] --> H2
-        X3[x₃] --> H3
-        X4[x₄] --> H4
-    end
-```
+本文只展开最后一行的一个预归一化块。四个位置的因果可见区域在[注意力篇](/vllm/02-dl-fundamentals/03-attention-mechanism/)逐行演示。
 
-**RNN 的问题**：
-
-| 问题 | 说明 |
-|------|------|
-| **顺序依赖** | 必须按顺序处理，无法并行 |
-| **长距离依赖** | 难以捕获长序列中的远距离关系 |
-| **梯度问题** | 长序列训练时梯度消失或爆炸 |
-| **训练慢** | 无法充分利用 GPU 并行能力 |
-
-### 1.2 Attention 的突破
-
-Transformer 的核心创新是**自注意力机制（Self-Attention）**：
-
-- 可以直接建立序列中任意两个位置之间的关系
-- 所有位置可以并行计算
-- 没有顺序依赖
+## 一个解码块的两次相加
 
 ```mermaid
-graph TB
-    subgraph self_attn["Self-Attention"]
-        X1[x₁] <--> X2[x₂]
-        X1 <--> X3[x₃]
-        X1 <--> X4[x₄]
-        X2 <--> X3
-        X2 <--> X4
-        X3 <--> X4
-    end
+flowchart TD
+    X["输入 x"] --> N["归一化后做注意力"]
+    N --> U["相加得到 u"]
+    X -->|保留 x| U
+    U --> F["归一化后做前馈"]
+    F --> Y["相加得到 y"]
+    U -->|保留 u| Y
 ```
 
----
+两次相加都要求分支恢复相同形状。设一条序列有 4 个位置，宽度 8。即使前馈层把每行扩到 16 维，回到残差相加处也必须降回 8 维。下一层继续处理这四行。
 
-## 2. Transformer 整体架构
+| 放置方式 | 一次子层的表达式 |
+|---|---|
+| Pre-Norm | x ＋ 子层(Norm(x)) |
+| Post-Norm | Norm(x ＋ 子层(x)) |
 
-### 2.1 原始 Encoder-Decoder 结构
+LayerNorm 先减均值，再按方差归一化。RMSNorm 使用每行平方均值加一个小量后开方作分母，并应用可学习缩放。以下代码用 PyTorch 的 RMSNorm。
 
-原始 Transformer 包含 Encoder 和 Decoder 两部分：
+## 在 CPU 上跑通四个位置
 
-```mermaid
-graph TB
-    subgraph input["输入"]
-        I["源序列<br/>例: 英文句子"]
-    end
-
-    subgraph encoder["Encoder"]
-        E1["Embedding + 位置编码"]
-        E2[Multi-Head Attention]
-        E3[Feed Forward]
-        E4["× N 层"]
-        E1 --> E2 --> E3
-        E3 -.-> E4
-    end
-
-    subgraph decoder["Decoder"]
-        D1["Embedding + 位置编码"]
-        D2[Masked Multi-Head Attention]
-        D3[Cross Attention]
-        D4[Feed Forward]
-        D5["× N 层"]
-        D1 --> D2 --> D3 --> D4
-        D4 -.-> D5
-    end
-
-    subgraph output["输出"]
-        O["目标序列<br/>例: 中文翻译"]
-    end
-
-    I --> E1
-    E4 --> D3
-    D5 --> O
-```
-
-**应用场景**：
-- 机器翻译（英→中）
-- 文本摘要
-- BERT（仅 Encoder）
-- T5（完整 Encoder-Decoder）
-
-### 2.2 Decoder-Only 架构（现代 LLM）
-
-现代大语言模型（GPT 系列、LLaMA、Qwen 等）都采用 **Decoder-Only** 架构：
-
-```mermaid
-graph TD
-    subgraph decoder_only["Decoder-Only 架构"]
-        I["输入 tokens"] --> EMB[Embedding Layer]
-        EMB --> PE["+ 位置编码"]
-        PE --> B1[Transformer Block 1]
-        B1 --> B2[Transformer Block 2]
-        B2 --> B3[...]
-        B3 --> BN[Transformer Block N]
-        BN --> LN[Layer Norm]
-        LN --> LM["LM Head<br/>Linear: hidden → vocab"]
-        LM --> O["输出 logits"]
-    end
-
-    style EMB fill:#e3f2fd
-    style B1 fill:#c8e6c9
-    style B2 fill:#c8e6c9
-    style BN fill:#c8e6c9
-    style LM fill:#fff9c4
-```
-
-**为什么 Decoder-Only 成为主流？**
-
-| 优势 | 说明 |
-|------|------|
-| **统一架构** | 预训练和下游任务使用相同架构 |
-| **自回归生成** | 天然适合文本生成任务 |
-| **扩展性** | 参数量扩展效果好 |
-| **简单高效** | 架构简单，训练推理更高效 |
-
-### 2.3 单层 Transformer Block 结构
-
-每个 Transformer Block 包含以下组件：
-
-```mermaid
-graph TD
-    subgraph transformer_block["Transformer Block"]
-        I["输入 X"] --> LN1[Layer Norm 1]
-        LN1 --> ATT["Multi-Head<br/>Self-Attention"]
-        ATT --> ADD1[+]
-        I --> ADD1
-        ADD1 --> LN2[Layer Norm 2]
-        LN2 --> FFN["Feed Forward<br/>Network"]
-        FFN --> ADD2[+]
-        ADD1 --> ADD2
-        ADD2 --> O["输出"]
-    end
-
-    style ATT fill:#bbdefb
-    style FFN fill:#c8e6c9
-```
-
-**关键组件**：
-
-1. **Layer Normalization**：归一化，稳定训练
-2. **Multi-Head Self-Attention**：捕获序列内的关系
-3. **Feed Forward Network (FFN)**：非线性变换
-4. **残差连接**：缓解梯度消失，帮助信息流动
-
----
-
-## 3. Embedding 层
-
-### 3.1 Token Embedding
-
-Token Embedding 将离散的 token ID 映射为连续的向量：
-
-```python
-import torch.nn as nn
-
-class TokenEmbedding(nn.Module):
-    def __init__(self, vocab_size, hidden_dim):
-        super().__init__()
-        # 创建嵌入矩阵: [vocab_size, hidden_dim]
-        self.embedding = nn.Embedding(vocab_size, hidden_dim)
-
-    def forward(self, token_ids):
-        # token_ids: [batch_size, seq_len]
-        # 返回: [batch_size, seq_len, hidden_dim]
-        return self.embedding(token_ids)
-
-vocab_size = 32000
-hidden_dim = 4096
-embedding = TokenEmbedding(vocab_size, hidden_dim)
-
-token_ids = torch.tensor([[1, 234, 567], [89, 10, 1112]])  # [2, 3]
-vectors = embedding(token_ids)  # [2, 3, 4096]
-```
-
-### 3.2 Embedding 矩阵的参数量
-
-```
-参数量 = vocab_size × hidden_dim
-```
-
-**示例**（LLaMA-2-7B）：
-```
-参数量 = 32000 × 4096 = 131,072,000 ≈ 131M
-```
-
-占 7B 模型总参数的约 **1.9%**。
-
----
-
-## 4. 位置编码（Positional Encoding）
-
-### 4.1 为什么需要位置信息
-
-Self-Attention 本身不包含位置信息——它只看 token 之间的关系，不知道它们的顺序。
-
-```
-# 这两个序列的 Attention 计算结果相同（如果没有位置编码）
-"猫 追 狗"
-"狗 追 猫"
-```
-
-位置编码为每个位置添加独特的信息，让模型知道 token 的顺序。
-
-### 4.2 正弦位置编码
-
-原始 Transformer 使用正弦/余弦函数：
-
-```
-PE(pos, 2i) = sin(pos / 10000^(2i/d))
-PE(pos, 2i+1) = cos(pos / 10000^(2i/d))
-```
-
-其中：
-- `pos`：位置索引
-- `i`：维度索引
-- `d`：总维度数
-
-```python
-import numpy as np
-
-def sinusoidal_position_encoding(max_len, hidden_dim):
-    position = np.arange(max_len)[:, np.newaxis]
-    div_term = np.exp(np.arange(0, hidden_dim, 2) * -(np.log(10000.0) / hidden_dim))
-
-    pe = np.zeros((max_len, hidden_dim))
-    pe[:, 0::2] = np.sin(position * div_term)
-    pe[:, 1::2] = np.cos(position * div_term)
-    return pe
-
-pe = sinusoidal_position_encoding(512, 4096)
-```
-
-### 4.3 RoPE（旋转位置编码）
-
-现代 LLM（如 LLaMA、Qwen）使用 **RoPE（Rotary Position Embedding）**：
-
-```mermaid
-graph LR
-    subgraph rope_principle["RoPE 原理"]
-        Q["Query 向量"] --> R1["旋转矩阵<br/>R(pos)"]
-        R1 --> RQ["旋转后的 Query"]
-
-        K["Key 向量"] --> R2["旋转矩阵<br/>R(pos)"]
-        R2 --> RK["旋转后的 Key"]
-    end
-```
-
-**RoPE 的优势**：
-- 相对位置信息自然编码
-- 支持任意长度外推
-- 计算高效
-
-```python
-# RoPE 的核心思想（简化）
-def rotate_half(x):
-    x1, x2 = x[..., :x.shape[-1]//2], x[..., x.shape[-1]//2:]
-    return torch.cat([-x2, x1], dim=-1)
-
-def apply_rope(q, k, cos, sin):
-    q_embed = (q * cos) + (rotate_half(q) * sin)
-    k_embed = (k * cos) + (rotate_half(k) * sin)
-    return q_embed, k_embed
-```
-
----
-
-## 5. Multi-Head Attention
-
-这是 Transformer 的核心组件，详细原理将在下一章介绍。这里给出结构概览：
-
-```mermaid
-graph TD
-    subgraph multi_head_attn["Multi-Head Attention"]
-        I["输入 X"] --> WQ[W_Q]
-        I --> WK[W_K]
-        I --> WV[W_V]
-
-        WQ --> Q[Query]
-        WK --> K[Key]
-        WV --> V[Value]
-
-        Q --> SPLIT1[Split Heads]
-        K --> SPLIT2[Split Heads]
-        V --> SPLIT3[Split Heads]
-
-        SPLIT1 --> H1[Head 1]
-        SPLIT1 --> H2[Head 2]
-        SPLIT1 --> HN[Head N]
-
-        SPLIT2 --> H1
-        SPLIT2 --> H2
-        SPLIT2 --> HN
-
-        SPLIT3 --> H1
-        SPLIT3 --> H2
-        SPLIT3 --> HN
-
-        H1 --> CAT[Concat]
-        H2 --> CAT
-        HN --> CAT
-
-        CAT --> WO[W_O]
-        WO --> O["输出"]
-    end
-```
-
-**参数量**：
-
-```
-Q, K, V 投影: 3 × hidden_dim × hidden_dim
-输出投影: hidden_dim × hidden_dim
-总计: 4 × hidden_dim²
-```
-
-**示例**（hidden_dim = 4096）：
-```
-参数量 = 4 × 4096² = 67,108,864 ≈ 67M
-```
-
----
-
-## 6. Feed Forward Network (FFN)
-
-### 6.1 基本结构
-
-FFN 是一个简单的两层全连接网络：
-
-{{< trace >}}
-title: 一个位置通过两层前馈网络
-actors: ["输入", "第一层", "激活函数", "第二层"]
-steps:
-  - from: 0
-    to: 1
-    label: "进入 FFN"
-    detail: "例中隐藏维度为 2，位置 x 有两个分量。"
-  - from: 1
-    to: 2
-    label: "升维到 4"
-    detail: "第一层线性投影产生四个中间特征。"
-  - from: 2
-    to: 3
-    label: "逐元素变换"
-    detail: "激活函数依次作用于这四个分量，为两次线性映射之间引入非线性。"
-  - from: 3
-    to: 3
-    label: "降回 2 维"
-    detail: "第二层把四个分量映回隐藏维度，便于后续与残差相加。"
-{{< /trace >}}
-
-```python
-class FeedForward(nn.Module):
-    def __init__(self, hidden_dim, intermediate_dim):
-        super().__init__()
-        self.up_proj = nn.Linear(hidden_dim, intermediate_dim)
-        self.down_proj = nn.Linear(intermediate_dim, hidden_dim)
-        self.activation = nn.GELU()
-
-    def forward(self, x):
-        # x: [batch, seq_len, hidden_dim]
-        x = self.up_proj(x)       # [batch, seq_len, intermediate_dim]
-        x = self.activation(x)     # [batch, seq_len, intermediate_dim]
-        x = self.down_proj(x)      # [batch, seq_len, hidden_dim]
-        return x
-```
-
-### 6.2 SwiGLU 变体
-
-LLaMA 等模型使用 **SwiGLU** 激活函数：
-
-```mermaid
-graph LR
-    I["输入"] --> G[Gate Proj]
-    I --> U[Up Proj]
-    G --> SILU["SiLU 激活"]
-    SILU --> MUL[×]
-    U --> MUL
-    MUL --> D[Down Proj]
-    D --> O["输出"]
-```
-
-```python
-class SwiGLUFeedForward(nn.Module):
-    def __init__(self, hidden_dim, intermediate_dim):
-        super().__init__()
-        self.gate_proj = nn.Linear(hidden_dim, intermediate_dim)
-        self.up_proj = nn.Linear(hidden_dim, intermediate_dim)
-        self.down_proj = nn.Linear(intermediate_dim, hidden_dim)
-
-    def forward(self, x):
-        gate = torch.nn.functional.silu(self.gate_proj(x))
-        up = self.up_proj(x)
-        return self.down_proj(gate * up)
-```
-
-### 6.3 FFN 参数量
-
-**标准 FFN**：
-```
-参数量 = 2 × hidden_dim × intermediate_dim
-```
-
-**SwiGLU FFN**（有三个投影矩阵）：
-```
-参数量 = 3 × hidden_dim × intermediate_dim
-```
-
-**示例**（LLaMA-7B，hidden=4096，intermediate=11008）：
-```
-参数量 = 3 × 4096 × 11008 = 135,266,304 ≈ 135M
-```
-
----
-
-## 7. Layer Normalization
-
-### 7.1 为什么需要归一化
-
-深层网络中，每层输出的分布会发生变化（Internal Covariate Shift），导致：
-- 训练不稳定
-- 需要较小的学习率
-- 收敛慢
-
-Layer Normalization 将每层输出归一化到均值 0、方差 1 的分布。
-
-### 7.2 计算公式
-
-```
-LayerNorm(x) = γ × (x - μ) / √(σ² + ε) + β
-```
-
-其中：
-- `μ`：均值
-- `σ²`：方差
-- `ε`：防止除零的小常数
-- `γ, β`：可学习的缩放和偏移参数
-
-```python
-class LayerNorm(nn.Module):
-    def __init__(self, hidden_dim, eps=1e-5):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_dim))
-        self.bias = nn.Parameter(torch.zeros(hidden_dim))
-        self.eps = eps
-
-    def forward(self, x):
-        mean = x.mean(dim=-1, keepdim=True)
-        var = x.var(dim=-1, keepdim=True, unbiased=False)
-        return self.weight * (x - mean) / torch.sqrt(var + self.eps) + self.bias
-```
-
-### 7.3 RMSNorm
-
-LLaMA 等模型使用 **RMSNorm**，去掉了均值中心化：
-
-```
-RMSNorm(x) = γ × x / √(mean(x²) + ε)
-```
-
-**优势**：计算更简单，效果相当。
-
-```python
-class RMSNorm(nn.Module):
-    def __init__(self, hidden_dim, eps=1e-6):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_dim))
-        self.eps = eps
-
-    def forward(self, x):
-        rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return self.weight * x / rms
-```
-
-### 7.4 Pre-Norm vs Post-Norm
-
-```mermaid
-graph TB
-    subgraph post_norm["Post-Norm"]
-        I1["输入"] --> ATT1[Attention]
-        ATT1 --> ADD1[+]
-        I1 --> ADD1
-        ADD1 --> LN1[LayerNorm]
-    end
-
-    subgraph pre_norm["Pre-Norm - 现代 LLM 常用"]
-        I2["输入"] --> LN2[LayerNorm]
-        LN2 --> ATT2[Attention]
-        ATT2 --> ADD2[+]
-        I2 --> ADD2
-    end
-
-    style LN2 fill:#c8e6c9
-```
-
-**Pre-Norm 优势**：
-- 训练更稳定
-- 允许更深的网络
-- 更容易收敛
-
----
-
-## 8. 残差连接
-
-### 8.1 什么是残差连接
-
-残差连接让信息可以"跳过"某些层直接传递：
-
-```
-output = x + Layer(x)
-```
-
-### 8.2 为什么残差连接重要
-
-```mermaid
-graph LR
-    subgraph no_residual["无残差"]
-        X1[x] --> L1[Layer 1] --> L2[Layer 2] --> L3[Layer 3] --> Y1[y]
-    end
-
-    subgraph with_residual["有残差"]
-        X2[x] --> LA[Layer 1] --> LB[Layer 2] --> LC[Layer 3] --> Y2[y]
-        X2 --> Y2
-        LA --> LB
-        LB --> LC
-    end
-```
-
-**优势**：
-- 缓解梯度消失
-- 允许训练更深的网络
-- 信息直接传递不会丢失
-
----
-
-## 9. 完整 Transformer Block 代码
+示例需要带 `nn.RMSNorm` 的 PyTorch。它使用普通多头因果注意力，先单独看清残差和门控。例子未加位置旋转，也未维护逐步解码缓存。
 
 ```python
 import torch
-import torch.nn as nn
+from torch import nn
+from torch.nn import functional as F
 
-class TransformerBlock(nn.Module):
-    def __init__(self, hidden_dim, num_heads, intermediate_dim):
+class DecoderBlock(nn.Module):
+    def __init__(self, width=8, heads=2, intermediate=16):
         super().__init__()
-        self.norm1 = RMSNorm(hidden_dim)
-        self.attention = MultiHeadAttention(hidden_dim, num_heads)
-        self.norm2 = RMSNorm(hidden_dim)
-        self.ffn = SwiGLUFeedForward(hidden_dim, intermediate_dim)
+        self.before_attn = nn.RMSNorm(width)
+        self.attn = nn.MultiheadAttention(
+            width, heads, bias=False, batch_first=True
+        )
+        self.before_ffn = nn.RMSNorm(width)
+        self.gate_up = nn.Linear(width, 2 * intermediate, bias=False)
+        self.down = nn.Linear(intermediate, width, bias=False)
 
-    def forward(self, x, attention_mask=None):
-        # Pre-Norm + Attention + 残差
-        residual = x
-        x = self.norm1(x)
-        x = self.attention(x, attention_mask)
-        x = residual + x
+    def forward(self, x):
+        n = x.size(1)
+        blocked = torch.ones(n, n, device=x.device, dtype=torch.bool).triu(1)
+        z = self.before_attn(x)
+        context, _ = self.attn(z, z, z, attn_mask=blocked, need_weights=False)
+        u = x + context
+        gate, up = self.gate_up(self.before_ffn(u)).chunk(2, dim=-1)
+        return u + self.down(F.silu(gate) * up)
 
-        # Pre-Norm + FFN + 残差
-        residual = x
-        x = self.norm2(x)
-        x = self.ffn(x)
-        x = residual + x
-
-        return x
+torch.manual_seed(7)
+block = DecoderBlock().eval()
+x = torch.randn(1, 4, 8)
+with torch.no_grad():
+    y = block(x)
+    changed = x.clone()
+    changed[:, 3, 0] += 2
+    assert y.shape == x.shape
+    torch.testing.assert_close(y[:, :3], block(changed)[:, :3])
 ```
 
----
+这里 `MultiheadAttention` 的布尔掩码把 True 当作禁止访问，所以上三角为 True。改动最后位置，前三行保持原值。如果把掩码去掉，读到未来信息的前三行就可能改变。
 
-## 10. 参数量计算实战
+{{< stateboard >}}
+title: "宽度怎样从 8 扩到 16 再回来"
+rows: ["操作", "行数", "每行宽度"]
+steps:
+  - title: "两头注意力"
+    detail: "每头分到 4 维。拼回两个头并做输出投影后，第一次相加可以逐项进行。"
+    cells: [["注意力"], ["4"], ["8"]]
+    focus: [[2, 0]]
+  - title: "并排门与内容"
+    detail: "合并投影分出两路，每路各有 16 个分量。"
+    cells: [["两路投影"], ["4"], ["16＋16"]]
+    focus: [[2, 0]]
+  - title: "逐项相乘"
+    detail: "门经过 SiLU，按同一分量与内容相乘。不会把两条向量拼成 32 维输出。"
+    cells: [["门控"], ["4"], ["16"]]
+    focus: [[2, 0]]
+  - title: "降维"
+    detail: "下投影恢复原宽度，才能与 u 逐项相加。"
+    cells: [["残差相加"], ["4"], ["8"]]
+    focus: [[2, 0]]
+{{< /stateboard >}}
 
-### 10.1 LLaMA-2-7B 参数分布
+## 位置如何影响分数
+
+绝对位置编码可以加在输入嵌入上。Llama 常用的 RoPE 则让同一层里的 Q 和 K 按各自位置旋转。只看一个二维分量对，设每走一格转 30°。若查询在位置 3，键在位置 1，原先朝向相同，旋转后相差 60°。把它们同时挪到位置 4 和 2，仍差 60°。每个分量对可以采用不同频率。
+
+| 位置对 | 查询旋转 | 键旋转 | 相对角 |
+|---|---:|---:|---:|
+| 3、1 | 90° | 30° | 60° |
+| 4、2 | 120° | 60° | 60° |
+| 4、1 | 120° | 30° | 90° |
+
+只改变一侧位置时，点积一般会变化。即使相对角相同，前面层产生的表示也可能因上下文而改变。不能仅靠旋转关系断定两段历史可以直接复用。
+
+## 核对 LLaMA-2-7B 参数量
 
 | 组件 | 公式 | 参数量 |
 |------|------|--------|
@@ -599,46 +130,15 @@ class TransformerBlock(nn.Module):
 | 每层 Norm | 2 × hidden | 2 × 4096 = 8K |
 | LM Head | hidden × vocab | 4096 × 32000 = 131M |
 
-**每层总计**：约 202M 参数
-**32 层总计**：32 × 202M = 6.46B
-**加上 Embedding 和 LM Head**：约 6.7B
+表中这组模型有 32 个查询头和 32 个 KV 头。每层注意力的四个矩阵合计 67,108,864 个参数，门控前馈的三个矩阵合计 135,266,304 个。按 32 层、输入与输出词表权重分开、每层两个 RMSNorm 及末尾一个 RMSNorm 计算。
 
-### 10.2 参数分布饼图
-
-```mermaid
-pie title LLaMA-7B 参数分布
-    "Attention (Q/K/V/O)" : 32
-    "FFN" : 64.1
-    "Embedding + LM Head" : 3.9
-    "Norm" : 0.004
+```python
+width, inner, vocab, layers = 4096, 11008, 32000, 32
+attention = 4 * width**2
+ffn = 3 * width * inner
+norms = (2 * layers + 1) * width
+total = layers * (attention + ffn) + 2 * vocab * width + norms
+print(total, f"{layers * ffn / total:.2%}")
 ```
 
-**关键观察**：
-- **FFN 占比最大**（约 64%）
-- **Attention 其次**（约 32%）
-- **Embedding 占比很小**（约 4%）
-
-权重字节数说明载入模型要多少空间。推理时还要为各条请求的 KV 留空间，这一项随序列长度变化。
-
----
-
-## 一个 Decoder block 里有哪些算子
-
-| 组件 | 作用 | 现代实现 |
-|------|------|---------|
-| Embedding | Token → Vector | 直接查表 |
-| 位置编码 | 注入位置信息 | RoPE |
-| Self-Attention | 捕获序列关系 | Multi-Head |
-| FFN | 非线性变换 | SwiGLU |
-| Layer Norm | 稳定训练 | RMSNorm |
-| 残差连接 | 信息直传 | Pre-Norm |
-
-## 思考题
-
-1. 为什么 Decoder-Only 架构在 LLM 中比 Encoder-Decoder 更流行？
-2. RoPE 相比正弦位置编码有什么优势？
-3. 为什么 FFN 的参数量比 Attention 多，但 vLLM 主要优化 Attention？
-
----
-
-[跟踪一个查询向量如何读取 K 和 V](03-attention-mechanism.md)
+总数约 67.38 亿，前馈占约 64%。若使用分组查询，K 和 V 投影的宽度取决于 KV 头数，不能照抄四个方阵的公式。可继续读[注意力与分头](/vllm/02-dl-fundamentals/03-attention-mechanism/)或对照 [vLLM 的 Llama 残差实现](/vllm/04-code-walkthrough/03-model-forward/)。

@@ -1,5 +1,6 @@
 ---
 title: "Optimizer 基类设计"
+description: "追踪两组学习率和动量缓冲从参数对象到整数 ID，再恢复到新优化器。"
 weight: 3
 ---
 
@@ -12,47 +13,13 @@ weight: 3
 ### 1.1 类结构总览
 
 ```mermaid
-classDiagram
-    class Optimizer {
-        +defaults: dict
-        +state: defaultdict
-        +param_groups: list~dict~
-        +__init__(params, defaults)
-        +zero_grad(set_to_none=True)
-        +step(closure=None)*
-        +state_dict() dict
-        +load_state_dict(state_dict)
-        +add_param_group(param_group)
-        +register_step_pre_hook(hook)
-        +register_step_post_hook(hook)
-        +register_state_dict_pre_hook(hook)
-        +register_state_dict_post_hook(hook)
-        +register_load_state_dict_pre_hook(hook)
-        +register_load_state_dict_post_hook(hook)
-        -_patch_step_function()
-        -_cuda_graph_capture_health_check()
-        -_optimizer_step_code()
-    }
-
-    class SGD {
-        +__init__(params, lr, momentum, ...)
-        +step(closure=None)
-        -_init_group(group, params, grads, ...)
-    }
-
-    class Adam {
-        +__init__(params, lr, betas, eps, ...)
-        +step(closure=None)
-        -_init_group(group, ...)
-    }
-
-    class AdamW {
-        +__init__(params, lr, betas, eps, ...)
-    }
-
-    Optimizer <|-- SGD
-    Optimizer <|-- Adam
-    Adam <|-- AdamW
+flowchart TD
+    O["Optimizer"] --> A["第 0 组 · lr 0.1"]
+    O --> B["第 1 组 · lr 0.01"]
+    A --> W["权重 w"]
+    B --> V["偏置 b"]
+    W --> M["state 中 w 的动量"]
+    V --> N["state 中 b 的动量"]
 ```
 
 源码文件：`torch/optim/optimizer.py`
@@ -61,7 +28,9 @@ classDiagram
 
 ### 2.1 构造函数签名
 
-```python
+接口签名节选，省略函数体。
+
+```text
 class Optimizer:
     def __init__(self, params: ParamsT, defaults: dict[str, Any]) -> None:
 ```
@@ -193,7 +162,9 @@ for name, default in self.defaults.items():
 
 ## 4. `zero_grad` - 梯度清零
 
-```python
+接口签名节选，省略函数体。
+
+```text
 @torch._disable_dynamo
 def zero_grad(self, set_to_none: bool = True) -> None:
 ```
@@ -241,28 +212,12 @@ def step(self, closure: Callable[[], float] | None = None) -> float | None:
 
 ```mermaid
 flowchart TD
-    A["调用 optimizer.step()"] --> B["profile_hook_step 包装器"]
-    B --> C["record_function 性能分析"]
-    C --> D["执行全局 pre_hooks"]
-    D --> E["执行实例 pre_hooks"]
-    E --> F{"pre_hook 返回值?"}
-    F -->|"None"| G["使用原始 args/kwargs"]
-    F -->|"(new_args, new_kwargs)"| H["使用修改后的 args/kwargs"]
-    G --> I["调用真正的 step() 实现"]
-    H --> I
-    I --> J["_use_grad_for_differentiable 装饰器"]
-    J --> K{"differentiable?"}
-    K -->|"True"| L["torch.set_grad_enabled(True)"]
-    K -->|"False"| M["torch.set_grad_enabled(False)"]
-    L --> N["graph_break()"]
-    M --> N
-    N --> O["执行子类的 step 逻辑"]
-    O --> P["graph_break()"]
-    P --> Q["恢复 grad_enabled 状态"]
-    Q --> R["_optimizer_step_code() - Profiler 入口"]
-    R --> S["执行实例 post_hooks"]
-    S --> T["执行全局 post_hooks"]
-    T --> U["返回结果"]
+    A["进入 step 包装"] --> G["全局前置回调"]
+    G --> P["实例前置回调"]
+    P --> C["子类读取梯度与参数组"]
+    C --> U["更新优化器状态和参数"]
+    U --> Q["实例后置回调"]
+    Q --> H["全局后置回调"]
 ```
 
 ### 5.3 `_patch_step_function` 机制
@@ -307,31 +262,44 @@ def _use_grad_for_differentiable(func):
 
 ### 6.1 `state_dict()`
 
-```python
+接口签名节选，省略函数体。
+
+```text
 @torch._disable_dynamo
 def state_dict(self) -> StateDict:
 ```
 
-`state_dict()` 返回一个包含两个键的字典：
+运行中的 `state` 按参数对象查找。保存时需要在参数组和状态之间建立可重建的对应关系，所以使用整数 ID。动量本身仍然可以是张量。
 
 ```python
-{
-    "state": {
-        0: {"momentum_buffer": tensor(...), ...},
-        1: {"momentum_buffer": tensor(...), ...},
-    },
-    "param_groups": [
-        {"lr": 0.01, "weight_decay": 0, ..., "params": [0]},
-        {"lr": 0.001, ..., "params": [1, 2, 3]},
-    ]
-}
+import torch
+
+w = torch.nn.Parameter(torch.tensor(2.))
+b = torch.nn.Parameter(torch.tensor(1.))
+def make_opt(a, b):
+    return torch.optim.SGD([{"params": [a], "lr": 0.1},
+                            {"params": [b], "lr": 0.01}], momentum=0.9)
+
+opt = make_opt(w, b)
+(w * 3 + b).backward()
+opt.step()
+saved = opt.state_dict()
+key = saved["param_groups"][0]["params"][0]
+assert saved["state"][key]["momentum_buffer"].item() == 3
+w2 = torch.nn.Parameter(w.detach().clone())
+b2 = torch.nn.Parameter(b.detach().clone())
+restored = make_opt(w2, b2)
+restored.load_state_dict(saved)
+assert restored.state[w2]["momentum_buffer"].item() == 3
 ```
 
-核心逻辑是将**参数张量**映射为**整数索引**（`param_mappings`），因为张量本身不可序列化。`pack_group` 函数为每个参数分配一个唯一的整数 ID，`state` 中的键也相应转换为整数。
+构造新优化器时要保持参数组与组内顺序相符，整数 ID 不是参数名。保存模型权重另见[模块序列化](/pytorch/04-code-walkthrough/05-module-serialization/)。[优化器状态字典契约](https://docs.pytorch.org/docs/2.15/generated/torch.optim.Optimizer.state_dict.html)
 
 ### 6.2 `load_state_dict()`
 
-```python
+接口签名节选，省略函数体。
+
+```text
 @torch._disable_dynamo
 def load_state_dict(self, state_dict: StateDict) -> None:
 ```
@@ -372,11 +340,7 @@ def register_optimizer_step_pre_hook(hook) -> RemovableHandle: ...
 def register_optimizer_step_post_hook(hook) -> RemovableHandle: ...
 ```
 
-全局 Hook 作用于所有优化器实例。在 `profile_hook_step` 中，执行顺序为：
-
-```
-全局 pre_hooks → 实例 pre_hooks → step() → 实例 post_hooks → 全局 post_hooks
-```
+第 5 节的调用图标明了顺序。前置先执行全局回调，后置先执行实例回调。
 
 所有 Hook 返回 `RemovableHandle`，调用 `handle.remove()` 即可注销。
 
@@ -386,7 +350,9 @@ PyTorch 优化器的参数更新有三种实现路径，性能差异显著：
 
 ### 8.1 single_tensor（逐参数循环）
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 def _single_tensor_adam(params, grads, exp_avgs, ...):
     for i, param in enumerate(params):
         grad = grads[i]
@@ -402,7 +368,9 @@ def _single_tensor_adam(params, grads, exp_avgs, ...):
 
 ### 8.2 multi_tensor / foreach（批量操作）
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 def _multi_tensor_adam(params, grads, exp_avgs, ...):
     # 按 device 和 dtype 分组
     grouped_tensors = Optimizer._group_tensors_by_device_and_dtype(

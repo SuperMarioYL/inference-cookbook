@@ -1,5 +1,6 @@
 ---
 title: "引擎执行机制"
+description: "双分支反向传播中，分别观察剩余依赖、已累计的梯度和就绪队列。"
 weight: 6
 ---
 
@@ -23,7 +24,16 @@ Engine 的核心源码位于：
 | **NodeTask** | 单个待执行节点及其输入 |
 | **ReadyQueue** | 按优先级排序的就绪任务队列 |
 
-它们之间的关系可以用一个类比来理解：Engine 是工厂，GraphTask 是一张生产订单，NodeTask 是订单中的一道工序，ReadyQueue 是各工位前的待加工队列。
+令 u=2x、y=u²+3u。取 x=1 时，平方项向 u 传回 4，线性项传回 3。共享节点应在两项都到达后才计算 dx。这里用 retain_grad 便于检查中间结果。
+
+```python
+import torch
+x = torch.tensor(1., requires_grad=True)
+u = 2 * x
+u.retain_grad()
+(u.square() + 3 * u).backward()
+assert u.grad.item() == 7 and x.grad.item() == 14
+```
 
 ## 3. Engine 类 - 全局单例引擎
 
@@ -310,44 +320,14 @@ struct InputBuffer {
 ### 8.1 总体流程图
 
 ```mermaid
-flowchart TB
-    Start["Python: loss.backward()"] --> PyCall["torch/autograd/__init__.py\nVariable._execution_engine.run_backward()"]
-    PyCall --> Execute["Engine::execute()"]
-
-    subgraph init["1. 初始化阶段"]
-        Execute --> ValidateOutputs["validate_outputs()\n验证输入梯度的合法性"]
-        ValidateOutputs --> InitQueue["init_local_ready_queue()\n初始化当前线程的就绪队列"]
-        InitQueue --> CreateGT["创建 GraphTask\n(keep_graph, create_graph, reentrant_depth)"]
-        CreateGT --> CreateRoot["创建 GraphRoot 节点\n(或复用单根节点优化)"]
-    end
-
-    subgraph dep["2. 依赖计算阶段"]
-        CreateRoot --> ComputeDep["compute_dependencies()\nBFS 遍历图, 构建 dependencies_ 映射"]
-        ComputeDep --> InitExec["init_to_execute()\n(仅 grad() 时) 标记需要执行的节点"]
-    end
-
-    subgraph exec["3. 执行阶段"]
-        InitExec --> PushRoot["将根 NodeTask 推入 ReadyQueue\n(outstanding_tasks_++)"]
-        PushRoot --> ThreadMain["thread_main() 主循环"]
-        ThreadMain --> Pop["ReadyQueue::pop()\n取出最高优先级的 NodeTask"]
-        Pop --> EvalFunc["evaluate_function()\n执行节点"]
-        EvalFunc --> CallFunc["call_function()\n调用 pre_hooks -> node.apply() -> post_hooks"]
-        CallFunc --> Scatter["分发输出梯度到下游节点"]
-        Scatter --> CheckDep{"下游节点\n所有依赖满足?"}
-        CheckDep -->|"是"| PushReady["推入 ReadyQueue"]
-        CheckDep -->|"否"| StoreNotReady["存入 not_ready_ 的 InputBuffer"]
-        PushReady --> Decrement["--outstanding_tasks_"]
-        StoreNotReady --> Decrement
-        Decrement --> CheckComplete{"outstanding_tasks_\n== 0 ?"}
-        CheckComplete -->|"否"| ThreadMain
-        CheckComplete -->|"是"| PostProcess["mark_as_completed_and_run_post_processing()"]
-    end
-
-    PostProcess --> Return["返回结果给 Python"]
-
-    style init fill:#e3f2fd,stroke:#1565c0
-    style dep fill:#f3e5f5,stroke:#7b1fa2
-    style exec fill:#e8f5e9,stroke:#2e7d32
+flowchart TD
+    A["loss.backward"] --> B["Engine 创建 GraphTask"]
+    B --> C["计算依赖并放入起始任务"]
+    C --> D["线程领取 NodeTask"]
+    D --> E["执行节点并累加贡献"]
+    E --> F{"下游依赖到齐？"}
+    F -->|"是"| G["加入就绪队列"]
+    F -->|"否"| H["保留已到达的贡献"]
 ```
 
 ### 8.2 阶段一 - 初始化
@@ -510,24 +490,24 @@ for (const auto i : c10::irange(num_outputs)) {
 
 {{< stateboard >}}
 title: "两个分支何时可以共同反传"
-rows: ["分支 A", "分支 B", "共享输入"]
+rows: ["剩余依赖", "累计 du", "共享节点", "dx"]
 steps:
-  - title: "两条贡献都未到"
-    detail: "令 u=2x，输出 y=u²+3u，在 x=1 处计算梯度。反向需要合并两条通往 u 的贡献。"
-    cells: [["待算", "·"], ["待算", "·"], ["待到", "2 项"]]
-    focus: [[2, 0]]
-  - title: "收到平方分支"
-    detail: "按本例示意的执行顺序，平方项首先给出 du=2u=4。共享节点继续等待另一项。"
-    cells: [["完成", "4"], ["待算", "·"], ["已到", "1 项"]]
-    focus: [[0, 1], [2, 1]]
-  - title: "收到线性分支"
-    detail: "3u 给出 du=3，两条贡献相加后为 7，节点可以进入就绪队列。"
-    cells: [["完成", "4"], ["完成", "3"], ["就绪", "7"]]
-    focus: [[1, 1], [2, 1]]
-  - title: "共享节点执行"
-    detail: "u=2x，把 7 乘以局部导数 2，得到 dx=14。实际两个分支的先后顺序可互换。"
-    cells: [["完成", "4"], ["完成", "3"], ["dx", "14"]]
-    focus: [[2, 1]]
+  - title: "反向开始"
+    detail: "u 的两条贡献尚未到达。"
+    cells: [["2"], ["0"], ["等待"], ["·"]]
+    focus: [[0, 0]]
+  - title: "平方项先到"
+    detail: "du 增加 2u=4，另一分支还没到。"
+    cells: [["1"], ["4"], ["等待"], ["·"]]
+    focus: [[0, 0], [1, 0]]
+  - title: "线性项也到达"
+    detail: "du 再加 3 得 7，依赖归零，节点可以入队。"
+    cells: [["0"], ["7"], ["就绪"], ["·"]]
+    focus: [[0, 0], [1, 0], [2, 0]]
+  - title: "执行共享节点"
+    detail: "乘以局部导数 2 得 14。交换分支先后，仍在第二项到齐后才执行。"
+    cells: [["0"], ["7"], ["完成"], ["14"]]
+    focus: [[3, 0]]
 {{< /stateboard >}}
 
 ## 9. 重入反向传播 (Reentrant Backward)
@@ -579,36 +559,15 @@ void Engine::reentrant_thread_init() {
 
 ### 9.4 线程调度状态图
 
-```mermaid
-stateDiagram-v2
-    [*] --> Idle: 线程创建
-
-    Idle --> Processing: pop() 获取到 NodeTask
-    Processing --> Scattering: node.apply() 完成
-
-    Scattering --> Idle: 分发梯度后\noutstanding_tasks > 0
-    Scattering --> Completed: outstanding_tasks == 0
-
-    Processing --> ReentrantWait: 触发嵌套 backward
-    ReentrantWait --> SpawnThread: depth > MAX_DEPTH
-    ReentrantWait --> Processing: depth <= MAX_DEPTH\n直接在当前线程处理
-
-    SpawnThread --> Processing: 新线程接管队列
-
-    Completed --> PostProcessing: mark_as_completed()
-    PostProcessing --> NotifyOwner: worker != owner
-    PostProcessing --> Idle: worker == owner
-
-    NotifyOwner --> Idle: push 空任务唤醒 owner
-
-    state Processing {
-        [*] --> CallPreHooks
-        CallPreHooks --> ApplyNode
-        ApplyNode --> ValidateOutputs
-        ValidateOutputs --> CallPostHooks
-        CallPostHooks --> [*]
-    }
-```
+{{< trace >}}
+title: "嵌套反向如何完成"
+actors: ["外层任务", "工作线程", "内层任务"]
+steps:
+  - {from: 0, to: 1, label: "执行节点", detail: "工作线程领取外层的一个节点。"}
+  - {from: 1, to: 2, label: "触发另一次反向", detail: "内层任务拥有自己的依赖和完成状态。"}
+  - {from: 2, to: 1, label: "执行就绪节点", detail: "线程可协助处理内层工作，深度受限时由其他线程协助。"}
+  - {from: 1, to: 0, label: "恢复外层", detail: "内层完成后才继续外层节点。具体实现见 engine.cpp。"}
+{{< /trace >}}
 
 ## 10. 流同步与多设备支持
 
@@ -693,3 +652,5 @@ Engine 中的关键性能优化策略：
 | `InputBuffer` | `input_buffer.h` | 梯度累积缓冲区 |
 
 Engine 的设计体现了几个工程上的精妙之处：用优先级队列代替严格拓扑排序来实现近似逆序执行；用依赖计数和 not_ready 映射来处理图的汇聚；用线程池和重入深度限制来解决嵌套 backward 的死锁问题；用设备分队列和 CUDA Event 来实现高效的多 GPU 支持。理解这些机制，对于调试复杂的梯度问题、优化训练性能、以及实现自定义 autograd 扩展都有重要帮助。
+
+调试同一个例子时，按[反向代码路径](/pytorch/04-code-walkthrough/01-backward-codepath-debug/)对照任务与队列。

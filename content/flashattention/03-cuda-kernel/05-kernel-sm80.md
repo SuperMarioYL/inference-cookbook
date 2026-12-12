@@ -1,7 +1,11 @@
 ---
 title: "SM80 内核实现对比"
+description: "沿同一 K 块比较 SM80 的逐线程拷贝与 SM90 的 TMA，说明如何区分硬件和内核影响。"
 weight: 5
 ---
+
+要算同一块 QK，先把 K 从显存搬到共享内存。下面比较两条选定的内核路径，重点看谁提供地址、谁确认完成、谁开始计算。具体实现目录请先按[分代架构](/flashattention/00-overview/02-architecture-overview/)核对。
+本篇 SM80 例子来自 [hopper 目录中的 SM80 变体](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/mainloop_fwd_sm80.hpp)。
 
 ## 目录
 
@@ -54,62 +58,20 @@ using GmemCopyAtomKV = cute::Copy_Atom<SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uin
 
 **加载模式**：
 
-```
-SM80 cp.async:
-  所有线程参与 → 每个线程加载一段数据 → cp_async_fence → 等待完成
-
-  Thread 0: cp.async [smem_k + 0, gmem_k + 0]
-  Thread 1: cp.async [smem_k + 16, gmem_k + 16]
-  Thread 2: cp.async [smem_k + 32, gmem_k + 32]
-  ...
-  All: cp_async_fence()       // 提交所有异步拷贝
-  All: cp_async_wait<N>()     // 等待完成
-  All: __syncthreads()         // 全局同步
-```
+例如以 16 字节为一份，线程 0、1、2 分别提交偏移 0、16、32 的拷贝。各线程提交自己的异步操作，待所需组完成后再按块内协作要求同步。
 
 ### 2.2 SM90 的 TMA 加载
 
-```
-SM90 TMA:
-  单个线程配置 TMA → TMA 引擎自动执行 → Barrier 通知完成
-
-  Thread 0: copy(tma_load_K, tKgK, tKsK)   // 1 条指令
-  其余线程: 自由执行其他计算
-  Pipeline barrier: 自动通知 Consumer
-```
+在这里的 TMA 变体中，指定线程根据描述符发起整块传输。其他线程可以做独立工作，消费者仍需等待相应屏障满足。
 
 ### 2.3 关键差异
 
-{{< trace >}}
-title: "一块输入怎样从全局内存到矩阵乘"
-actors: ["发起者", "异步拷贝", "共享内存", "矩阵乘"]
-steps:
-  - from: 0
-    to: 1
-    label: "发起拷贝"
-    detail: "SM80 可由线程执行 cp.async 指令，安排所需片段的搬运。"
-  - from: 1
-    to: 2
-    label: "填充共享缓冲"
-    detail: "处理同一 tile 的线程在相应同步点确认数据已就绪。"
-  - from: 2
-    to: 3
-    label: "提供操作数"
-    detail: "计算方从共享布局取得其 MMA 片段，开始本轮计算。"
-  - from: 0
-    to: 2
-    label: "Hopper 的对照"
-    detail: "采用 TMA 的 SM90 路径可由指定线程为整个 tile 发起传输，经 barrier 交给消费者。"
-{{< /trace >}}
-
-| 维度 | SM80 cp.async | SM90 TMA |
-|------|-------------|---------|
-| 参与线程数 | 全部线程 | 1 个线程 |
-| 地址计算 | 每个线程单独计算偏移 | TMA 硬件自动计算 |
-| 边界处理 | 手动 predicate 判断 | TMA 自动越界填零 |
-| Warp 占用 | 占用发起 Warp 的执行单元 | 不占用任何 Warp |
-| 多维支持 | 需手动线性化 | 原生 1D~5D 张量描述符 |
-| 同步方式 | `__syncthreads()` | Pipeline Barrier |
+| 阶段 | SM80 示例 | SM90 示例 |
+| --- | --- | --- |
+| 准备地址 | 各线程计算自己的偏移 | 准备多维描述符和 tile 起点 |
+| 发起 | 多条 cp.async | 指定线程发起 TMA |
+| 到齐 | 等待已提交组并按需要做块内同步 | 检查对应阶段的完成屏障 |
+| 消费 | 同一组线程参与计算 | 计算组读取共享区 |
 
 ---
 
@@ -117,16 +79,7 @@ steps:
 
 ### 3.1 SM80 的统一线程模型
 
-SM80 内核中，**所有线程既是数据加载者也是计算者**：
-
-```
-SM80 Thread Block (128~256 threads):
-├── Warp 0  ─── 加载 K/V + MMA 计算
-├── Warp 1  ─── 加载 K/V + MMA 计算
-├── Warp 2  ─── 加载 K/V + MMA 计算
-└── Warp 3  ─── 加载 K/V + MMA 计算
-  (所有 Warp 执行相同代码)
-```
+这条 SM80 路径上的 warp 参与拷贝，也参与矩阵乘。线程可在提交异步搬运后先计算已就绪的部分。对照下方 SM90 分工看角色变化。
 
 ```cpp
 // mainloop_fwd_sm80.hpp:~75
@@ -151,13 +104,11 @@ __syncthreads()                          // 全局同步
 
 SM90 将线程分为不同角色：
 
-```
-SM90 Thread Block (256~512 threads):
-├── Warp Group 0 (128 threads) ─── Producer: TMA 加载
-├── Warp Group 1 (128 threads) ─── Consumer: GMMA 计算
-└── Warp Group 2 (128 threads) ─── Consumer: GMMA 计算 (可选)
-  (不同 WG 执行不同代码，通过 Pipeline 同步)
-```
+| 职责 | SM80 统一模型示例 | SM90 分工示例 |
+| --- | --- | --- |
+| 发起拷贝 | 参与计算的线程 | 生产组的指定线程 |
+| 使用输入 | 同组线程等待所需数据 | 计算组等到齐信号 |
+| 允许覆盖 | 块内同步 | 对应槽的释放信号 |
 
 ### 3.3 影响分析
 
@@ -167,8 +118,8 @@ SM90 Thread Block (256~512 threads):
 - 无 Warp Specialization 的额外同步开销
 
 **SM80 统一模型的劣势**：
-- 加载和计算无法重叠——加载时所有线程都在做加载，计算时所有线程都在做计算
-- `__syncthreads()` 是重量级的全局同步
+- 拷贝指令与计算共享发射资源，实际重叠程度取决于调度。
+- `__syncthreads()` 同步的是同一个线程块内的参与线程。
 - 寄存器无法动态重分配
 
 ---
@@ -342,23 +293,16 @@ using SmemLayoutQ = decltype(
 
 ### 7.1 端到端性能对比
 
-{{< stateboard >}}
-title: "同一个形状怎样比较两代实现"
-rows: ["实验", "输入与精度", "计时口径"]
-steps:
-  - title: "先建立参照"
-    detail: "选相同 B、序列长度、Q/KV 头数、头维、mask 和 FP16 输入，两边先对照同一份输出。"
-    cells: [["核对输出"], ["相同形状"], ["·"]]
-    focus: [[1, 0]]
-  - title: "分别测热态"
-    detail: "在 A100 与 H100 上记录各自的软件包与内核，分别暖机，然后用 CUDA events 采样。"
-    cells: [["测 A、B"], ["FP16"], ["热态时间"]]
-    focus: [[2, 0]]
-  - title: "解释差异"
-    detail: "用 Nsight 查看内核数、DRAM 流量与 Tensor Core 活动，再把差异关联到具体 tile 和搬运路径。"
-    cells: [["读 profile"], ["相同形状"], ["按内核分解"]]
-    focus: [[2, 0]]
-{{< /stateboard >}}
+本节给出实验记录方法。两张设备上比较时，架构、编译选项与内核可能同时改变，不能单凭延迟解释某一种指令的收益。
+
+| 记录项 | A100 一侧 | H100 一侧 |
+| --- | --- | --- |
+| 实现 | 实际导入名、tag、内核名 | 同样记录，并确认是否走 TMA |
+| 输入 | 固定 QKV、精度与 mask | 用相同输入和参考结果 |
+| 计时 | 预热后采样 GPU 事件 | 相同事件范围和采样数 |
+| 解释 | 读取流量、等待与输出误差 | 对照同样指标 |
+
+按[性能测试](/flashattention/07-usage-tutorial/04-benchmarking/)记录实测数字。下方列举分块参数，不能单独用于推断快慢。
 
 ### 7.2 分块大小对比
 

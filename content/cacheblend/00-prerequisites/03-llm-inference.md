@@ -1,181 +1,48 @@
 ---
 title: "LLM 推理流程"
+description: "用 t1 至 t4 追踪分词、首个输出与历史缓存，再看文档复用、动态组批和分页各改变什么。"
 weight: 3
 ---
 
-一条提示先做 prefill，得到第一个输出 token；后续 decode 每步读取已有 KV 并追加一个位置。
+用户问“手册里怎么说？”时，模型先处理整段输入，再选出回答的第一个 token。CacheBlend 希望减少的是**处理提示中已经见过的文档所花的时间**。要判断它能省掉哪一步，先把“读入一个位置”和“选出下一个位置”分开。
 
----
+## 从文字到位置
 
+token 是模型读入的一个单位。它可能是一个字、一个词的一部分，也可能包含空格。分词器把文字变成编号，模型用编号查表得到向量。聊天系统还会先加上角色、分隔符等模板内容。换了模板，两段看起来一样的正文也可能得到不同的前缀。
 
-## 1. LLM 推理概述
-
-### 1.1 推理流程总览
-
-```mermaid
-sequenceDiagram
-    participant User as 用户
-    participant Tokenizer as 分词器
-    participant Model as LLM 模型
-    participant Detokenizer as 解码器
-
-    User->>Tokenizer: "What is AI?"
-    Tokenizer->>Model: [1, 2, 3, 4, 5]
-
-    rect rgb(200, 230, 200)
-        Note over Model: Prefill 阶段
-        Model->>Model: 并行处理所有 prompt tokens
-        Model->>Model: 生成 KV Cache
-    end
-
-    rect rgb(230, 200, 200)
-        Note over Model: Decode 阶段
-        loop 自回归生成
-            Model->>Model: 生成下一个 token
-            Model->>Model: 更新 KV Cache
-        end
-    end
-
-    Model->>Detokenizer: [6, 7, 8, ...]
-    Detokenizer->>User: "Artificial Intelligence is..."
-```
-
-### 1.2 关键指标
-
-| 指标 | 定义 | 重要性 |
-|------|------|--------|
-| **TTFT** | Time-To-First-Token，首 token 延迟 | 用户体验关键 |
-| **TPS** | Tokens Per Second，生成速度 | 吞吐量指标 |
-| **Latency** | 端到端延迟 | 总体响应时间 |
-| **Throughput** | 单位时间处理的请求数 | 系统容量 |
-
----
-
-## 2. Tokenization
-
-### 2.1 什么是 Tokenization？
-
-将文本转换为模型可以理解的数字序列。
+举个简化的字节对编码（BPE）例子。假设训练好的合并规则包含 `l + o → lo`、`lo + w → low`、`e + r → er`、`e + s → es`、`es + t → est`，并保留空格。合并规则是词表知识，本次分词结果是一串可以拼回原文的片段。
 
 ```python
-from transformers import AutoTokenizer
-
-tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-2-7b-hf")
-
-text = "What is artificial intelligence?"
-tokens = tokenizer.encode(text)
-# [1, 1724, 338, 23116, 21082, 29973]
-
-# 解码回文本
-decoded = tokenizer.decode(tokens)
-# "What is artificial intelligence?"
+text = "low lower lowest"
+pieces = ["low", " ", "low", "er", " ", "low", "est"]
+assert "".join(pieces) == text
 ```
 
-### 2.2 常见 Tokenization 方法
+实际模型的词表和空格编码各不相同。检查文档是否匹配时，比较最终的 token ID 和边界。
 
-```mermaid
-graph TB
-    subgraph "Tokenization 方法演进"
-        A["Word-level<br>词级别"] --> B["Character-level<br>字符级别"]
-        B --> C["Subword<br>子词级别"]
-        C --> D["BPE<br>(Byte Pair Encoding)"]
-        C --> E["WordPiece"]
-        C --> F["SentencePiece"]
-    end
-```
+## 两个输入位置，两个输出位置
 
-### 2.3 BPE 算法示例
+从这里开始只跟踪编号。假设提示被切成 t1、t2，回答需要 t3 和 t4。为了看清边界，例子采用一次生成一个 token 的普通解码，所有层都保存历史 KV。
 
-```
-原始文本: "low lower lowest"
+{{< stateboard >}}
+title: "采样结果比已写入的 KV 领先一个位置"
+rows: ["位置", "本轮输入", "已经缓存", "选出结果"]
+steps:
+  - title: "预填充（prefill）"
+    detail: "提示的两个位置一起经过模型。每一层各自留下 t1、t2 的键和值。"
+    cells: [["t1", "t2", "t3", "t4"], ["读", "读", "·", "·"], ["有", "有", "·", "·"], ["·", "·", "·", "·"]]
+    focus: [[1, 0], [1, 1]]
+  - title: "从末位置采样"
+    detail: "输出头把 t2 的隐藏状态转为词表分数。采样得到 t3。若只要一个输出，现在就能停。"
+    cells: [["t1", "t2", "t3", "t4"], ["读", "读", "·", "·"], ["有", "有", "·", "·"], ["·", "·", "首个", "·"]]
+    focus: [[3, 2]]
+  - title: "解码（decode）"
+    detail: "把 t3 作为新输入，读取历史、写入 t3 的 KV，最后选出 t4。"
+    cells: [["t1", "t2", "t3", "t4"], ["·", "·", "读", "·"], ["有", "有", "有", "·"], ["·", "·", "首个", "第二个"]]
+    focus: [[1, 2], [2, 2], [3, 3]]
+{{< /stateboard >}}
 
-迭代过程:
-1. 初始词表: ['l', 'o', 'w', 'e', 'r', 's', 't', ' ']
-2. 合并 'l' + 'o' -> 'lo'
-3. 合并 'lo' + 'w' -> 'low'
-4. 合并 'e' + 'r' -> 'er'
-5. 合并 'e' + 's' -> 'es'
-6. ...
-
-最终: ['low', 'er', 'est']
-```
-
----
-
-## 3. Prefill 阶段
-
-### 3.1 什么是 Prefill？
-
-Prefill（预填充）是处理输入 prompt 的阶段，**并行**计算所有 prompt tokens 的 KV Cache。
-
-```mermaid
-graph TB
-    subgraph "Prefill 阶段"
-        Input["Prompt Tokens<br>[t1, t2, t3, ..., tn]"] --> Embed["Embedding Layer"]
-        Embed --> Layer1["Transformer Layer 1"]
-        Layer1 --> Layer2["Transformer Layer 2"]
-        Layer2 --> Dots["..."]
-        Dots --> LayerN["Transformer Layer N"]
-        LayerN --> KV["KV Cache<br>K: [n, d], V: [n, d]"]
-        LayerN --> Hidden["Final Hidden State"]
-    end
-```
-
-### 3.2 Prefill 的特点
-
-| 特点 | 说明 |
-|------|------|
-| **并行计算** | 所有 prompt tokens 同时处理 |
-| **Compute-Bound** | 计算密集，GPU 利用率高 |
-| **一次性** | 每个请求只执行一次 |
-| **生成 KV Cache** | 为 Decode 阶段准备缓存 |
-
-### 3.3 Prefill 的计算量
-
-```python
-def estimate_prefill_flops(prompt_len, hidden_size, num_layers, num_heads):
-    """估算 Prefill 阶段的计算量"""
-
-    # 注意力计算: O(n^2 * d)
-    attn_flops = 2 * prompt_len * prompt_len * hidden_size * num_layers
-
-    # FFN 计算: O(n * d * 4d)
-    ffn_flops = 2 * prompt_len * hidden_size * 4 * hidden_size * num_layers
-
-    total_flops = attn_flops + ffn_flops
-    return total_flops
-
-# 示例：Llama-7B, prompt_len=1000
-flops = estimate_prefill_flops(1000, 4096, 32, 32)
-print(f"Prefill FLOPs: {flops / 1e12:.2f} TFLOPs")
-```
-
-### 3.4 CacheBlend 对 Prefill 的优化
-
-CacheBlend 的核心贡献是**减少 Prefill 阶段的计算量**：
-
-```mermaid
-graph LR
-    subgraph "传统 Prefill"
-        T1["计算所有 tokens 的 KV"]
-        T1 --> T2["100% 计算量"]
-    end
-
-    subgraph "CacheBlend Prefill"
-        C1["加载预计算的 KV Cache"]
-        C1 --> C2["选择 HKVD Tokens"]
-        C2 --> C3["仅重计算 ~15% tokens"]
-        C3 --> C4["融合 KV Cache"]
-    end
-```
-
----
-
-## 4. Decode 阶段
-
-### 4.1 什么是 Decode？
-
-Decode（解码）是自回归生成 token 的阶段，每次只生成**一个** token。
+下面放大第三步。图中查询既能看到此前的位置，也能看到当前输入 t3 自己。
 
 {{< trace >}}
 title: "一轮 decode 读取什么、留下什么"
@@ -199,118 +66,25 @@ steps:
     detail: "所有层完成后输出分布，选出的 t4 成为下一步输入。"
 {{< /trace >}}
 
-### 4.2 Decode 的特点
+最终编号要由反分词器转回可显示的文字。一次采样未必对应一段可以立即显示的文本，参见 [SGLang 处理不完整字节](/sglang/02-core-architecture/07-detokenizer/)。
 
-| 特点 | 说明 |
-|------|------|
-| **顺序生成** | 每次只生成一个 token |
-| **Memory-Bound** | 内存带宽受限 |
-| **使用 KV Cache** | 避免重复计算 |
-| **延迟敏感** | 影响用户体验 |
+## 文档复用改变哪一步
 
-### 4.3 Decode 的计算量
+把提示换成“手册 + 问题”。第一次读取手册要产生各层 KV。第二次，若手册仍在开头且已经按完整块缓存，普通前缀缓存可以省掉一部分预填充。若在手册前插入新材料，手册里的词就有了新的上文。CacheBlend 会尝试查找文档缓存，并重算其中一部分。
 
-```python
-def decode_step_flops(seq_len, hidden_size, num_layers):
-    """单步 Decode 的计算量"""
+| 输入位置 | 完整预填充 | 选择性融合的后续层 |
+|---|---|---|
+| 手册 A、B、C、D | 四个位置全部计算 | 例如重算 B，沿用 A、C、D |
+| 新问题 Q | 计算 Q | 计算 Q |
+| 全部位置 | 五行输入 | 两行工作输入，注意力仍需访问五个位置的 KV |
 
-    # 注意力: 只计算最后一个 token
-    # Q 与 所有 K 的点积: O(seq_len * d)
-    attn_flops = 2 * seq_len * hidden_size * num_layers
+这里的 1/4 是文档重算比例。输入中还含 Q，且检查层仍有计算，读回 KV 也耗时。因此不能从 1/4 推出首 token 时间变为原来的 1/4。可沿[检查层的代码](../04-implementation/06-xformers-backend.md)核对。
 
-    # FFN: 只处理最后一个 token
-    ffn_flops = 2 * hidden_size * 4 * hidden_size * num_layers
+## 从一次请求走到一批请求
 
-    return attn_flops + ffn_flops
+看三个量时要分别记录条件。首 token 延迟（TTFT）从请求开始计到首个输出，包含排队的客户端口径与从首次调度开始的脚本口径不同。相邻输出的时间间隔反映后续解码体验。吞吐量要明确按请求数还是输出 token 数除以观测时间。
 
-# 对比
-prefill_1000 = estimate_prefill_flops(1000, 4096, 32, 32)
-decode_step = decode_step_flops(1000, 4096, 32)
-
-print(f"Prefill (1000 tokens): {prefill_1000 / 1e9:.2f} GFLOPs")
-print(f"Single Decode step:    {decode_step / 1e9:.2f} GFLOPs")
-print(f"Ratio: {prefill_1000 / decode_step:.0f}x")
-```
-
-### 4.4 Decode 的瓶颈
-
-```mermaid
-graph TB
-    subgraph "Decode 瓶颈分析"
-        A["读取 KV Cache"] --> B["内存带宽瓶颈"]
-        C["读取模型权重"] --> B
-        D["计算 Attention"] --> E["计算很快完成"]
-
-        B --> F["GPU 利用率低<br>(10-30%)"]
-    end
-```
-
----
-
-## 5. Memory-Bound vs Compute-Bound
-
-### 5.1 两种瓶颈
-
-```mermaid
-graph TB
-    subgraph "Compute-Bound (Prefill)"
-        C1["大矩阵乘法"]
-        C2["GPU 算力充分利用"]
-        C3["内存带宽有余"]
-    end
-
-    subgraph "Memory-Bound (Decode)"
-        M1["小矩阵运算"]
-        M2["频繁读取 KV Cache"]
-        M3["内存带宽成为瓶颈"]
-    end
-```
-
-### 5.2 Roofline 模型
-
-```
-          ↑ Performance (FLOPs/s)
-          │
-    Peak  │         _______________
-  Compute │        /
-          │       /  Compute-Bound
-          │      /   (Prefill)
-          │     /
-          │    /  Memory-Bound
-          │   /   (Decode)
-          │  /
-          │ /
-          └─────────────────────────→
-                   Arithmetic Intensity (FLOPs/Byte)
-```
-
-### 5.3 优化策略
-
-| 阶段 | 瓶颈 | 优化策略 |
-|------|------|---------|
-| Prefill | Compute | 算子融合、Flash Attention |
-| Decode | Memory | KV Cache 压缩、批处理 |
-| 两者 | - | 量化、Speculative Decoding |
-
----
-
-## 6. Continuous Batching
-
-### 6.1 传统 Batching 的问题
-
-```mermaid
-graph TB
-    subgraph "传统 Static Batching"
-        R1["Request 1: 100 tokens"] --> Wait["等待最长请求"]
-        R2["Request 2: 50 tokens"] --> Wait
-        R3["Request 3: 200 tokens"] --> Wait
-        Wait --> Done["全部完成才返回"]
-    end
-```
-
-问题：短请求需要等待长请求完成。
-
-### 6.2 Continuous Batching
+假设两槽同时运行 A、B，C 在排队。B 在第一轮后结束。固定批次要等 A 也退出才能接新一批；逐轮选择时，若预算足够，C 可以补入 B 留下的空位。B 何时返回给客户端还取决于接口。
 
 {{< stateboard >}}
 title: "每一步结束后，空槽可以接新请求"
@@ -336,107 +110,8 @@ steps:
     focus: [[0, 0], [1, 0]]
 {{< /stateboard >}}
 
-优势：
-- 请求完成后立即返回
-- 新请求立即加入
-- GPU 利用率更高
+分页则改变存放 KV 的方式。若三条请求预留上限各 2048 个位置，实际只用 500、100、1800 个，就有 3744 个位置暂时未用。按每页 256 个位置分配，三者需要 2、1、8 页，共 2816 个位置，剩余 416 个页尾空位。按需分配不会消除最后一页的余量。
 
----
-
-## 7. vLLM 与 PagedAttention
-
-### 7.1 vLLM 简介
-
-vLLM 是目前最流行的 LLM 推理引擎，核心创新是 **PagedAttention**。
-
-### 7.2 传统 KV Cache 的问题
-
-```mermaid
-graph TB
-    subgraph "传统 KV Cache 分配"
-        R1["Request 1<br>需要 1000 tokens"]
-        R2["Request 2<br>需要 500 tokens"]
-        R3["Request 3<br>需要 800 tokens"]
-
-        R1 --> M1["预分配 1000 slots"]
-        R2 --> M2["预分配 500 slots"]
-        R3 --> M3["预分配 800 slots"]
-
-        M1 --> Waste["内存碎片<br>浪费严重"]
-    end
-```
-
-问题：
-- 不知道生成多少 tokens，必须预分配最大长度
-- 内存碎片化严重
-- 难以支持长序列
-
-### 7.3 PagedAttention 解决方案
-
-```mermaid
-graph TB
-    subgraph "PagedAttention"
-        subgraph "物理内存块"
-            B1["Block 1"]
-            B2["Block 2"]
-            B3["Block 3"]
-            B4["Block 4"]
-        end
-
-        subgraph "逻辑视图"
-            R1["Request 1"] --> B1
-            R1 --> B3
-            R2["Request 2"] --> B2
-            R2 --> B4
-        end
-    end
-```
-
-优势：
-- **按需分配**: 用多少分配多少
-- **无碎片**: 块大小固定
-- **高效共享**: 相同 prefix 可共享
-
-### 7.4 CacheBlend 在 vLLM 中的实现
-
-CacheBlend 基于 vLLM 实现，主要修改：
-
-```mermaid
-graph TB
-    subgraph "CacheBlend 在 vLLM 中的位置"
-        vLLM["vLLM Engine"]
-        Scheduler["Scheduler"]
-        Executor["Model Executor"]
-        Model["LlamaModel"]
-        Attn["XFormers Attention"]
-
-        vLLM --> Scheduler
-        Scheduler --> Executor
-        Executor --> Model
-        Model --> Attn
-
-        Model --> |"修改"| CacheBlend1["cache_fuse_metadata"]
-        Model --> |"修改"| CacheBlend2["old_kvs"]
-        Attn --> |"修改"| CacheBlend3["HKVD 选择"]
-        Attn --> |"修改"| CacheBlend4["KV 融合"]
-    end
-```
-
----
-
-## 总结
-
-1. **Tokenization**: 文本到数字的转换
-2. **Prefill**: 并行处理 prompt，生成 KV Cache
-3. **Decode**: 自回归生成，使用 KV Cache
-4. **瓶颈分析**: Prefill 计算密集，Decode 内存密集
-5. **Continuous Batching**: 提高 GPU 利用率
-6. **PagedAttention**: 高效 KV Cache 管理
-
-CacheBlend 的核心价值是**优化 Prefill 阶段**，通过选择性重计算减少延迟，同时保持生成质量。
-
----
-
-## 下一步
-
-- [KV Cache 基础原理](./04-kv-cache-fundamentals.md)
+- 想复核分配过程，读 [vLLM 的分页注意力](/vllm/03-core-modules/01-paged-attention/)。
+- 想分析一次执行受计算还是带宽限制，读 [计算量与读写量](/flashattention/01-theory/02-io-awareness/)。需要给定设备和负载，不能用 prefill 或 decode 的名字直接判定。
+- 继续追踪同一份手册，读 [KV Cache 基础](./04-kv-cache-fundamentals.md)。

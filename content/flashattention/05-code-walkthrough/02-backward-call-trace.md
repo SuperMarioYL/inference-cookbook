@@ -1,5 +1,6 @@
 ---
 title: "反向调用链追踪"
+description: "按 dO 的去向追踪 FA2 包装层、CUDA 梯度写入、共享头汇总与裁剪。"
 weight: 2
 ---
 
@@ -13,26 +14,12 @@ FA2 的 CUDA 路径中，Autograd 在上游产生 `dO` 时调用 `FlashAttnFunc.
 title: "一次反向怎样填满三份梯度"
 actors: ["Autograd", "FA2 包装", "CUDA 扩展", "梯度缓冲"]
 steps:
-  - from: 0
-    to: 1
-    label: "传入 dO"
-    detail: "前向保存的 Q、K、V、O 和 LSE 随 context 取回。"
-  - from: 1
-    to: 3
-    label: "准备三个输出"
-    detail: "Python 包装按 padding 后的形状分配 dQ、dK、dV。"
-  - from: 1
-    to: 2
-    label: "调用反向"
-    detail: "扩展校验条件并分发内核，按块重算概率，累加三种梯度。"
-  - from: 2
-    to: 3
-    label: "写入结果"
-    detail: "内核把数据写入已分配缓冲；GQA 的共享 KV 头要汇合相应梯度。"
-  - from: 3
-    to: 0
-    label: "恢复原始头维"
-    detail: "包装去掉可能存在的额外 padding，把输入梯度返回给 autograd。"
+  - {from: 0, to: 1, label: "交付 dO", detail: "取回保存的 Q、K、V、O 和 LSE。"}
+  - {from: 1, to: 3, label: "按补齐维度分配", detail: "准备 dQ、dK、dV 的目标范围。"}
+  - {from: 1, to: 2, label: "调用反向", detail: "用当前分数和行 LSE 重建概率。"}
+  - {from: 2, to: 3, label: "写入梯度", detail: "多个 Q 头共享同一 KV 头时，合并它们对 dK 和 dV 的贡献。"}
+  - {from: 2, to: 1, label: "完成并返回", detail: "设备侧结果已经写入对应缓冲。"}
+  - {from: 1, to: 0, label: "裁回输入维度", detail: "包装层丢弃多余的末维位置，将各份梯度交回。"}
 {{< /trace >}}
 
 `csrc/flash_attn/flash_api.cpp` 的 `mha_bwd` 检查反向输入并准备参数，`run_mha_bwd` 分发到 FA2 的反向模板。启用 dropout 时须重放对应前向的 mask；GQA 中多个 Q 头共享 KV 头，相应的 dK、dV 必须归并。`deterministic` 会影响可选的反向实现。`flash_attn_with_kvcache` 是推理接口，没有对应的反向保证。[FA2 绑定](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/csrc/flash_attn/flash_api.cpp) · [FA2 反向内核](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/csrc/flash_attn/src/flash_bwd_kernel.h)
@@ -263,40 +250,15 @@ for each (n_block, bidh, bidb) from Scheduler:
 每次 `bwd_step()` 包含 5 个矩阵乘法操作：
 
 ```mermaid
-graph TD
-    subgraph inputs["输入"]
-        Q["Q block"]
-        K["K block"]
-        V["V block"]
-        dO["dO block"]
-        LSE["LSE"]
-    end
-
-    subgraph gemm["5 个 GEMM"]
-        G1["GEMM1: S = scale * (Q @ K^T)"]
-        G2["GEMM2: dV += P^T @ dO"]
-        G3["GEMM3: dP = dO @ V^T"]
-        G4["GEMM4: 累加 dQ"]
-        G5["GEMM5: 累加 dK"]
-    end
-
-    subgraph intermediate["中间计算"]
-        SM["P = softmax(S, LSE)"]
-        DS["dS = P ⊙ (dP - D)"]
-    end
-
-    Q --> G1
-    K --> G1
-    G1 --> SM
-    LSE --> SM
-    SM --> G2
-    dO --> G2
-    dO --> G3
-    V --> G3
-    SM --> DS
-    G3 --> DS
-    DS --> G4
-    K --> G4
-    DS --> G5
-    Q --> G5
+flowchart TD
+    Q["Q 与 K"] --> S["① QKᵀ 并缩放"]
+    S --> P["结合 LSE 恢复 P"]
+    P --> V["③ dV = Pᵀ dO"]
+    P --> E["dS = P 逐项乘以 dP − D"]
+    A["② dP = dO Vᵀ"] --> E
+    D["D 为 dO 与 O 的行内积"] --> E
+    E --> B["④ dS K 贡献 dQ"]
+    E --> C["⑤ dSᵀ Q 贡献 dK"]
 ```
+
+序号对应[这条 Hopper 示例的五次矩阵乘](/flashattention/03-cuda-kernel/04-backward-kernel-impl/)。④、⑤ 都要计入打分缩放，具体应用时刻由实现决定。这里没有使用 dropout 或 softcap。

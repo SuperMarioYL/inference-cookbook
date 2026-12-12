@@ -1,9 +1,36 @@
 ---
 title: "怎样从指标区分 HBM、UCM 和存储读取"
+description: "用同一批输入算出外部贡献占 25% 和候选命中率 50%，对照分层字节与抓取时机。"
 weight: 2
 ---
 
 一次长前缀请求可能先命中 HBM，余下部分再去 UCM 查。统计时给结果配上它对应的请求范围。若总输入 1,024 个 token，HBM 覆盖 512，UCM 再覆盖 256，外部贡献占全部输入 25%，占剩余候选 50%。前一个比例衡量对全部输入的贡献，后一个衡量外部查询的命中率。
+
+## 用两次快照算两个比率
+
+假设一段时间里只有一次普通前缀查询，完整输入 1024 个位置，外部候选为扣除设备命中后的 512 个。以下是演算数据，已按同一组实例和标签汇总，不包含其他请求。
+
+| 统计项 | 前 | 后 | 增量 |
+|---|---:|---:|---:|
+| 输入位置（客户端记录） | 2048 | 3072 | 1024 |
+| 设备命中 | 256 | 768 | 512 |
+| 外部命中 | 128 | 384 | 256 |
+
+{{< stateboard >}}
+title: "把输入等分成四份，每份 256 个位置"
+rows: ["位置段", "来源"]
+steps:
+  - title: "先扣掉设备命中"
+    detail: "设备占去前两格。若要计算外部候选的命中率，分母只留后两格。"
+    cells: [["1–256", "257–512", "513–768", "769–1024"], ["设备", "设备", "待查", "待查"]]
+    focus: [[1, 0], [1, 1]]
+  - title: "再看 UCM"
+    detail: "第三格从外部补上。按全部四格算是 25%，按实际查询的两格算是 50%。末段还需计算。"
+    cells: [["1–256", "257–512", "513–768", "769–1024"], ["设备", "设备", "UCM", "计算"]]
+    focus: [[1, 2]]
+{{< /stateboard >}}
+
+真实查询还可能受完整块边界和布局限制。按实际计数口径决定分母，不能永远用总输入减设备命中替代外部查询长度。下面这些指标分别回答不同问题。
 
 |v0.9.1 指标|可回答的问题|
 |---|---|
@@ -25,7 +52,7 @@ weight: 2
 vLLM 处理请求时从各 DP 的 scheduler 和 worker 汇集 connector 统计，再写入 API Server 的 Prometheus registry。请求 `/metrics` 只读取该 registry；空闲时在后端发生的事件可能要等下次服务请求才出现在端点。测试可先开启 `enable_metrics: true`、记录初值、完成冷/热请求，再抓取一个完整观测窗口。
 
 ```bash
-curl -fsS http://localhost:7800/metrics | grep -E '^ucm:(gpu_hbm_hit_tokens_total|ucm_hit_tokens_total|load_bytes_total|save_bytes_total)'
+curl -fsS http://localhost:7800/metrics | grep -E '^ucm:(total_prefix_query_tokens_total|gpu_hbm_hit_tokens_total|ucm_hit_tokens_total|load_bytes_total|save_bytes_total|posix_s2h_bytes_total)'
 ```
 
 对有多个 worker 的聚合要留意 `engine`、`worker_rank` 和模型标签。观察累计值应使用相同时间段的增量；平均加载量可以按字节与实际操作次数计算，命中率则按 token 或 block 单独计算。

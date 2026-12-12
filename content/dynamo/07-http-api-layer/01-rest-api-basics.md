@@ -1,384 +1,57 @@
 ---
 title: "REST API 基础"
 weight: 1
+description: "用同一组聊天参数比较完整 JSON 与 SSE 响应，区分服务存活、模型可见和生成完成。"
 ---
 
-## 固定 HTTP 地址后怎样验证模型可服务
+假设[单机部署](/dynamo/06-python-sdk/05-cli-tools/)已经在 `127.0.0.1:8000` 为 `Qwen/Qwen3-0.6B` 提供服务。我们将同一条聊天请求分别发两次，只改变 `stream`，观察客户端何时能看到回复。
 
-先查询 `/health` 查看前端状态，再由 `/v1/models` 取得模型名。给这个名字发送一条 chat completion，从返回的消息读取模型实际生成的文本。 [Frontend 健康检查](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/docs/fern/pages/reference/observability/health-checks.mdx)
-
-## 1. REST API 设计原则
-
-### 1.1 核心原则
-
-REST（Representational State Transfer）是 Web API 设计的主流范式：
-
-| 原则 | 说明 | 示例 |
-|------|------|------|
-| 资源导向 | URL 表示资源 | `/v1/models`、`/v1/chat/completions` |
-| 无状态 | 每个请求独立 | 不依赖服务端会话 |
-| 统一接口 | 标准 HTTP 方法 | GET、POST、PUT、DELETE |
-| 分层系统 | 客户端无感知中间层 | 负载均衡、网关 |
-
-### 1.2 HTTP 方法语义
-
-```mermaid
-graph LR
-    subgraph methods["HTTP 方法"]
-        G["GET"]
-        P["POST"]
-        U["PUT"]
-        D["DELETE"]
-    end
-
-    subgraph semantics["语义"]
-        G --> GS["读取资源"]
-        P --> PS["创建资源"]
-        U --> US["更新资源"]
-        D --> DS["删除资源"]
-    end
-```
-
-| 方法 | 幂等性 | 安全性 | 典型用途 |
-|------|--------|--------|----------|
-| GET | 是 | 是 | 查询资源 |
-| POST | 否 | 否 | 创建资源 |
-| PUT | 是 | 否 | 全量更新 |
-| PATCH | 否 | 否 | 部分更新 |
-| DELETE | 是 | 否 | 删除资源 |
-
----
-
-## 2. LLM 推理 API 的特殊挑战
-
-### 2.1 流式响应需求
-
-传统 HTTP 请求-响应模型：
-
-```
-Client ──Request──> Server
-Client <──Response── Server (一次性返回)
-```
-
-LLM 流式响应模型：
-
-```
-Client ──Request──> Server
-Client <──Token 1── Server
-Client <──Token 2── Server
-Client <──Token 3── Server
-...
-Client <──[DONE]─── Server
-```
-
-### 2.2 时序对比
-
-{{< trace >}}
-title: 一次请求两种返回方式
-actors: ["客户端", "Frontend", "推理引擎"]
-steps:
-  - from: 0
-    to: 1
-    label: "请求完整响应"
-    detail: "客户端先以非流式方式发送。"
-  - from: 2
-    to: 1
-    label: "输出 A、B"
-    detail: "引擎先后产生两个片段；前端收集这次生成的结果。"
-  - from: 1
-    to: 0
-    label: "完整返回 AB"
-    detail: "客户端一次收到聚合后的文本。"
-  - from: 0
-    to: 1
-    label: "请求流式响应"
-    detail: "第二次打开 stream，前端有可见增量就写回。"
-  - from: 1
-    to: 0
-    label: "先 A 后 B"
-    detail: "客户端可以在 B 生成之前读取 A，最后读到结束事件。"
-{{< /trace >}}
-
-### 2.3 特殊需求
-
-| 需求 | 说明 | 解决方案 |
-|------|------|----------|
-| 长连接 | Token 生成可能持续数分钟 | 适当的超时配置 |
-| 断开检测 | 客户端断开需取消生成 | 服务端主动检测 |
-| 高并发 | GPU 资源有限 | 请求排队、负载均衡 |
-| 资源管理 | 及时释放计算资源 | RAII 模式 |
-
----
-
-## 3. 流式响应技术选型
-
-### 3.1 技术对比
-
-| 技术 | 方向 | 协议 | 特点 | 适用场景 |
-|------|------|------|------|----------|
-| **SSE** | 单向 | HTTP/1.1 | 自动重连、文本 | LLM Token 流 ✓ |
-| WebSocket | 双向 | 升级协议 | 二进制支持 | 聊天应用 |
-| HTTP/2 Push | 单向 | HTTP/2 | 需要 HTTP/2 | 静态资源 |
-| Long Polling | 单向 | HTTP/1.1 | 兼容性好 | 遗留系统 |
-
-### 3.2 为什么选择 SSE
-
-```mermaid
-graph TB
-    subgraph sse["SSE 优势"]
-        A["HTTP/1.1 兼容"]
-        B["自动重连"]
-        C["简单协议"]
-        D["浏览器原生支持"]
-    end
-
-    subgraph llm["LLM 需求"]
-        E["服务端推送"]
-        F["文本数据"]
-        G["单向流"]
-        H["易于调试"]
-    end
-
-    A --> E
-    C --> F
-    B --> G
-    D --> H
-```
-
-### 3.3 SSE 协议格式
-
-```http
-HTTP/1.1 200 OK
-Content-Type: text/event-stream
-Cache-Control: no-cache
-Connection: keep-alive
-
-data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"Hello"}}]}
-
-data: {"id":"chatcmpl-1","choices":[{"delta":{"content":" world"}}]}
-
-data: [DONE]
-```
-
-SSE 事件格式：
-
-| 字段 | 说明 |
-|------|------|
-| `data:` | 数据内容（必需） |
-| `event:` | 事件类型（可选） |
-| `id:` | 事件 ID（可选） |
-| `retry:` | 重连间隔（可选） |
-
----
-
-## 4. OpenAI API 规范
-
-### 4.1 为什么兼容 OpenAI
-
-OpenAI API 已成为 LLM 服务的事实标准：
-
-- **广泛采用**：大量客户端库和应用支持
-- **文档完善**：详细的 API 文档
-- **生态丰富**：LangChain、LlamaIndex 等框架原生支持
-- **易于迁移**：用户可以无缝切换
-
-### 4.2 核心端点
-
-| 端点 | 方法 | 说明 |
-|------|------|------|
-| `/v1/chat/completions` | POST | 聊天完成（主要端点） |
-| `/v1/completions` | POST | 文本完成（Legacy） |
-| `/v1/models` | GET | 列出可用模型 |
-
-### 4.3 请求格式
-
-```json
-{
-  "model": "llama-3-70b",
-  "messages": [
-    {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": "Hello!"}
-  ],
-  "stream": true,
-  "max_tokens": 256,
-  "temperature": 0.7
-}
-```
-
-### 4.4 响应格式
-
-#### 非流式响应
-
-```json
-{
-  "id": "chatcmpl-123",
-  "object": "chat.completion",
-  "created": 1694268190,
-  "model": "llama-3-70b",
-  "choices": [
-    {
-      "index": 0,
-      "message": {
-        "role": "assistant",
-        "content": "Hello! How can I help you today?"
-      },
-      "finish_reason": "stop"
-    }
-  ],
-  "usage": {
-    "prompt_tokens": 10,
-    "completion_tokens": 8,
-    "total_tokens": 18
-  }
-}
-```
-
-#### 流式响应（SSE）
-
-```
-data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"llama-3-70b","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
-
-data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"llama-3-70b","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
-
-data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"llama-3-70b","choices":[{"index":0,"delta":{"content":"!"},"finish_reason":null}]}
-
-data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"llama-3-70b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
-
-data: [DONE]
-```
-
-### 4.5 消息角色
-
-| 角色 | 说明 |
-|------|------|
-| `system` | 系统指令，定义助手行为 |
-| `user` | 用户输入 |
-| `assistant` | 助手回复 |
-| `tool` | 工具调用结果 |
-
----
-
-## 5. 请求参数详解
-
-### 5.1 采样参数
-
-| 参数 | 类型 | 说明 | 默认值 |
-|------|------|------|--------|
-| `temperature` | float | 控制随机性，0-2 | 1.0 |
-| `top_p` | float | 核采样概率 | 1.0 |
-| `frequency_penalty` | float | 频率惩罚 | 0 |
-| `presence_penalty` | float | 存在惩罚 | 0 |
-
-### 5.2 生成控制
-
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `max_tokens` | int | 最大生成 Token 数 |
-| `stop` | array | 停止词列表 |
-| `n` | int | 生成候选数量 |
-
-### 5.3 参数效果
-
-```mermaid
-graph LR
-    subgraph temp["Temperature 效果"]
-        T0["0.0 - 确定性"]
-        T1["0.7 - 平衡"]
-        T2["2.0 - 高随机"]
-    end
-
-    subgraph output["输出特征"]
-        T0 --> O0["总是相同输出"]
-        T1 --> O1["多样但合理"]
-        T2 --> O2["创意但可能离题"]
-    end
-```
-
----
-
-## 6. 错误处理
-
-### 6.1 HTTP 状态码
-
-| 状态码 | 说明 | 示例场景 |
-|--------|------|----------|
-| 200 | 成功 | 正常响应 |
-| 400 | 请求错误 | 参数格式错误 |
-| 401 | 未授权 | API Key 无效 |
-| 404 | 未找到 | 模型不存在 |
-| 429 | 限流 | 请求过多 |
-| 500 | 服务器错误 | 内部异常 |
-| 503 | 服务不可用 | 模型未就绪 |
-
-### 6.2 错误响应格式
-
-```json
-{
-  "error": {
-    "message": "Model 'unknown-model' not found",
-    "type": "invalid_request_error",
-    "code": "model_not_found"
-  }
-}
-```
-
----
-
-## 7. 客户端使用示例
-
-### 7.1 Python（openai 库）
-
-```python
-from openai import OpenAI
-
-client = OpenAI(
-    base_url="http://localhost:8080/v1",
-    api_key="not-needed"
-)
-
-# 非流式
-response = client.chat.completions.create(
-    model="llama-3-70b",
-    messages=[{"role": "user", "content": "Hello!"}]
-)
-print(response.choices[0].message.content)
-
-# 流式
-stream = client.chat.completions.create(
-    model="llama-3-70b",
-    messages=[{"role": "user", "content": "Hello!"}],
-    stream=True
-)
-for chunk in stream:
-    if chunk.choices[0].delta.content:
-        print(chunk.choices[0].delta.content, end="")
-```
-
-### 7.2 cURL
+## 先确认服务和模型
 
 ```bash
-# 非流式
-curl http://localhost:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "llama-3-70b",
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
-
-# 流式
-curl http://localhost:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "llama-3-70b",
-    "messages": [{"role": "user", "content": "Hello!"}],
-    "stream": true
-  }'
+base=http://127.0.0.1:8000
+curl -sS -i "$base/health"
+curl -sS -i "$base/v1/models"
 ```
 
----
+`GET /health` 返回前端状态，检查正文的实例列表。`GET /v1/models` 用于读取模型 ID。若部署改了服务名，下面 JSON 的 `model` 也要跟着改。`POST /v1/chat/completions` 才会提交聊天生成。它接收消息列表，不要把只含纯文本 prompt 的请求体直接搬过来。
 
-## 参考资料
+## 一次拿完整答案，或边生成边读
 
-- [OpenAI API 参考](https://platform.openai.com/docs/api-reference)
-- [Server-Sent Events 规范](https://html.spec.whatwg.org/multipage/server-sent-events.html)
-- [REST API 设计指南](https://restfulapi.net/)
+```bash
+curl -sS -i "$base/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"什么是预填充？"}],"max_tokens":64,"stream":false}'
+
+curl -sS -i -N "$base/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen3-0.6B","messages":[{"role":"user","content":"什么是预填充？"}],"max_tokens":64,"stream":true}'
+```
+
+`-i` 显示响应头，`-N` 关闭 curl 的输出缓冲。以下用 A、B 两个可见片段示意返回方式，两次独立生成的具体措辞可能不同。
+
+{{< stateboard >}}
+title: "一次请求两种返回方式"
+rows: ["引擎进度", "普通响应", "流式响应"]
+steps:
+  - title: "收到首段"
+    detail: "普通响应等待剩余结果。开启流式响应后，前端已可以写出可见增量 A。"
+    cells: [["A"], ["等待"], ["A"]]
+    focus: [[2, 0]]
+  - title: "收到第二段"
+    detail: "普通路径在前端聚合 AB，流式路径此次只发 B。"
+    cells: [["AB"], ["聚合中"], ["B"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "正常结束"
+    detail: "普通路径给出完整 JSON，流式路径在结束原因后还会给出终止事件。"
+    cells: [["结束"], ["返回 AB"], ["[DONE]"]]
+    focus: [[1, 0], [2, 0]]
+{{< /stateboard >}}
+
+## 收到之后看什么
+
+普通响应读取 `choices[0].message.content`。流式响应由空行分隔一连串事件，读取 `choices[0].delta.content` 的可见增量并依次拼接。只有角色、用量或结束原因的项可以没有文本。一次网络读取不保证恰好一个事件，更不能把事件数量当成生成 token 数。
+
+温度和采样策略影响候选项分布。即便选择贪婪采样，也不要把跨设备、版本和批次的文字逐字一致当作 HTTP 连通性的判据。先核对状态、模型 ID、响应结构和结束原因，再研究生成内容。
+
+浏览器要提交带 JSON 的 POST，可参考[使用 fetch 处理增量](/dynamo/07-http-api-layer/04-streaming-response/)。如果收到的是错误体，先判断[错误发生在哪个阶段](/dynamo/07-http-api-layer/05-error-handling/)。[Dynamo 1.6.2 健康检查](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/docs/fern/pages/reference/observability/health-checks.mdx)

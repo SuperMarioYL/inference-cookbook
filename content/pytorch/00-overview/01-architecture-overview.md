@@ -1,5 +1,6 @@
 ---
 title: "PyTorch 源码架构全景"
+description: "从一次 CPU 加法辨认构建时的绑定生成、运行时的内核派发及编译路径。"
 weight: 1
 ---
 
@@ -7,55 +8,28 @@ weight: 1
 
 ## 从 Python 调用到设备内核
 
-Python 端接收张量，绑定层把参数交给 ATen。Dispatcher 根据算子和分发键找到实现，CPU 或设备内核读取张量的底层存储。下面的目录图标出了沿途会遇到的模块。
+```python
+import torch
+a = torch.tensor([1., 2., 3.])
+b = torch.tensor([4., 5., 6.])
+print(torch.add(a, b))  # tensor([5., 7., 9.])
+```
+
+构建 PyTorch 时，torchgen 根据声明生成绑定和注册代码。运行上面的脚本时，调用方直接使用已安装的实现。实线跟踪本次计算，虚线表示构建产物的来源。
 
 ```mermaid
-flowchart TB
-    subgraph layer1["Python 层 - torch/"]
-        direction LR
-        nn["torch.nn\n神经网络模块"]
-        optim["torch.optim\n优化器"]
-        autograd_py["torch.autograd\n自动微分 API"]
-        dynamo["torch._dynamo\n图捕获"]
-        inductor["torch._inductor\n代码生成"]
-        fx["torch.fx\nFX 图系统"]
-        export["torch.export\n模型导出"]
-        dist_py["torch.distributed\n分布式"]
-        cuda_py["torch.cuda\nCUDA 管理"]
-    end
-
-    subgraph layer2["C++ 绑定层 - torch/csrc/"]
-        direction LR
-        autograd_cpp["autograd/\n自动微分引擎"]
-        dynamo_cpp["dynamo/\nDynamo 运行时"]
-        jit_cpp["jit/\nTorchScript"]
-        dist_cpp["distributed/\n分布式后端"]
-        tensor_bind["tensor/\nTensor 绑定"]
-    end
-
-    subgraph layer3["核心 C++ 层"]
-        direction LR
-        aten["ATen - aten/src/ATen/\n算子库"]
-        c10["c10 - c10/core/\n基础设施"]
-        torchgen["torchgen/\n代码生成器"]
-    end
-
-    layer1 -- "pybind11 / CPython API" --> layer2
-    layer2 -- "C++ 直接调用" --> layer3
-
-    style layer1 fill:#e8f4fd,stroke:#2196F3,stroke-width:2px
-    style layer2 fill:#fff3e0,stroke:#FF9800,stroke-width:2px
-    style layer3 fill:#e8f5e9,stroke:#4CAF50,stroke-width:2px
+flowchart TD
+    G["构建时 · torchgen"] -.-> B["参数绑定"]
+    G -.-> T["算子注册表"]
+    A["运行时 · torch.add"] --> B
+    B --> D["Dispatcher"]
+    D -->|"查 add.Tensor"| T
+    T --> C["CPU 实现"]
 ```
 
 ### 设计哲学 - 为什么要分三层
 
-PyTorch 采用三层架构并非偶然，其背后有几个关键的设计考量：
-
-1. **易用性与性能的平衡** - Python 层提供直观的 API，C++ 层保证计算性能。用户几乎不需要接触 C++ 代码，但底层运算全部在 C++ 中完成。
-2. **关注点分离** - 绑定层将 Python 的动态特性（引用计数、GIL）与 C++ 的高性能运算隔离开来，两侧可以独立演进。
-3. **多语言复用** - 核心 C++ 层（ATen、c10）不依赖 Python，可被 C++ Frontend（LibTorch）、移动端推理等场景直接复用。
-4. **代码生成驱动** - 通过 `torchgen/` 自动从算子定义文件生成大量胶水代码，减少人工维护成本并保证一致性。
+Python 绑定负责识别参数和重载。分发器把算子名、张量属性和线程状态联系到实现。实现层再安排真正的数据读写。要增加一种设备实现，可以从已有 schema 和注册入口着手，无须在每个 Python 调用处判断设备。
 
 ## 源码目录结构总览
 
@@ -150,13 +124,13 @@ PyTorch 的一个重要特色是大量使用代码生成。`torchgen/` 读取 `a
 给两个 CPU 张量做逐元素加法。Python 代码只需要 `torch.add(a, b)`，下面沿一次普通的 float32 调用跟到结果。
 
 {{< trace >}}
-title: 两个 CPU 张量相加
-actors: ["Python", "算子绑定", "Dispatcher", "CPU 内核"]
+title: "两个 CPU 张量相加"
+actors: ["Python", "绑定", "分发器", "CPU 内核"]
 steps:
-  - {from: 0, to: 1, label: "传入 a、b", detail: "a 为 [1, 2, 3]，b 为 [4, 5, 6]。绑定层将参数对应到 aten::add.Tensor 的签名。"}
-  - {from: 1, to: 2, label: "调用 aten::add", detail: "分发器结合输入张量和线程当前的分发键选择实现。"}
-  - {from: 2, to: 3, label: "执行 CPU 加法", detail: "两组输入在 CPU 上。内核依次计算 1+4、2+5、3+6，并将三个结果写入输出。"}
-  - {from: 3, to: 0, label: "返回结果", detail: "Python 调用得到 [5, 7, 9]。需要记录梯度时，自动求导包装层还会为输出接上反向图。"}
+  - {from: 0, to: 1, label: "[1,2,3] 与 [4,5,6]", detail: "两边都是 float32 的一维张量。"}
+  - {from: 1, to: 2, label: "aten::add.Tensor", detail: "根据参数选择接收两个张量的重载。"}
+  - {from: 2, to: 3, label: "按 CPU 路径计算", detail: "为突出设备选择，省略可选的包装与重新分发。"}
+  - {from: 3, to: 0, label: "结果 [5,7,9]", detail: "沿原调用链返回，三个位置各自相加。"}
 {{< /trace >}}
 
 ### 通信机制的关键细节
@@ -172,58 +146,7 @@ steps:
 
 ## 模块依赖关系
 
-PyTorch 的各模块之间存在复杂但有规律的依赖关系。下图展示了主要模块的依赖层次：
-
-```mermaid
-flowchart BT
-    subgraph foundation["基础层"]
-        c10_core["c10/core\nTensorImpl, Allocator\nDispatchKey, Device"]
-        c10_util["c10/util\n工具库"]
-    end
-
-    subgraph aten_layer["ATen 算子层"]
-        aten_core["ATen/core\nTensor, Dispatch"]
-        aten_native["ATen/native\n2000+ 原生算子"]
-        aten_cuda["ATen/cuda\nCUDA 基础设施"]
-    end
-
-    subgraph binding_layer["绑定与引擎层"]
-        csrc_autograd["csrc/autograd\n反向传播引擎"]
-        csrc_dynamo["csrc/dynamo\n字节码 Hook"]
-        csrc_jit["csrc/jit\nTorchScript"]
-    end
-
-    subgraph python_layer["Python 应用层"]
-        torch_nn["torch.nn"]
-        torch_optim["torch.optim"]
-        torch_compile["torch.compile\n(Dynamo + Inductor)"]
-        torch_dist["torch.distributed"]
-    end
-
-    c10_util --> c10_core
-    c10_core --> aten_core
-    aten_core --> aten_native
-    aten_core --> aten_cuda
-    aten_core --> csrc_autograd
-    aten_native --> csrc_autograd
-    csrc_autograd --> torch_nn
-    csrc_autograd --> torch_optim
-    csrc_dynamo --> torch_compile
-    csrc_autograd --> torch_dist
-    c10_core --> csrc_jit
-
-    style foundation fill:#e8f5e9,stroke:#4CAF50,stroke-width:2px
-    style aten_layer fill:#fff9c4,stroke:#FFC107,stroke-width:2px
-    style binding_layer fill:#fff3e0,stroke:#FF9800,stroke-width:2px
-    style python_layer fill:#e8f4fd,stroke:#2196F3,stroke-width:2px
-```
-
-**依赖规则：**
-
-- 箭头方向表示"被依赖"关系（A → B 表示 B 依赖 A）
-- 底层不依赖上层 —— `c10` 完全不知道 `ATen` 的存在，`ATen` 不依赖 `torch/csrc/`
-- 同层模块之间尽量减少耦合
-- Python 层可以自由调用绑定层和核心层（通过绑定），但核心层不依赖 Python
+从加法向下查，`aten/src/ATen/native/BinaryOps.cpp` 处理算子逻辑，TensorIterator 描述逐元素遍历，[c10/core](https://github.com/pytorch/pytorch/tree/v2.15.0/c10/core) 则提供设备、类型和存储元数据。反过来查模块如何使用这些算子，见[模块与函数](/pytorch/04-code-walkthrough/04-functional-vs-module/)。
 
 ## 实战示例 - 追踪一个简单操作的完整链路
 
@@ -243,44 +166,7 @@ c = a + b  # 等价于 torch.add(a, b)
 print(c)  # tensor([5., 7., 9.])
 ```
 
-这个看似简单的 `a + b` 在源码层面经历了以下关键步骤：
-
-```
-用户代码: a + b
-    │
-    ▼
-Python 层: torch/
-    Tensor.__add__ 被调用
-    转发到 torch.add()
-    │
-    ▼
-C++ 绑定层: torch/csrc/
-    自动生成的 THPVariable_add 函数
-    解析 Python 参数，转为 C++ 类型
-    │
-    ▼
-Dispatcher: c10/core/
-    Dispatcher::call() 被调用
-    从 a 和 b 的 DispatchKeySet 计算目标 key
-    查表找到对应的 kernel
-    │
-    ▼
-ATen Kernel: aten/src/ATen/native/
-    BinaryOps.cpp -> at::native::add
-    调用 TensorIterator 执行逐元素加法
-    │
-    ▼
-底层计算:
-    CPU: 使用 SIMD 向量化加速
-    CUDA: 启动 GPU kernel
-```
-
-在对应版本的源码树中，可以从这些入口定位刚才的调用。
-
-**Python 层入口** - Tensor 的 `__add__` 方法：
-```
-torch/_C/_VariableFunctions.pyi  # 自动生成的类型声明
-```
+定位刚才的加法，先在 [native_functions.yaml](https://github.com/pytorch/pytorch/blob/v2.15.0/aten/src/ATen/native/native_functions.yaml) 查 `add.Tensor`。`torch/_C/_VariableFunctions.pyi` 给出类型声明，不包含设备计算代码。
 
 **C++ 绑定** - 自动生成的包装函数：
 ```
@@ -301,21 +187,11 @@ aten/src/ATen/TensorIterator.h      # 逐元素运算框架
 
 ### 如何自己追踪调用链
 
-在实际调试时，可以使用以下方式追踪完整调用链：
+安装包中的内部查询工具可以列出本机已注册的实现。它展示候选列表，要确认一次调用实际选择的路径，参见[派发调试](/pytorch/04-code-walkthrough/02-dispatch-codepath-debug/)。
 
 ```python
 import torch
-
-# 方法 1: 使用 torch.overrides 查看分发信息
-print(torch.overrides.get_overridable_functions())
-
-# 方法 2: 使用 TORCH_SHOW_DISPATCH_TRACE 环境变量
-# 设置后运行代码可以看到完整的 dispatch 路径
-# TORCH_SHOW_DISPATCH_TRACE=1 python your_script.py
-
-# 方法 3: 使用 torch._C._dispatch_get_registrations_for_dispatch_key
-# 查看特定 dispatch key 下注册了哪些算子
-print(torch._C._dispatch_get_registrations_for_dispatch_key("CPU")[:5])
+print(torch._C._dispatch_dump("aten::add.Tensor"))
 ```
 
 ## torch.compile 编译器栈的架构位置
@@ -323,44 +199,20 @@ print(torch._C._dispatch_get_registrations_for_dispatch_key("CPU")[:5])
 PyTorch 2.0 引入的 `torch.compile()` 是一个横跨三层的重要特性，其架构位置如下：
 
 ```mermaid
-flowchart LR
-    subgraph capture["图捕获阶段"]
-        user_code["用户 Python 代码"]
-        dynamo_py["torch._dynamo\n(Python 层)"]
-        dynamo_c["torch/csrc/dynamo\n(C++ 绑定层)"]
-    end
-
-    subgraph ir["中间表示"]
-        fx_graph["torch.fx.Graph\n(FX IR)"]
-    end
-
-    subgraph optimize["优化与代码生成"]
-        inductor["torch._inductor\n(Python 层)"]
-        triton["Triton Kernel\n(GPU)"]
-        cpp_kern["C++ Kernel\n(CPU)"]
-    end
-
-    user_code -->|"eval_frame hook"| dynamo_py
-    dynamo_py -->|"CPython API"| dynamo_c
-    dynamo_c -->|"字节码分析"| dynamo_py
-    dynamo_py -->|"生成"| fx_graph
-    fx_graph -->|"传入"| inductor
-    inductor -->|"生成"| triton
-    inductor -->|"生成"| cpp_kern
-
-    style capture fill:#fce4ec,stroke:#E91E63,stroke-width:2px
-    style ir fill:#f3e5f5,stroke:#9C27B0,stroke-width:2px
-    style optimize fill:#e3f2fd,stroke:#2196F3,stroke-width:2px
+flowchart TD
+    P["Python 帧"] --> D["Dynamo 捕获计算"]
+    D --> F["FX 图 · add"]
+    F --> B["后端处理图"]
+    B --> I["Inductor 调度"]
+    I --> C["生成新内核"]
+    I --> L["调用已有算子库"]
 ```
 
-`torch.compile()` 的流程串联了多个层次：
-- **Dynamo** 在 Python 层通过 CPython 的 `eval_frame` hook 截获字节码，在 C++ 绑定层实现高性能的 frame evaluation
-- **FX** 在 Python 层提供图 IR 表示
-- **Inductor** 在 Python 层将 FX 图编译为 Triton（GPU）或 C++（CPU）代码
+对 `torch.compile` 包装的函数，Dynamo 从 Python 帧捕获可追踪操作。捕获成功不代表一定会融合，输出代码和运行记录才能说明本次实际做了什么。参见[编译器栈](/pytorch/05-advanced-topics/01-compiler-stack-overview/)。
 
 ## 小结
 
-PyTorch 的三层架构是理解其源码的钥匙。回顾要点：
+用下表区分运行时入口与实现。
 
 | 层次 | 目录 | 核心职责 | 语言 |
 |------|------|----------|------|
@@ -368,14 +220,7 @@ PyTorch 的三层架构是理解其源码的钥匙。回顾要点：
 | C++ 绑定层 | `torch/csrc/` | Python-C++ 桥梁、Autograd 引擎、Dynamo 运行时 | C++（含 CPython API） |
 | 核心 C++ 层 | `aten/`, `c10/` | 算子实现、TensorImpl、Dispatcher、内存管理 | C++ |
 
-**关键设计原则：**
-
-1. **向下依赖，不向上反转** - 底层不依赖上层，保证核心库的独立性
-2. **Dispatcher 是中枢** - 所有算子通过统一的分发机制路由，实现设备无关的 API
-3. **代码生成驱动一致性** - `torchgen/` 从单一声明源（`native_functions.yaml`）生成跨层代码
-4. **Python 负责灵活性，C++ 负责性能** - 两种语言各取所长
-
-掌握这个架构全景后，读者可以进入后续模块的深度分析。建议先阅读 [Module 1 - Tensor 与 Storage](/pytorch/01-introduction/01-tensor-basics-tutorial/) 了解最底层的数据结构，或者跳到 [Module 3 - NN Module](/pytorch/03-core-modules/01-module-core-mechanism/) 从最熟悉的用户 API 开始深入。
+想看两个输入如何共享内存，读[张量视图](/pytorch/01-introduction/01-tensor-basics-tutorial/)。想查某个设备上为什么没有实现，读[算子注册](/pytorch/03-core-modules/08-operator-registration/)。
 
 ## 延伸阅读
 

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 452 250" role="img" aria-labelledby="vllm-blocks-title">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 452 306" role="img" aria-labelledby="vllm-blocks-title">
   <title id="vllm-blocks-title">两条请求如何共享前 32 个 token</title>
   <desc>块长 16。P0 和 P1 保存共同前缀，P2 保存请求 B 的后缀。</desc>
   <defs><marker id="vllm-blocks-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 Z" class="arrowhead"/></marker></defs>
@@ -6,7 +6,7 @@
   <text x="16" y="84" class="label" text-anchor="start">物理块</text>
   <text x="16" y="125" class="label" text-anchor="start">引用数</text>
   <text x="16" y="179" class="label" text-anchor="start">token</text>
-  <text x="16" y="226" class="note" text-anchor="start">每块 16 个 token</text>
+  <text x="16" y="226" class="note" text-anchor="start">P0 可分配</text>
   <g data-frame="0">
     <title>A 写满两个块</title>
     <desc>A 的前 32 个 token 写入 P0、P1。每个物理块都有一个请求引用。</desc>
@@ -25,6 +25,10 @@
     <text x="256.5" y="178.5" class="label" text-anchor="middle">17–32</text>
     <rect x="313" y="155" width="115" height="37" rx="5" class="idle"/>
     <text x="370.5" y="178.5" class="label" text-anchor="middle">—</text>
+    <text x="156" y="226" text-anchor="middle" class="number">否</text>
+    <text x="16" y="271" class="label">P0 的旧键</text>
+    <rect x="111" y="246" width="316" height="36" rx="5" class="stored"/>
+    <text x="269" y="270" text-anchor="middle" class="label">仍可查到 P0，直到被改用</text>
   </g>
   <g data-frame="1" display="none">
     <title>B 命中共同前缀</title>
@@ -44,6 +48,10 @@
     <text x="256.5" y="178.5" class="label" text-anchor="middle">17–32</text>
     <rect x="313" y="155" width="115" height="37" rx="5" class="fresh"/>
     <text x="370.5" y="178.5" class="label" text-anchor="middle">33… 新后缀</text>
+    <text x="156" y="226" text-anchor="middle" class="number">否</text>
+    <text x="16" y="271" class="label">P0 的旧键</text>
+    <rect x="111" y="246" width="316" height="36" rx="5" class="stored"/>
+    <text x="269" y="270" text-anchor="middle" class="label">仍可查到 P0，直到被改用</text>
   </g>
   <g data-frame="2" display="none">
     <title>A 结束</title>
@@ -63,6 +71,10 @@
     <text x="256.5" y="178.5" class="label" text-anchor="middle">17–32</text>
     <rect x="313" y="155" width="115" height="37" rx="5" class="fresh"/>
     <text x="370.5" y="178.5" class="label" text-anchor="middle">33… 新后缀</text>
+    <text x="156" y="226" text-anchor="middle" class="number">否</text>
+    <text x="16" y="271" class="label">P0 的旧键</text>
+    <rect x="111" y="246" width="316" height="36" rx="5" class="stored"/>
+    <text x="269" y="270" text-anchor="middle" class="label">仍可查到 P0，直到被改用</text>
   </g>
   <g data-frame="3" display="none">
     <title>两个请求都已结束</title>
@@ -82,5 +94,9 @@
     <text x="256.5" y="178.5" class="label" text-anchor="middle">17–32</text>
     <rect x="313" y="155" width="115" height="37" rx="5" class="idle"/>
     <text x="370.5" y="178.5" class="label" text-anchor="middle">—</text>
+    <text x="156" y="226" text-anchor="middle" class="number">是</text>
+    <text x="16" y="271" class="label">P0 的旧键</text>
+    <rect x="111" y="246" width="316" height="36" rx="5" class="fresh"/>
+    <text x="269" y="270" text-anchor="middle" class="label">仍可查到 P0，直到被改用</text>
   </g>
 </svg>

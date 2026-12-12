@@ -1,139 +1,68 @@
 ---
 title: "KV 融合算法"
+description: "追踪 B 和问题 Q 怎样从五个位置压成两行，又如何按原下标写回 K、V 并参与注意力。"
 weight: 3
 ---
 
-假设只重算了位置 1 和 3。它们产生的新 K、V 要写回原来的两处；后续层收到的隐藏状态和残差也要按 1、3 这一相同顺序排列。
+承接[检查层选择](./02-hkvd-selection.md)。A、B、C、D 是文档，Q 是本次问题。后续层只收到 B、Q 两行输入，原下标为 `[1, 4]`。**把查询压成两行，和把两份新 KV 放回五个位置，是两个方向相反的操作。**
 
----
-
-## 5.3 KV Cache 融合算法
-
-### 5.3.1 算法描述
-
-在 status=2 的层中，将新计算的 HKVD token 的 KV 更新到旧 KV Cache 中。
-
-### 5.3.2 核心代码
-
-```python
-# 文件: vllm_blend/vllm/attention/backends/xformers.py
-# 位置: XFormersImpl.forward() 第 240-245 行
-
-if status in [2]:
-    # 获取 HKVD 索引
-    imp_indices = cache_fuse_metadata["imp_indices"]
-
-    # 核心：部分更新
-    # 只更新 HKVD token 对应位置的 KV
-    key_old[imp_indices] = key      # key 只包含 HKVD token
-    value_old[imp_indices] = value  # value 只包含 HKVD token
-
-    # 使用融合后的 KV 进行后续计算
-    key = key_old
-    value = value_old
-```
-
-### 5.3.3 融合过程图示
+## 从五行取出两行
 
 {{< stateboard >}}
-title: "位置 1 和 3 怎样写回旧缓存"
-rows: ["位置", "旧 KV", "融合结果"]
+title: "相同的原下标用于位置、隐藏状态和残差"
+rows: ["原下标", "隐藏状态", "残差"]
 steps:
-  - title: "读取旧数据"
-    detail: "整行旧 KV 保持原序列的四个位置。"
-    cells:
-      - ["0", "1", "2", "3"]
-      - ["K0", "K1", "K2", "K3"]
-      - ["·", "·", "·", "·"]
-    focus: [[1, 0], [1, 1], [1, 2], [1, 3]]
-  - title: "写回位置 1"
-    detail: "检查层选中了 1 和 3。先看位置 1，它接收本步重算出的新 KV。"
-    cells:
-      - ["0", "1", "2", "3"]
-      - ["K0", "K1", "K2", "K3"]
-      - ["K0", "新1", "K2", "K3"]
-    focus: [[2, 1]]
-  - title: "写回位置 3"
-    detail: "位置 3 同样更新，位置 0、2 仍保留原值。"
-    cells:
-      - ["0", "1", "2", "3"]
-      - ["K0", "K1", "K2", "K3"]
-      - ["K0", "新1", "K2", "新3"]
-    focus: [[2, 1], [2, 3]]
+  - title: "检查前"
+    detail: "五列依次对应 A、B、C、D 和问题 Q。h 表示隐藏状态，r 表示残差。"
+    cells: [["0", "1", "2", "3", "4"], ["hA", "hB", "hC", "hD", "hQ"], ["rA", "rB", "rC", "rD", "rQ"]]
+    focus: []
+  - title: "选中文档 B 和问题 Q"
+    detail: "注意力后端取出相应的查询，解码层对齐残差，模型循环保留同一批位置。"
+    cells: [["0", "1", "2", "3", "4"], ["hA", "hB", "hC", "hD", "hQ"], ["rA", "rB", "rC", "rD", "rQ"]]
+    focus: [[0, 1], [0, 4], [1, 1], [1, 4], [2, 1], [2, 4]]
+  - title: "下一层的输入"
+    detail: "紧凑张量只有前两格。行 0 属于原位置 1，行 1 属于原位置 4。后面三格仅用于对照。"
+    cells: [["1", "4", "·", "·", "·"], ["hB", "hQ", "·", "·", "·"], ["rB", "rQ", "·", "·", "·"]]
+    focus: [[0, 0], [0, 1]]
 {{< /stateboard >}}
 
-### 5.3.4 内存效率分析
+注意看三处调用。[注意力后端](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/attention/backends/xformers.py#L211-L222)保存 `imp_indices` 并筛选查询。[解码层](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/model_executor/models/llama.py#L258-L267)筛选残差，[模型循环](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/model_executor/models/llama.py#L367-L376)筛选位置。只要有一处拿错原下标，张量形状仍可能相同，内容却错位。
 
-这种部分更新策略非常高效：
-- 只需要存储 HKVD token 的新 KV（约 15%）
-- 直接在 old_kv 上原地更新
-- 不需要额外的大内存分配
+## 从两行写回五个位置
 
----
-
-## 5.4 层间传播算法
-
-### 5.4.1 残差连接处理
-
-在 Check 层（status=1）之后，残差连接也需要过滤：
-
-```python
-# 文件: vllm_blend/vllm/model_executor/models/llama.py
-# 位置: LlamaDecoderLayer.forward() 第 264-265 行
-
-if status == 1:
-    # 过滤残差，只保留 HKVD token 对应的部分
-    residual = residual[cache_fuse_metadata["imp_indices"]]
-```
-
-### 5.4.2 位置编码过滤
-
-在 LlamaModel 中，位置编码也需要过滤：
-
-```python
-# 文件: vllm_blend/vllm/model_executor/models/llama.py
-# 位置: LlamaModel.forward() 第 373-376 行
-
-if temp_status == 1:
-    # 过滤位置编码，只保留 HKVD token 的位置
-    positions = positions[self.cache_fuse_metadata["imp_indices"]]
-```
-
-### 5.4.3 层间数据一致性
+在检查后的层（`status == 2`），两行隐藏状态投影出两行新的 K、V。下面把文档旧值和问题的待写位置分开标记。
 
 {{< stateboard >}}
-title: "用同一索引压缩位置、残差和隐藏状态"
-rows: ["positions", "hidden", "residual"]
+title: "两行新 KV 写到 1 和 4，完整上下文仍有五列"
+rows: ["位置", "K", "V"]
 steps:
-  - title: "筛选前"
-    detail: "三行均按原 token 顺序排列。"
-    cells:
-      - ["0", "1", "2", "3"]
-      - ["h0", "h1", "h2", "h3"]
-      - ["r0", "r1", "r2", "r3"]
-    focus: [[0, 0], [0, 1], [0, 2], [0, 3]]
-  - title: "取相同索引"
-    detail: "选中 1、3，三行要取相同的两个位置。"
-    cells:
-      - ["0", "1", "2", "3"]
-      - ["h0", "h1", "h2", "h3"]
-      - ["r0", "r1", "r2", "r3"]
-    focus: [[0, 1], [0, 3], [1, 1], [1, 3], [2, 1], [2, 3]]
-  - title: "形成紧凑张量"
-    detail: "后续层的第 0 行属于原 token 1，第 1 行属于原 token 3。"
-    cells:
-      - ["1", "3", "·", "·"]
-      - ["h1", "h3", "·", "·"]
-      - ["r1", "r3", "·", "·"]
-    focus: [[0, 0], [0, 1], [1, 0], [1, 1], [2, 0], [2, 1]]
+  - title: "准备目标"
+    detail: "问题位置 4 需要新值。待写只表示不会依靠这里的旧值，实际缓冲需已分配。"
+    cells: [["A·0", "B·1", "C·2", "D·3", "Q·4"], ["KA", "KB", "KC", "KD", "待写"], ["VA", "VB", "VC", "VD", "待写"]]
+    focus: [[0, 1], [0, 4]]
+  - title: "按原下标覆盖"
+    detail: "紧凑行 0 写 B，紧凑行 1 写 Q。两行分别来自偏差筛选与后缀保护。"
+    cells: [["A·0", "B·1", "C·2", "D·3", "Q·4"], ["KA", "新KB", "KC", "KD", "新KQ"], ["VA", "新VB", "VC", "VD", "新VQ"]]
+    focus: [[1, 1], [2, 1], [1, 4], [2, 4]]
+  - title: "重用其余三列"
+    detail: "A、C、D 沿用原值。两行查询与合并后的整段 KV 做注意力，实际可见范围还受掩码限制。"
+    cells: [["A·0", "B·1", "C·2", "D·3", "Q·4"], ["KA", "新KB", "KC", "KD", "新KQ"], ["VA", "新VB", "VC", "VD", "新VQ"]]
+    focus: [[1, 0], [1, 2], [1, 3], [2, 0], [2, 2], [2, 3]]
 {{< /stateboard >}}
 
-### 5.4.4 完整的层间传播流程
+用标量代替每个位置的一对向量，可以直接检查写回方向。
 
-下一层用紧凑张量继续前向，注意力后端仍通过原序列位置访问整段 KV。位置向量、隐藏状态和残差同步选取，才会保持 token 对应关系。
+```python
+old = [10, 20, 30, 40, None]
+new = [21, 51]
+indices = [1, 4]
+for row, position in enumerate(indices):
+    old[position] = new[row]
+assert old == [10, 21, 30, 40, 51]
+```
 
----
+[原型后端](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/attention/backends/xformers.py#L232-L245)对 `key_old` 和 `value_old` 分别做索引赋值。检查层本身保留全量新 KV，部分覆盖发生在后续层。即使文档只选 1/4，完整 KV、两行新值和筛选工作区仍然占空间，不能按 25% 推算峰值显存。
 
-## 下一步
+## 两行查询可以看到哪些列
 
-- [实验设置](../06-experiments/01-setup.md) - 了解 CacheBlend 的实验评估方法
+原型的右下对齐掩码只接收两行与五列的长度关系。第一行会按倒数第二个位置读到列 3，第二行读到列 4。第一行实际来自 B（原位置 1），因此它还可能看到 C、D。这一点与按原下标严格执行的因果掩码不同。沿[矩形掩码的例子](../00-prerequisites/02-attention-mechanism.md)检查边界，再用[完整前向对照](../appendix/E-benchmarks.md)评估误差。

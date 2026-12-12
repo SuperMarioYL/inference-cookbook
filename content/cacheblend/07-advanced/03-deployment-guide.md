@@ -1,9 +1,44 @@
 ---
 title: "部署 CacheBlend 或复现论文原型"
+description: "按目标分开部署 LMCache 多进程服务与复现作者原型，逐层确认注入、非前缀查找、读取和重算。"
 weight: 3
 ---
 
+先决定要验证哪条路径。想看作者如何选位置、改检查层和复现实验脚本，直接跳到[单进程原型](#复现论文中的单进程流程)。需要把检索结果交给独立缓存进程，继续看下面的多进程路径。
+
 LMCache `v0.5.7.post1` 把 KV 服务放在独立进程中。服务端维护已存文本的索引和 KV，推理引擎负责在模型前向中选择并重算 token。上线前需要把两端一起接通。[服务端文档](https://github.com/LMCache/LMCache/blob/v0.5.7.post1/docs/source/kv_cache_optimizations/cacheblend.rst)
+
+{{< trace >}}
+title: "从服务已启动到模型实际使用缓存"
+actors: ["推理插件", "索引", "缓存服务", "模型层"]
+steps:
+  - from: 0
+    to: 2
+    label: "首次保存 M"
+    detail: "第一次请求产生手册的 KV。服务需要知道数据对应的文本区间。"
+  - from: 2
+    to: 1
+    label: "保存后登记"
+    detail: "提交写入与登记可检索的指纹是两件事。检查本次存储是否成功。"
+  - from: 0
+    to: 1
+    label: "查找 R 后面的 M"
+    detail: "第二次输入改变排名。查询必须能返回非开头的文档区间。"
+  - from: 1
+    to: 0
+    label: "返回实际区间"
+    detail: "把命中位置与当前 token 序列对齐，确认命中确实发生在移位部分。"
+  - from: 2
+    to: 0
+    label: "送回目标数据"
+    detail: "按读取计划回填，核对完成结果和传输量。图按职责压缩了具体进程间调用。"
+  - from: 0
+    to: 3
+    label: "执行融合"
+    detail: "确认推理端确实处理了复用和重算位置，再对照完整计算的答案。"
+{{< /trace >}}
+
+下方的本地服务命令与 Operator 清单是两种启动方式。使用集群清单时，让 Operator 管理服务实例。仅启动本地服务不会自动修改另一个进程中的 vLLM。
 
 ## 启动多进程服务
 
@@ -35,6 +70,15 @@ kubectl -n "$NS" get pod -l app=vllm-cacheblend -o yaml | \
 
 查看已经启动的 vLLM Pod，确认 CacheBlend 插件与 connector 配置均已注入。随后发送“手册 M + 问题”和“检索材料 R + 手册 M + 新问题”；M 要长到足以跨过完整的匹配块。对照引擎的非前缀匹配、重算记录与生成结果。分别记录两次请求的首 token 延迟、命中区间和答案。[两次输入的构造](../01-introduction/02-problem-definition.md)
 
+| 到达的节点 | 还要排除的情况 |
+|---|---|
+| 服务和插件都已加载 | 是否只有普通前缀通路在工作 |
+| 已返回非前缀区间 | 目标数据是否真的完成回填 |
+| 已加载字节 | 本次计算的输入、位移与重算范围是否正确 |
+| 答案看起来相同 | 任务得分与相同负载下的端到端延迟是否稳定 |
+
+在集群中还要核对镜像、权限、注入和设备条件。上述检查步骤不代表任意镜像组合已经验证。
+
 ## 复现论文中的单进程流程
 
 原型示例使用仓库自带的 `vllm_blend`。原作者要求 CUDA 12.1+，建议 NVIDIA GPU 至少 40 GB 显存。作者仓库的 CUDA 依赖固定 `torch==2.2.1`、`xformers==0.0.25`；复现时可选独立 CPython 3.10 或 3.11 环境，并准备 Mistral-7B-Instruct-v0.2 权重。[作者说明](https://github.com/YaoJiayi/CacheBlend/tree/55ad02675939f783a38d579393527d218a7fd581) · [原型 CUDA 依赖](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/requirements-cuda.txt)
@@ -49,6 +93,8 @@ python example/blend.py
 ```
 
 作者示例先为各文档收集 KV，再运行选择性融合和常规 prefill，便于对照生成结果。脚本打印的 TTFT 是 `first_token_time - first_scheduled_time`，从请求首次被调度计时。在线端到端 TTFT 还要计入进入引擎前后和首次调度前的等待。要复现任务指标，使用同目录下针对 MuSiQue、SAMSum 和 2WikiMQA 的脚本。LMCache 自己保留的进程内示例另有 vLLM worker 改动和注册时序要求。[作者示例](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/example/blend.py) · [LMCache 进程内示例](https://github.com/LMCache/LMCache/blob/v0.5.7.post1/examples/inprocess/blend/README.md)
+
+复现时同时记录脚本的 `suffix_len`。原型的表达式对外层列表计数，传入值为 1，不能由此推断问题全文都得到了保护。[核对实际下标](../04-implementation/06-xformers-backend.md)
 
 ## 一次非前缀命中在服务里经历什么
 

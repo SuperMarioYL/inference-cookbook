@@ -1,259 +1,54 @@
 ---
 title: "分布式系统基础"
 weight: 2
+description: "在同一时间轴上区分进程失联、租约到期与前端移除旧成员。"
 ---
 
-一个 worker 刚加入集群时，先要让其他进程找到它。worker 停止发送心跳后，发现服务还需要一段时间才会把这个实例移出候选集合。
+worker 在最后一次心跳之后掉线。用户下一次请求到达时，前端可能还会选中它。要解释这个窗口，先看成员清单由谁维护，再看失联如何变成一条删除记录。
 
----
+## 服务地址由谁选择
 
-## 1. CAP 定理
+| 模式 | 持有实例清单的一方 | 请求如何到达实例 |
+|---|---|---|
+| 客户端发现 | 发起内部调用的客户端 | 获取地址后直接选定 P1 或 P2 |
+| 通过代理转发 | 代理维护目标实例清单 | 调用者只访问代理，由代理选择后端 |
 
-### 1.1 三个保证
+同一条聊天请求可以同时看到这两种视角。外部用户只知道 frontend 地址，frontend 在调用 worker 时又成为内部客户端。Dynamo 的 namespace 限定查找范围，具体例子见[端点名称](/dynamo/02-runtime-layer/04-component-system/)。
 
-分布式系统中，不可能同时满足以下三个保证：
+## 注册记录还活着，进程已不在
 
-```mermaid
-graph TB
-    subgraph cap["CAP 定理"]
-        C["Consistency<br/>一致性"]
-        A["Availability<br/>可用性"]
-        P["Partition Tolerance<br/>分区容错性"]
-    end
+假设一个使用 etcd 的部署，示例 TTL 为 10 秒。P1 在第 0 秒最后一次成功续租，第 3 秒失联。假设服务端第 10 秒判定租约到期并删键，前端第 11 秒才应用通知。这里没有假设每次删除都能在精确的 TTL 边界发生。
 
-    C --- A
-    A --- P
-    P --- C
-```
-
-| 保证 | 说明 |
-|------|------|
-| **Consistency** | 所有节点在同一时间看到相同的数据 |
-| **Availability** | 每个请求都能收到响应（不保证是最新数据） |
-| **Partition Tolerance** | 网络分区时系统仍能正常运行 |
-
-### 1.2 系统分类
-
-```mermaid
-graph LR
-    subgraph systems["系统分类"]
-        CA["CA 系统<br/>单节点数据库"]
-        CP["CP 系统<br/>etcd, ZooKeeper"]
-        AP["AP 系统<br/>Cassandra, DynamoDB"]
-    end
-```
-
-### 发现、事件和请求的要求
-
-注册记录要反映当前成员，KV 事件用于近似追踪缓存状态，推理 RPC 则需要得到本次调用的响应。CAP 讨论适合分析副本在网络分区时提供的一致性保证；不能给所有流量或任意发布订阅系统简单贴上 CP/AP 标签。Dynamo 1.6.2 的三个运行时平面分别是发现、请求、事件，后端的 KV 大块复制另有传输契约。
-
-## 2. 服务发现模式
-
-### 2.1 客户端发现模式
-
-客户端负责查询服务注册中心并选择实例：
-
-```mermaid
-sequenceDiagram
-    participant Client as 客户端
-    participant Registry as 服务注册中心
-    participant S1 as 服务实例 1
-    participant S2 as 服务实例 2
-
-    S1->>Registry: 注册
-    S2->>Registry: 注册
-
-    Client->>Registry: 查询服务列表
-    Registry-->>Client: [S1, S2]
-
-    Note over Client: 客户端选择实例<br/>负载均衡
-
-    Client->>S1: 直接请求
-    S1-->>Client: 响应
-```
-
-**优点**：
-- 客户端掌握完整的服务列表
-- 可以实现复杂的负载均衡策略
-
-**缺点**：
-- 客户端逻辑复杂
-- 需要为每种语言实现发现逻辑
-
-### 2.2 服务端发现模式
-
-由负载均衡器代理服务发现：
-
-```mermaid
-sequenceDiagram
-    participant Client as 客户端
-    participant LB as 负载均衡器
-    participant Registry as 服务注册中心
-    participant S1 as 服务实例 1
-
-    S1->>Registry: 注册
-
-    Client->>LB: 请求
-    LB->>Registry: 查询
-    Registry-->>LB: [S1, S2]
-
-    LB->>S1: 转发请求
-    S1-->>LB: 响应
-    LB-->>Client: 响应
-```
-
-**优点**：
-- 客户端逻辑简单
-- 统一的服务发现接口
-
-**缺点**：
-- 增加网络延迟
-- 负载均衡器成为单点
-
-### 2.3 Dynamo 的选择
-
-**Dynamo 使用客户端发现模式**：
-- 在选定的发现后端维护注册信息（裸机可用 etcd，本机也可显式选 file）
-- 客户端直接查询并选择服务实例
-- 支持复杂的路由策略（如 KV-Aware 路由）
-
----
-
-## 3. 心跳与租约机制
-
-### 3.1 为什么需要心跳
-
-服务实例需要证明自己仍然存活：
-- 检测服务崩溃
-- 检测网络分区
-- 及时清理下线服务
-
-### 3.2 Lease 租约机制
-
-etcd 使用 Lease 机制管理服务健康：
-
-{{< trace >}}
-title: 租约停止续期后发生什么
-actors: ["Worker", "etcd", "订阅者"]
+{{< timeline >}}
+title: "从失联到前端移除 P1"
+unit: "秒"
+ticks: [0, 3, 7, 10, 11]
+tracks:
+  - name: "进程"
+    bars: [[0, 3, "存活"]]
+  - name: "租约"
+    bars: [[0, 10, "注册记录仍在"]]
+  - name: "前端"
+    bars: [[0, 11, "候选中仍有 P1"]]
 steps:
-  - from: 0
-    to: 1
-    label: "申请租约"
-    detail: "假设 TTL 为 10 秒，worker 取得一份租约并把端点记录绑定到它。"
-  - from: 0
-    to: 1
-    label: "正常续租"
-    detail: "进程存活期间续约，etcd 延长该租约的有效期。"
-  - from: 0
-    to: 0
-    label: "进程失联"
-    detail: "续约中断；此时订阅者可能仍持有这个端点。"
-  - from: 1
-    to: 1
-    label: "租约到期"
-    detail: "etcd 移除随租约过期的成员记录。"
-  - from: 1
-    to: 2
-    label: "观察到删除"
-    detail: "watch 事件到达后，订阅者更新本地候选集合。"
-{{< /trace >}}
+  - title: "最后续租"
+    detail: "三个观察点仍一致。"
+    at: 0
+  - title: "失联"
+    detail: "此后不能再把能查到注册记录当成进程健康的证明。"
+    at: 3
+  - title: "租约到期"
+    detail: "假设此时发现后端已删键，前端尚未看到更新。"
+    at: 10
+  - title: "前端更新"
+    detail: "客户端从候选移除 P1。"
+    at: 11
+{{< /timeline >}}
 
-### 3.3 Lease 的优势
+这个例子中，从失联到停止选中 P1 经过 8 秒，其中 7 秒是本次剩余租约窗口，1 秒是从键删除到前端应用通知的时间。主动退出并撤销租约可以走更短的路径。文件发现和 Kubernetes 各有自己的成员变更机制。
 
-| 特性 | 说明 |
-|------|------|
-| **自动清理** | Lease 过期后自动删除绑定的 Key |
-| **批量管理** | 多个 Key 可以绑定同一个 Lease |
-| **原子性** | Lease 撤销时所有 Key 同时删除 |
+## 网络分区时还能相信什么
 
----
+若网络把查询者与最新写入隔开，要求线性一致的操作可能无法立即成功。选择继续使用本地快照的调用则可能读到旧成员。CAP 的取舍要落到发生分区时的具体读写语义上。不能仅凭用了某个中间件，就推断事件订阅、缓存索引和模型执行都有同样的一致性。
 
-## 4. Actor 模型
-
-### 4.1 核心概念
-
-Actor 模型是一种并发计算模型，每个 Actor 是独立的计算单元：
-
-```mermaid
-graph TB
-    subgraph actor["Actor 模型"]
-        A1["Actor 1<br/>状态 + 行为"]
-        A2["Actor 2<br/>状态 + 行为"]
-        A3["Actor 3<br/>状态 + 行为"]
-
-        M1["Mailbox 1"]
-        M2["Mailbox 2"]
-        M3["Mailbox 3"]
-    end
-
-    A1 --> |消息| M2
-    A2 --> |消息| M3
-    A3 --> |消息| M1
-
-    M1 --> A1
-    M2 --> A2
-    M3 --> A3
-```
-
-### 4.2 Actor 模型的特点
-
-| 特点 | 说明 |
-|------|------|
-| **封装状态** | Actor 的状态只能通过消息修改，无共享内存 |
-| **异步消息** | Actor 之间通过消息通信，消息是异步的 |
-| **位置透明** | Actor 可以在本地或远程，通信方式相同 |
-
-### 4.3 Dynamo 中的应用
-
-虽然 Dynamo 没有使用传统的 Actor 框架（如 Actix），但其设计借鉴了 Actor 模型的思想：
-
-```mermaid
-graph LR
-    subgraph dynamo["Dynamo 中的 Actor 思想"]
-        Comp["Component<br/>类似 Actor"]
-        EP["Endpoint<br/>类似 Mailbox"]
-        NATS["NATS<br/>消息传递"]
-    end
-
-    Comp --> EP
-    EP --> NATS
-    NATS --> EP
-```
-
-| Dynamo 概念 | Actor 对应 |
-|-------------|-----------|
-| Component | Actor |
-| Endpoint | Mailbox |
-| NATS | 消息传递系统 |
-
----
-
-## 5. 一致性模型
-
-### 5.1 强一致性 vs 最终一致性
-
-```mermaid
-graph TB
-    subgraph strong["强一致性"]
-        W1["写入节点 1"] --> R1["读取节点 2<br/>立即看到最新值"]
-    end
-
-    subgraph eventual["最终一致性"]
-        W2["写入节点 1"] --> SYNC["同步延迟"]
-        SYNC --> R2["读取节点 2<br/>稍后看到最新值"]
-    end
-```
-
-### 5.2 Dynamo 的一致性选择
-
-| 场景 | 一致性模型 | 实现方式 |
-|------|-----------|----------|
-| 服务注册 | 强一致性 | etcd Raft 共识 |
-| KV 索引 | 最终一致性 | NATS 事件传播 |
-| 指标聚合 | 最终一致性 | 定期同步 |
-
----
-
-## 下一篇
-
-继续阅读 [03-Runtime 双层设计](03-runtime-design.md)，了解 Dynamo 的运行时架构。
+[Dynamo 的发现接口](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/lib/runtime/src/discovery/mod.rs)维护可调用的候选。另一路[缓存事件](/dynamo/04-kv-cache-system/06-kv-event-system/)估算各实例已有的内容。实例仍在却已驱逐某块时，发现清单没有变化，变化的是缓存视图。

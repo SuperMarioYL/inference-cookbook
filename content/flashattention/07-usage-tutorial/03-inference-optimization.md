@@ -1,7 +1,10 @@
 ---
 title: "推理优化"
+description: "从预填充首次采样到追加解码，逐步验证 KV 页表、旋转位置与分段输出的合并。"
 weight: 3
 ---
+
+预填充先读完整提示词。用最后一个位置的输出就能采样第一个新 token。下一次模型调用才把这个新 token 对应的 K、V 加进缓存。看一次调用时，分清已经生成的 token 数和已经写入的 KV 长度。
 
 ## 目录
 
@@ -21,23 +24,15 @@ weight: 3
 推理阶段的注意力计算与训练有显著不同。自回归生成分为两个阶段：
 
 ```mermaid
-graph LR
-    subgraph prefill["Prefill 阶段"]
-        P1["输入完整 prompt"]
-        P2["一次性计算所有 token"]
-        P3["填充 KV Cache"]
-        P1 --> P2 --> P3
-    end
-
-    subgraph decode["Decode 阶段"]
-        D1["每次生成 1 个 token"]
-        D2["seqlen_q = 1"]
-        D3["从 KV Cache 读取历史"]
-        D1 --> D2 --> D3
-        D3 -->|"循环"| D1
-    end
-
-    prefill -->|"进入逐 token 生成"| decode
+flowchart TD
+    P["预填充 · 写提示词的 KV"] --> S["用最后一个位置采样"]
+    S --> D{"继续生成？"}
+    D -->|"是"| Q["把新 token 作为输入"]
+    Q --> W["按旧长度追加 K、V"]
+    W --> R["读取新旧位置，完成本轮"]
+    R --> L["调用方增加已缓存长度"]
+    L --> S
+    D -->|"否"| E["返回已生成的序列"]
 ```
 
 | 阶段 | seqlen_q | seqlen_k | 特点 | 瓶颈 |
@@ -103,6 +98,7 @@ kv_cache = mha.allocate_inference_cache(
 `flash_attn_with_kvcache` 是推理的核心 API，支持 KV Cache 的原地更新和注意力计算：
 
 ```python
+import torch
 from flash_attn import flash_attn_with_kvcache
 
 batch_size = 4
@@ -167,43 +163,20 @@ cache_seqlens += 1
 
 ### 3.4 融合 Rotary Embedding
 
-`flash_attn_with_kvcache` 支持在内核中直接应用 Rotary Embedding，避免额外的内存读写：
+旋转位置编码作用在 Q 和 K 上，缓存保存旋转后的 K 与未旋转的 V。不要在同一段历史中途才改用旋转。上一节没有旋转，这里从一个独立的空缓存开始。
 
-```python
-from flash_attn.layers.rotary import RotaryEmbedding
-
-rotary = RotaryEmbedding(dim=head_dim // 2)
-
-# 获取 cos/sin 缓存
-cos = rotary._cos_cached
-sin = rotary._sin_cached
-
-out = flash_attn_with_kvcache(
-    q_new,
-    k_cache, v_cache,
-    k=k_new, v=v_new,
-    rotary_cos=cos,
-    rotary_sin=sin,
-    cache_seqlens=cache_seqlens,
-    rotary_interleaved=False,   # GPT-NeoX 风格
-    causal=True,
-)
-```
-
-融合 Rotary 的好处：
-- 减少一次 Q 和 K 的全局内存读写
-- 在写入 Cache 前完成旋转，Cache 中存储的是旋转后的 K/V
+见 [按位置 0 与 1 生成旋转表并验证 K、V](/flashattention/06-advanced-features/02-kv-cache-inference/)。其中先以 FP32 计算角度，再转换到输入的 dtype。`rotary_interleaved=False` 表示以前后半维配对。
 
 ### 3.5 获取 Softmax LSE
 
+以下使用第 3.3 节已追加后的连续缓存，只查询，不重复追加同一个 token。
+
 ```python
 out, softmax_lse = flash_attn_with_kvcache(
-    q_new, k_cache, v_cache,
-    k=k_new, v=v_new,
-    cache_seqlens=cache_seqlens,
-    return_softmax_lse=True,
+    q_new, k_cache, v_cache, cache_seqlens=cache_seqlens,
+    return_softmax_lse=True, causal=True,
 )
-# softmax_lse: (batch_size, num_heads, seqlen_q)
+assert softmax_lse.shape == (batch_size, num_heads, 1)
 ```
 
 ---
@@ -218,25 +191,25 @@ out, softmax_lse = flash_attn_with_kvcache(
 
 {{< stateboard >}}
 title: "两条不等长序列怎样占用页池"
-rows: ["页号", "已用位置", "空槽"]
+rows: ["物理页", "已用位置", "页内空槽", "归属"]
 steps:
-  - title: "A 写入四个 token"
-    detail: "用每页四槽的教学模型，A0 到 A3 填满 P0。"
-    cells: [["P0", "P1", "P2"], ["A×4", "·", "·"], ["0", "4", "4"]]
-    focus: [[1, 0]]
+  - title: "A 填满首个物理页"
+    detail: "A 的页表为 [P0]。P1 与 P2 尚未分配，不计入页内空槽。"
+    cells: [["P0","P1","P2"], ["4","·","·"], ["0","·","·"], ["A 页 0","空闲","空闲"]]
+    focus: [[1,0],[3,0]]
   - title: "B 写入两个 token"
-    detail: "为 B 分配 P1，B0、B1 占前两槽；P1 内余下两槽仍归 B 的末页。"
-    cells: [["P0", "P1", "P2"], ["A×4", "B×2", "·"], ["0", "2", "4"]]
-    focus: [[1, 1], [2, 1]]
-  - title: "A 继续生成"
-    detail: "A4 落到新分配的 P2。A 的页表为 [P0,P2]；B 的 P1 不必移动。"
-    cells: [["P0", "P1", "P2"], ["A×4", "B×2", "A×1"], ["0", "2", "3"]]
-    focus: [[1, 2], [2, 2]]
+    detail: "B 的页表为 [P1]。B0、B1 占掉两槽，剩下两槽仍属于 B。"
+    cells: [["P0","P1","P2"], ["4","2","·"], ["0","2","·"], ["A 页 0","B 页 0","空闲"]]
+    focus: [[1,1],[2,1],[3,1]]
+  - title: "A 跨页追加"
+    detail: "A 的页表扩成 [P0,P2]，B 仍为 [P1]。A4 写 P2 的首槽，P1 不动。"
+    cells: [["P0","P1","P2"], ["4","2","1"], ["0","2","3"], ["A 页 0","B 页 0","A 页 1"]]
+    focus: [[1,2],[3,2]]
 {{< /stateboard >}}
 
 ### 4.2 初始化页表与追加 token
 
-FA2 的 `flash_attn_with_kvcache` 接受 `int32` 的逻辑到物理块编号。这个例子从空 cache 开始，两条序列各占一页；故意让第一条使用物理页 1，第二条使用物理页 0。内核写入 K/V，写入后的长度由调用方维护。
+上图用三页表示 A 跨页，B 保持不动。以下另测页表能否把两条序列映射到交换后的物理页。页长改为 FA2 CUDA 支持的 256，页表改成 `[[1],[0]]`，两条请求各写一个位置。验证从 255 跨到 256 的代码见[完整跨页例子](/flashattention/06-advanced-features/02-kv-cache-inference/)。
 
 ```python
 import torch
@@ -265,87 +238,54 @@ torch.testing.assert_close(out, v)
 
 ### 5.1 完整生成循环
 
+用一个随机初始化的单层模型检查缓存位置。它有两颗注意力头、一个输出投影和一个残差加法。这里省去位置编码与前馈网络，只检查调用顺序和输出形状。运行需要 CUDA 与 FA2，生成的编号没有文本质量含义。
+
 ```python
 import torch
+from torch import nn
 from flash_attn import flash_attn_with_kvcache
 
-def generate(model, prompt_ids, max_new_tokens, temperature=1.0):
-    """简化的自回归生成循环"""
-    batch_size = prompt_ids.shape[0]
-    device = prompt_ids.device
+torch.manual_seed(0)
+batch, heads, dim, vocab = 2, 2, 64, 32
+width = heads * dim
+opts = dict(device="cuda", dtype=torch.float16)
+embed = nn.Embedding(vocab, width, **opts)
+project = nn.Linear(width, 3 * width, **opts)
+out_proj = nn.Linear(width, width, **opts)
+lm_head = nn.Linear(width, vocab, **opts)
 
-    # 预分配 KV Cache（每一层）
-    num_layers = len(model.layers)
-    max_seqlen = prompt_ids.shape[1] + max_new_tokens
-    kv_caches = [
-        (
-            torch.zeros(batch_size, max_seqlen, num_heads_kv, head_dim,
-                       device=device, dtype=torch.float16),
-            torch.zeros(batch_size, max_seqlen, num_heads_kv, head_dim,
-                       device=device, dtype=torch.float16),
+@torch.no_grad()
+def generate(ids, steps):
+    b, prompt = ids.shape
+    kc = torch.zeros(b, prompt + steps, heads, dim, **opts)
+    vc = torch.zeros_like(kc)
+    lengths = torch.zeros(b, dtype=torch.int32, device=ids.device)
+    outputs = []
+    for _ in range(steps):
+        hidden = embed(ids)
+        n = ids.size(1)
+        qkv = project(hidden).view(b, n, 3, heads, dim)
+        q, k, v = (t.contiguous() for t in qkv.unbind(2))
+        attn = flash_attn_with_kvcache(
+            q, kc, vc, k=k, v=v, cache_seqlens=lengths, causal=True
         )
-        for _ in range(num_layers)
-    ]
-    cache_seqlens = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        hidden = hidden + out_proj(attn.reshape(b, n, width))
+        lengths += n
+        ids = lm_head(hidden[:, -1:]).argmax(dim=-1)
+        outputs.append(ids)
+    return torch.cat(outputs, dim=1), lengths
 
-    # === Prefill 阶段 ===
-    prompt_embeds = model.embed(prompt_ids)
-    hidden = prompt_embeds
-    for layer_idx, layer in enumerate(model.layers):
-        q, k, v = layer.qkv_proj(hidden)
-        k_cache, v_cache = kv_caches[layer_idx]
-        attn_out = flash_attn_with_kvcache(
-            q, k_cache, v_cache,
-            k=k, v=v,
-            cache_seqlens=cache_seqlens,
-            causal=True,
-        )
-        hidden = layer.ffn(layer.norm(attn_out + hidden))
-
-    cache_seqlens += prompt_ids.shape[1]
-    logits = model.lm_head(hidden[:, -1:, :])
-    next_token = torch.argmax(logits / temperature, dim=-1)
-    generated = [next_token]
-
-    # === Decode 阶段 ===
-    for step in range(max_new_tokens - 1):
-        hidden = model.embed(next_token)
-        for layer_idx, layer in enumerate(model.layers):
-            q, k, v = layer.qkv_proj(hidden)
-            k_cache, v_cache = kv_caches[layer_idx]
-            attn_out = flash_attn_with_kvcache(
-                q, k_cache, v_cache,
-                k=k, v=v,
-                cache_seqlens=cache_seqlens,
-                causal=True,
-            )
-            hidden = layer.ffn(layer.norm(attn_out + hidden))
-
-        cache_seqlens += 1
-        logits = model.lm_head(hidden)
-        next_token = torch.argmax(logits / temperature, dim=-1)
-        generated.append(next_token)
-
-    return torch.cat(generated, dim=1)
+prompt = torch.randint(vocab, (batch, 512), device="cuda")
+tokens, lengths = generate(prompt, 3)
+assert tokens.shape == (batch, 3)
+assert lengths.tolist() == [514, 514]
 ```
+
+三轮分别写入 512、1、1 项。最后一次采样得到的 token 尚未作为输入，已缓存长度为 514。多层模型每层需要独立的 K、V 缓冲，所有层共同使用相同的旧长度，全部完成后再增加一次。
 
 ### 5.2 使用 cache_batch_idx
 
-当 batch 中某些序列已完成生成时，可以使用 `cache_batch_idx` 跳过它们：
-
-```python
-# 只处理 batch 中的部分序列
-active_indices = torch.tensor([0, 2, 5], dtype=torch.int32, device='cuda')
-
-out = flash_attn_with_kvcache(
-    q_active,              # 只包含活跃序列的 Q
-    k_cache, v_cache,      # 完整 cache
-    k=k_new, v=v_new,
-    cache_seqlens=cache_seqlens,
-    cache_batch_idx=active_indices,  # 映射到 cache 中的位置
-    causal=True,
-)
-```
+若只剩部分请求活跃，可以通过 `cache_batch_idx` 把紧凑输入映射回连续缓存的批次行。例如在第 3 节的四行连续缓存中，仅有编号 0、2 的请求继续生成。应将新的 Q、K、V 都裁成两行，传入相应映射，再只更新这两条请求的长度。有效索引不得超出缓存容量。详见 [FA2 签名与约束](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/flash_attn/flash_attn_interface.py)。
 
 ### 5.3 Left Padding 支持
 
@@ -371,48 +311,38 @@ Decode 阶段（seqlen_q=1）的计算量小，单个 Thread Block 无法充分�
 
 {{< stateboard >}}
 title: "两个 split 的输出怎样合并"
-rows: ["split", "归一化权重和", "局部输出"]
+rows: ["分段", "未归一化权重和", "局部输出", "合并系数", "加权贡献"]
 steps:
-  - title: "第一个 split"
-    detail: "为便于手算，两段使用同一分数基准。第一段的未归一化权重之和为 1，局部输出为 2。"
-    cells: [["A", "B"], ["1", "·"], ["2", "·"]]
-    focus: [[1, 0], [2, 0]]
-  - title: "第二个 split"
-    detail: "第二段权重和为 3，局部输出为 6。两段局部输出不能按相同权重平均。"
-    cells: [["A", "B"], ["1", "3"], ["2", "6"]]
-    focus: [[1, 1], [2, 1]]
-  - title: "归并两个结果"
-    detail: "归一化系数为 1/4 与 3/4，全局 O=2×1/4+6×3/4=5。实际实现可用局部 LSE 对齐尺度。"
-    cells: [["A", "B"], ["0.25", "0.75"], ["0.5", "4.5"]]
-    focus: [[2, 0], [2, 1]]
+  - title: "两个分段各自完成"
+    detail: "为便于手算，两段已经换到同一分数尺度。"
+    cells: [["A", "B"], ["1", "3"], ["2", "6"], ["·", "·"], ["·", "·"]]
+    focus: [[1, 0], [1, 1], [2, 0], [2, 1]]
+  - title: "算合并系数"
+    detail: "将两个权重和分别除以总和 4。"
+    cells: [["A", "B"], ["1", "3"], ["2", "6"], ["1/4", "3/4"], ["·", "·"]]
+    focus: [[3, 0], [3, 1]]
+  - title: "分别加权"
+    detail: "局部输出保持 2 和 6。各自的加权贡献合计为 5。"
+    cells: [["A", "B"], ["1", "3"], ["2", "6"], ["1/4", "3/4"], ["0.5", "4.5"]]
+    focus: [[4, 0], [4, 1]]
 {{< /stateboard >}}
+
+最后结果为 **0.5 + 4.5 = 5**。直接平均会得到 4，丢掉两段的相对权重。实际内核可以通过每段 LSE 计算系数，参见[归并公式](/flashattention/06-advanced-features/02-kv-cache-inference/)。
 
 ### 6.2 使用方式
 
+以下继续用第 3 节的连续缓存。不要让测试的每一轮都写入新数据，否则比较的有效长度会发生变化。
+
 ```python
-# 自动决策 split 数（推荐）
-out = flash_attn_with_kvcache(
-    q, k_cache, v_cache,
-    cache_seqlens=cache_seqlens,
-    num_splits=0,       # 0 = 自动，基于启发式决策
-    causal=True,
-)
+def read_only(splits):
+    return flash_attn_with_kvcache(
+        q_new, k_cache, v_cache, cache_seqlens=cache_seqlens,
+        num_splits=splits, causal=True,
+    )
 
-# 手动指定 split 数
-out = flash_attn_with_kvcache(
-    q, k_cache, v_cache,
-    cache_seqlens=cache_seqlens,
-    num_splits=4,       # 4 个 split
-    causal=True,
-)
-
-# 禁用 split（不推荐，除非确认单 block 已饱和）
-out = flash_attn_with_kvcache(
-    q, k_cache, v_cache,
-    cache_seqlens=cache_seqlens,
-    num_splits=1,
-    causal=True,
-)
+base = read_only(1)
+for splits in (0, 4):
+    torch.testing.assert_close(read_only(splits), base, atol=0.005, rtol=0.005)
 ```
 
 ### 6.3 FA2 怎样决定 split 数
@@ -474,44 +404,25 @@ v_cache_fp8 = torch.zeros(batch_size, max_seqlen, num_heads_kv, head_dim,
 
 ### 8.2 批量大小与 Split 平衡
 
-Decode 阶段的关键是平衡 batch 大小和 split 数：
+先估算独立任务数，再量合并的代价。下面假设每个请求有 8 个可以独立调度的头组，每组只有一个 Q 行块，且列块足够多。
 
-```
-总 Thread Blocks = batch_size × num_heads_kv × num_splits
+| 请求数 | 分段数 | 估算任务数 |
+| --- | --- | --- |
+| 1 | 1 | 8 |
+| 1 | 16 | 128 |
+| 32 | 1 | 256 |
 
-目标：总 Blocks ≈ GPU SM 数量 × 2~4
-
-例如 H100 (132 SMs):
-  batch=1, heads=8:  8 blocks → 需要 ~16 splits
-  batch=32, heads=8: 256 blocks → num_splits=1 即可
-  batch=4, heads=32: 128 blocks → num_splits=1~2
-```
+这些数字只用于形成测试候选。头分组、调度策略与有效 KV 长度都会影响实际工作项数。最终比较必须计入归并时间。
 
 ### 8.3 内存带宽优化
 
-Decode 阶段是 memory-bound，优化重点在减少内存访问：
-
-1. **GQA/MQA**：减少 KV Cache 的读取量
-2. **FP8 KV Cache**：数据量减半
-3. **Paged KV Cache**：避免无效内存分配
-4. **融合 Rotary**：减少一次 Q/K 的读写
-5. **PackGQA**：减少内核启动数
+1. GQA 可以减少独立的 KV 头数，PackGQA 影响查询分块利用率。两者的收益要分别测量。
+2. 分页降低预留空间，但增加寻址工作。低精度存储还要检查设备接口与数值误差。
+3. 融合位置编码时核对预填充与解码采用相同的旋转约定。
 
 ### 8.4 延迟优化清单
 
-```python
-# 1. 使用 flash_attn_with_kvcache（避免 Python 开销）
-out = flash_attn_with_kvcache(q, k_cache, v_cache, ...)
-
-# 2. 使用 CUDA Graph 消除 CPU 开销
-with torch.cuda.graph(graph):
-    out = flash_attn_with_kvcache(q, k_cache, v_cache, ...)
-
-# 3. 预热 CUDA 内核（避免首次调用延迟）
-for _ in range(3):
-    _ = flash_attn_with_kvcache(q_dummy, k_cache, v_cache, ...)
-torch.cuda.synchronize()
-```
+先用同一批有效长度做数值对照。随后预热相同形状，以设备事件记录完整调用。若使用 CUDA Graph，额外核对静态地址、长度张量更新和图重放输入，单列捕获时间。详见[计时步骤](/flashattention/07-usage-tutorial/04-benchmarking/)。
 
 ---
 

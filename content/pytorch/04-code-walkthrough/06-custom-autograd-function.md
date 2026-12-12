@@ -1,5 +1,6 @@
 ---
 title: "自定义 Autograd Function"
+description: "用同一个乘法比较两种 forward 签名，核对上下文保存时机和两个梯度。"
 weight: 6
 ---
 
@@ -19,14 +20,12 @@ PyTorch 内建了大量运算的自动微分支持，但在实际开发中，你
 
 自定义 Function 涉及的类体系定义在 `torch/autograd/function.py` 中：
 
-```
-Function (用户子类化的入口)
-  └── _SingleLevelFunction
-        ├── _C._FunctionBase    (C++ 基类，处理 apply 调度)
-        ├── FunctionCtx         (上下文管理，save_for_backward 等)
-        ├── _HookMixin          (钩子注册)
-        └── metaclass=FunctionMeta (元类，自动创建 backward 类)
-```
+| 对象 | 作用 |
+| --- | --- |
+| Function | 用户继承并通过 apply 调用 |
+| _SingleLevelFunction | 承接单层自动求导接口 |
+| FunctionCtx | 提供 save_for_backward 等操作 |
+| FunctionMeta | 为用户定义的函数准备反向类型 |
 
 ### 2.1 FunctionCtx - 上下文对象
 
@@ -121,41 +120,17 @@ class BackwardCFunction(_C._FunctionBase, FunctionCtx, _HookMixin):
 ### 3.1 完整执行流程图
 
 ```mermaid
-flowchart TB
-    subgraph define["1. 类定义阶段"]
-        UserDef["class MyFunc(Function):\n    @staticmethod forward(ctx, ...)\n    @staticmethod backward(ctx, ...)"]
-        Meta["FunctionMeta.__init__()"]
-        BackCls["创建 MyFuncBackward(BackwardCFunction)\n分配 _autograd_function_id"]
-        UserDef --> Meta --> BackCls
-    end
-
-    subgraph fwd["2. 前向传播 - MyFunc.apply()"]
-        Apply["MyFunc.apply(x, w)"]
-        CppApply["_C._FunctionBase.apply()\n(C++ 实现)"]
-        CreateCtx["创建 ctx (BackwardCFunction 实例)\n即 MyFuncBackward()"]
-        RunFwd["执行 forward(ctx, x, w)"]
-        SetupCtx["setup_context(ctx, inputs, output)\n(新风格时)"]
-        SetGradFn["output.grad_fn = ctx\n(将 BackwardCFunction 设为 grad_fn)"]
-
-        Apply --> CppApply --> CreateCtx --> RunFwd --> SetupCtx --> SetGradFn
-    end
-
-    subgraph bwd["3. 反向传播 - Engine 调度"]
-        EngCall["Engine evaluate_function(ctx)"]
-        NodeApply["BackwardCFunction.apply(grad_output)"]
-        UserBwd["MyFunc.backward(ctx, grad_output)"]
-        RetGrad["返回 (grad_x, grad_w)"]
-
-        EngCall --> NodeApply --> UserBwd --> RetGrad
-    end
-
-    define --> fwd
-    fwd --> bwd
-
-    style define fill:#e8eaf6,stroke:#3f51b5
-    style fwd fill:#e8f5e9,stroke:#4caf50
-    style bwd fill:#fce4ec,stroke:#e91e63
+flowchart TD
+    A["MyFunc.apply(x,w)"] --> B{"单独定义 setup_context？"}
+    B -->|"是"| C["forward(x,w)"]
+    C --> D["setup_context 保存输入"]
+    B -->|"否"| E["forward(ctx,x,w) 内保存"]
+    D --> F["反向需要时取回 x 和 w"]
+    E --> F
+    F --> G["分别返回 dx 和 dw"]
 ```
+
+两种方式任选其一。单独实现 `setup_context` 时，`forward` 不接收 ctx。参见[自定义求导协议](https://docs.pytorch.org/docs/2.15/notes/extending.html)。
 
 ### 3.2 apply() 的内部机制
 
@@ -257,43 +232,41 @@ class LinearFunction(torch.autograd.Function):
 
 ### 4.3 forward/backward/setup_context 协议时序
 
-```mermaid
-sequenceDiagram
-    participant User as 用户代码
-    participant Apply as Function.apply()
-    participant Cpp as C++ _FunctionBase
-    participant Ctx as ctx (BackwardCFunction)
-    participant Fwd as forward()
-    participant Setup as setup_context()
-    participant Engine as Autograd Engine
-    participant Bwd as backward()
+用完全相同的乘法和梯度公式检查两个入口，限定为两个标量输入。
 
-    User->>Apply: MyFunc.apply(x, w)
-    Apply->>Cpp: super().apply(x, w)
-    Cpp->>Ctx: 创建 ctx = MyFuncBackward()
+```python
+import torch
 
-    alt 新风格 (setup_context 已定义)
-        Cpp->>Fwd: output = forward(x, w)
-        Fwd-->>Cpp: return output
-        Cpp->>Setup: setup_context(ctx, (x, w), output)
-        Setup->>Ctx: ctx.save_for_backward(x, w)
-    else 旧风格
-        Cpp->>Fwd: output = forward(ctx, x, w)
-        Note over Fwd,Ctx: forward 内部调用 ctx.save_for_backward()
-        Fwd-->>Cpp: return output
-    end
+class Combined(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w):
+        ctx.save_for_backward(x, w)
+        return x * w
 
-    Cpp->>Cpp: output.grad_fn = ctx
-    Cpp-->>User: return output
+    @staticmethod
+    def backward(ctx, grad):
+        x, w = ctx.saved_tensors
+        return grad * w, grad * x
 
-    Note over User,Engine: ... 后续前向计算 ...
+class Separate(torch.autograd.Function):
+    @staticmethod
+    def forward(x, w):
+        return x * w
 
-    User->>Engine: loss.backward()
-    Engine->>Ctx: ctx.apply(grad_output)
-    Ctx->>Bwd: backward(ctx, grad_output)
-    Bwd->>Ctx: ctx.saved_tensors
-    Ctx-->>Bwd: (x, w)
-    Bwd-->>Engine: return (grad_x, grad_w)
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_backward(*inputs)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, w = ctx.saved_tensors
+        return grad * w, grad * x
+
+args = tuple(torch.tensor(x, dtype=torch.double, requires_grad=True) for x in (2., 3.))
+for cls in (Combined, Separate):
+    assert torch.autograd.gradcheck(cls.apply, args)
+    dx, dw = torch.autograd.grad(cls.apply(*args), args)
+    assert (dx.item(), dw.item()) == (3., 2.)
 ```
 
 ## 5. @once_differentiable 装饰器

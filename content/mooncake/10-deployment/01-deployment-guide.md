@@ -1,20 +1,29 @@
 ---
 title: "部署 Store 并接入推理引擎"
 weight: 1
+description: "在三个终端区分 Master、对象持有者和独立读取进程，从控制面一直核对到实际字节。"
 ---
 
-这条部署路径先在一台 Linux 主机上验证三个进程：Master 管对象名与副本信息，Store 服务贡献 DRAM 并提供调试 HTTP 入口，独立 Python 读者只读，自己不贡献空间。三者先用 TCP。把相同配置迁到两台机器时，能分别定位控制面不可达、数据面不可达和内容不一致。
+一台 Linux 主机上可以先验证三个进程如何协作。Master 管对象名与副本信息，Store 服务贡献 DRAM 并提供调试 HTTP 入口，独立 Python 读者只读，自己不贡献空间。三者先用 TCP。把相同配置迁到两台机器时，能分别定位控制面不可达、数据面不可达和内容不一致。
+
+| 终端 | 运行什么 | 哪些字节放在这里 |
+|---|---|---|
+| 1 | Master，RPC 50051、管理 HTTP 9003 | 对象名和位置等元数据 |
+| 2 | Python Store 服务，REST 8081 | 贡献 128 MiB，持有此次写入的对象 |
+| 3 | 临时运行 curl，再启动独立读者 | 读者只分配传输缓冲，不贡献存储容量 |
+
+在干净的测试池中保持第二个终端运行，直到第三个终端的独立读者完成。若有其他持有者，则先检查副本究竟落在哪里。
 
 ## 安装与启动
 
-非 CUDA 的 Python wheel 足以执行下面的 CPU 实验。新建虚拟环境，按[快速开始](/mooncake/00-beginner-guide/03-quick-start-tutorial/)安装系统依赖，随后在三个终端分别激活同一环境。安装 `aiohttp` 供调试 HTTP 服务使用。GPU 部署要另选匹配的包；上游提供 `kvcacheai/mooncake:0.3.14-cuda12` 和 `0.3.14-cuda13` 镜像。轮子的 Python、平台和运行库约束分别以目标变体为准。[官方安装矩阵](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/getting_started/quick-start.md)
+非 CUDA 的 Python wheel 足以执行下面的 CPU 实验。新建虚拟环境，按[快速开始](/mooncake/00-beginner-guide/03-quick-start-tutorial/)安装系统依赖，随后在三个终端分别激活同一环境。安装 `aiohttp` 供调试 HTTP 服务使用。GPU 部署要另选匹配的包。上游提供 `kvcacheai/mooncake:0.3.14-cuda12` 和 `0.3.14-cuda13` 镜像。轮子的 Python、平台和运行库约束分别以目标变体为准。[官方安装矩阵](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/getting_started/quick-start.md)
 
 ```bash
 python -m pip install 'mooncake-transfer-engine-non-cuda==0.3.14' aiohttp
 mooncake_master --rpc_port=50051 --metrics_port=9003
 ```
 
-第二个终端启动贡献容量的服务。`--port=8081` 属于此 Python 进程。Master 仍在 50051；使用 `P2PHANDSHAKE` 时不需要另起 HTTP 元数据服务。
+第二个终端启动贡献容量的服务。`--port=8081` 属于此 Python 进程。Master 仍在 50051。使用 `P2PHANDSHAKE` 时不需要另起 HTTP 元数据服务。
 
 ```bash
 MOONCAKE_MASTER=127.0.0.1:50051 \
@@ -26,7 +35,7 @@ MOONCAKE_LOCAL_BUFFER_SIZE=64mb \
 python -m mooncake.mooncake_store_service --port=8081
 ```
 
-第三个终端先检查 Master，再发一组实际的 PUT/GET。REST 测试入口接收 JSON 中的文本，GET 返回原始字节；二进制 tensor 建议走[注册缓冲的 Python 接口](/mooncake/08-integration/03-python-api-overview/)。
+第三个终端先检查 Master，再发一组实际的 PUT/GET。REST 测试入口接收 JSON 中的文本，GET 返回原始字节。二进制 tensor 建议走[注册缓冲的 Python 接口](/mooncake/08-integration/03-python-api-overview/)。
 
 ```bash
 curl -fsS http://127.0.0.1:9003/metrics/summary
@@ -59,15 +68,41 @@ finally:
 
 ## 三个进程怎样连起来
 
-```mermaid
-flowchart LR
-    R["独立读者，无贡献容量"] -->|"查 manual-v1 的副本"| M["Master · 50051"]
-    S["Store 服务，拥有 DRAM"] -->|"挂载 segment、发布对象"| M
-    R -->|"TCP 读取对象内容"| S
-    H["调试 HTTP 客户端"] -->|"PUT 或 GET · 8081"| S
-```
+{{< trace >}}
+title: "13 字节从谁的内存读回"
+actors: ["curl", "Master", "持有者", "读进程"]
+steps:
+  - from: 2
+    to: 1
+    label: "挂载 segment"
+    detail: "Python 服务登记内存，向 Master 的 RPC 端口 50051 注册。"
+  - from: 0
+    to: 1
+    label: "看 9003 摘要"
+    detail: "这一步确认管理端可访问，尚未写入任何对象。"
+  - from: 0
+    to: 2
+    label: "向 8081 写入"
+    detail: "HTTP 工具让服务发布 manual-v1，内容为 shared-manual。"
+  - from: 2
+    to: 1
+    label: "发布完成"
+    detail: "假设只有此服务贡献内存，字节留在它的段中。"
+  - from: 3
+    to: 1
+    label: "按 key 查询"
+    detail: "独立读者取得可读副本的位置。"
+  - from: 1
+    to: 3
+    label: "返回描述"
+    detail: "描述中还有传输所需的地址信息，数据端口与管理端口各自独立。"
+  - from: 2
+    to: 3
+    label: "TCP 传回 13 B"
+    detail: "独立读者比较全部内容。只有这一轮检查跨进程数据传输。"
+{{< /trace >}}
 
-切换为跨机时，writer 和 reader 的 `local_hostname` 都应是对端可以实际访问的网卡地址，Master 地址也要改为双方可达的地址。`P2PHANDSHAKE` 表示点对点元数据交换，同样可以用于跨机；仍需要对端可达的数据端口。先在 A 上写入，保持 A 的贡献进程运行，在 B 上用零贡献 reader 校对内容，再更换 RDMA 协议。涉及 RDMA 时另核对 NIC、权限、内存注册和流量计数器。[部署与网络配置](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md)
+切换为跨机时，writer 和 reader 的 `local_hostname` 都应是对端可以实际访问的网卡地址，Master 地址也要改为双方可达的地址。`P2PHANDSHAKE` 表示点对点元数据交换，同样可以用于跨机。仍需要对端可达的数据端口。先在 A 上写入，保持 A 的贡献进程运行，在 B 上用零贡献 reader 校对内容，再更换 RDMA 协议。涉及 RDMA 时另核对 NIC、权限、内存注册和流量计数器。[部署与网络配置](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md)
 
 | 观察结果 | 下一项检查 |
 |---|---|
@@ -76,6 +111,6 @@ flowchart LR
 | 增加存储节点之后仍有旧数据丢失 | 增容只新增可放置容量。移除旧节点前确认原对象有其他可读副本或已完成持久化。 |
 | Store 字节能读通，引擎没有缓存收益 | 查 vLLM 的外部前缀查找与加载完成，或 SGLang 的 HiCache 实际层级命中，再检查是否发出了同一 token 前缀。 |
 
-部署推理引擎前，先决定是否需要按 key 共享对象。vLLM 的 `MooncakeStoreConnector` 使用共享 Store；`MooncakeConnector` 用 P/D 直接交接已注册的设备块，要额外部署遵循 transfer ID 协议的代理。[vLLM 接入](/mooncake/08-integration/01-vllm-integration/) · [Store 和直传的生命周期](/mooncake/12-code-walkthrough/03-kvcache-lifecycle/)
+部署推理引擎前，先决定是否需要按 key 共享对象。vLLM 的 `MooncakeStoreConnector` 使用共享 Store。`MooncakeConnector` 用 P/D 直接交接已注册的设备块，要额外部署遵循 transfer ID 协议的代理。[vLLM 接入](/mooncake/08-integration/01-vllm-integration/) · [Store 和直传的生命周期](/mooncake/12-code-walkthrough/03-kvcache-lifecycle/)
 
 实验结束时先停读者与发请求的服务，再停贡献 segment 的进程，最后停 Master。以上实验使用 DRAM，重启全部进程后需要重新写入。希望保留数据或验证故障转移时，按具体副本策略和 [HA/SSD 部署流程](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md)另做恢复测试。

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 428 323" role="img" aria-labelledby="fa-kv-capacity-title">
+  <title id="fa-kv-capacity-title">同样三条请求，比较分配容量</title>
+  <desc>每行依次为已用、已分配的空槽及未分给该请求的区域。</desc>
+  <text x="15" y="29" class="diagram-title" text-anchor="start">同样三条请求，比较分配容量</text>
+
+  <g data-frame="0">
+    <title>按最大长度预留</title>
+    <desc>每条请求预留 2048 个位置，总容量 6144，已使用 2400，未使用 3744。</desc>
+    <text x="36" y="66" class="label" text-anchor="middle">请求</text>
+    <text x="245" y="66" class="label" text-anchor="middle">标尺固定为 2048 个位置</text>
+    <text x="33" y="103" class="number" text-anchor="middle">A</text>
+    <rect x="65" y="82" width="336" height="26" rx="4" class="idle"/>
+    <rect x="65" y="82" width="336.0" height="26" rx="4" class="fresh"/>
+    <rect x="65" y="82" width="82.03125" height="26" rx="4" class="stored"/>
+    <text x="65" y="130" class="label" text-anchor="start">已用 500，分配 2048，空槽 1548</text>
+    <text x="33" y="170" class="number" text-anchor="middle">B</text>
+    <rect x="65" y="149" width="336" height="26" rx="4" class="idle"/>
+    <rect x="65" y="149" width="336.0" height="26" rx="4" class="fresh"/>
+    <rect x="65" y="149" width="16.40625" height="26" rx="4" class="stored"/>
+    <text x="65" y="197" class="label" text-anchor="start">已用 100，分配 2048，空槽 1948</text>
+    <text x="33" y="237" class="number" text-anchor="middle">C</text>
+    <rect x="65" y="216" width="336" height="26" rx="4" class="idle"/>
+    <rect x="65" y="216" width="336.0" height="26" rx="4" class="fresh"/>
+    <rect x="65" y="216" width="295.3125" height="26" rx="4" class="stored"/>
+    <text x="65" y="264" class="label" text-anchor="start">已用 1800，分配 2048，空槽 248</text>
+    <text x="213" y="301" class="number" text-anchor="middle">分配 6144 − 已用 2400 = 3744</text>
+  </g>
+  <g data-frame="1" display="none">
+    <title>改用每页 256 个位置</title>
+    <desc>三条请求占 2、1、8 页，总容量 2816，已使用 2400，页内空槽 416。</desc>
+    <text x="36" y="66" class="label" text-anchor="middle">请求</text>
+    <text x="245" y="66" class="label" text-anchor="middle">标尺固定为 2048 个位置</text>
+    <text x="33" y="103" class="number" text-anchor="middle">A</text>
+    <rect x="65" y="82" width="336" height="26" rx="4" class="idle"/>
+    <rect x="65" y="82" width="84.0" height="26" rx="4" class="fresh"/>
+    <rect x="65" y="82" width="82.03125" height="26" rx="4" class="stored"/>
+    <text x="65" y="130" class="label" text-anchor="start">已用 500，分配 512，空槽 12</text>
+    <text x="33" y="170" class="number" text-anchor="middle">B</text>
+    <rect x="65" y="149" width="336" height="26" rx="4" class="idle"/>
+    <rect x="65" y="149" width="42.0" height="26" rx="4" class="fresh"/>
+    <rect x="65" y="149" width="16.40625" height="26" rx="4" class="stored"/>
+    <text x="65" y="197" class="label" text-anchor="start">已用 100，分配 256，空槽 156</text>
+    <text x="33" y="237" class="number" text-anchor="middle">C</text>
+    <rect x="65" y="216" width="336" height="26" rx="4" class="idle"/>
+    <rect x="65" y="216" width="336.0" height="26" rx="4" class="fresh"/>
+    <rect x="65" y="216" width="295.3125" height="26" rx="4" class="stored"/>
+    <text x="65" y="264" class="label" text-anchor="start">已用 1800，分配 2048，空槽 248</text>
+    <text x="213" y="301" class="number" text-anchor="middle">分配 2816 − 已用 2400 = 416</text>
+  </g>
+</svg>

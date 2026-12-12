@@ -1,5 +1,6 @@
 ---
 title: "按推理引擎、设备和 Python ABI 部署"
+description: "按运行环境选择 UCM 发行组合，分别验证 Python 包、原生存储与模型回填，再扩展到多实例。"
 weight: 1
 ---
 
@@ -19,6 +20,16 @@ python -m pip install 'uc-manager[cu129]==0.9.1'
 python -m pip check
 python -c 'import ucm; print(ucm.__file__)'
 ```
+
+## 分三层判断是否装好
+
+| 验证层 | 成功信号 | 仍需继续检查 |
+|---|---|---|
+| Python 环境 | 上方路径来自实际执行进程，包依赖检查通过 | 原生库与所选设备是否匹配 |
+| 存储后端 | 所用 Store 能创建，示例数据能独立写入读回 | worker 是否加载了同一配置和模型布局 |
+| 引擎 | [冷、热两次请求](../01-overview/03-quick-start.md)有对应的命中、加载记录，答案与同输入完整计算一致 | 多节点共享及具体增强特性需另测 |
+
+上面的安装命令只对应表中 CUDA 路径。其他引擎请从各自行的入口选环境。无设备时可用[两个主机缓冲](../02-storage/03-posix-backend.md)先检查 POSIX 部分。
 
 UCM 配置文件需要在 scheduler 和 worker 的容器中都能通过同一配置路径读取；缓存目录则需要满足所选后端的可访问范围和权限。先验证固定前缀确实写出并读回，再加多机或启用稀疏算子。`v0.9.1` 发布说明还列出 vLLM-Ascend 0.30.0 中特定混合 GDN 模型、MTP 和异步调度组合的已知限制。[特性与模型矩阵](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/docs/source/user-guide/support-matrix/support_matrix.md) · [发布说明](https://github.com/ModelEngine-Group/unified-cache-management/releases/tag/v0.9.1)
 

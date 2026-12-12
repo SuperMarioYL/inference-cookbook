@@ -6,4 +6,6 @@ description: >
   Attention 机制的数学推导与 IO-Awareness 分析
 ---
 
-用一行 Q 对所有 K 打分，先写出标准 softmax，再看显式分数矩阵如何占用显存。最后把同一行拆成两个块，检验运行最大值改变时的缩放因子。这里的推导对多代内核都适用。[原始论文](https://arxiv.org/abs/2205.14135)
+[标准注意力](/flashattention/01-theory/01-standard-attention/) 从 1∶3 的相对权重算出一行输出 5。[IO 分析](/flashattention/01-theory/02-io-awareness/) 分开计算一张矩阵的容量与多次读写的流量。[分块理论](/flashattention/01-theory/03-flash-attention-theory/) 再追问，若后半行出现更高的分数，前半行的贡献应怎样改？
+
+各篇选择的数字服务于不同问题。要连续跟一组分数，从[两块数据的详细手算](/flashattention/02-core-algorithm/01-online-softmax/)开始。

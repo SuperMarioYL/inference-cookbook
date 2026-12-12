@@ -1,52 +1,55 @@
 ---
 title: "Guard 保护机制"
+description: "用 4、8、4 三次输入验证候选条目的复用，区分 guard 失败、重新捕获与编译限制。"
 weight: 6
 ---
 
-输入形状从 4 变成 8 后，Dynamo 会先检查已有图的 guard。记录失败的条件，能说明下一次编译是怎样触发的。
-
----
+一段函数可以有多份编译结果。每份结果附带一组使用条件，称为 guard。只要有一份满足当前输入，就能复用它。
 
 ## 1. 概述
 
-PyTorch Dynamo 通过拦截 Python 字节码并将其编译为优化后的计算图来加速模型执行。然而，编译是有代价的：一次编译通常只对**特定的输入条件**有效。如果输入 tensor 的 shape 变了、dtype 变了、甚至一个普通 Python 变量的值变了，之前编译的代码可能就不再正确。
+下面固定数据类型、设备和函数，只改变向量长度。关闭动态形状以便观察两个独立缓存条目。请在新进程运行，假设仍有编译额度。
 
-**Guard（守卫）** 就是 Dynamo 用来回答这个问题的机制：
+```python
+import torch
 
-> "当前的输入条件，是否与上次编译时的条件一致？"
+captures = []
+def observe(gm, inputs):
+    captures.append(gm)
+    return gm.forward
 
-每当一个函数被 `torch.compile` 编译后，Dynamo 会为该次编译生成一组 guard 条件。在后续每次调用时，Dynamo 首先检查这些 guard：
+def f(x):
+    return x.sin() + 1
 
-- **全部通过** -- 复用已编译的代码（快速路径）
-- **某条目有条件失败** -- 继续检查其他缓存条目。全部未命中且仍允许编译时才重编译；达到限制时按配置处理。
-
-Guard 机制的设计目标是在**正确性**和**性能**之间取得平衡：guard 太松会导致错误结果，guard 太紧则会导致过多的重编译。
-
+compiled = torch.compile(f, backend=observe, dynamic=False)
+counts = []
+for length in (4, 8, 4):
+    x = torch.arange(length, dtype=torch.float32)
+    torch.testing.assert_close(compiled(x), f(x))
+    counts.append(len(captures))
+print(counts)  # [1, 2, 2]
+assert counts == [1, 2, 2]
 ```
-用户代码                    Dynamo 编译流程
-  |                              |
-  v                              v
-def fn(x, y):              [Trace & 编译]
-    return x + y                |
-                                v
-                          [生成 Guard 集合]
-                          - x.shape == (4, 8)
-                          - x.dtype == float32
-                          - x.device == cuda:0
-                          - type(y) == int
-                                |
-                                v
-第二次调用 fn(x2, y2) --> [检查所有 Guard]
-                          - x2.shape == (4, 8)?  YES
-                          - x2.dtype == float32?  YES
-                          - x2.device == cuda:0?  YES
-                          - type(y2) == int?      YES
-                          --> 全部通过, 复用编译结果!
 
-第三次调用 fn(x3, y3) --> [检查所有 Guard]
-                          - x3.shape == (8, 16)?  NO!
-                          --> Guard 失败, 触发重编译
-```
+{{< stateboard >}}
+title: "输入条件怎样命中已有专门化"
+rows: ["长度", "缓存中已有", "本次执行", "累计捕获"]
+steps:
+  - title: "长度 4"
+    detail: "尚无候选，捕获并保存 A。"
+    cells: [["4"], ["A"], ["新建 A"], ["1"]]
+    focus: [[1, 0], [3, 0]]
+  - title: "长度 8"
+    detail: "A 的静态长度不符，暂无其他匹配项，生成 B。"
+    cells: [["8"], ["A、B"], ["新建 B"], ["2"]]
+    focus: [[1, 0], [3, 0]]
+  - title: "回到长度 4"
+    detail: "即便先检查 B 并失配，A 仍然适用。"
+    cells: [["4"], ["A、B"], ["复用 A"], ["2"]]
+    focus: [[2, 0]]
+{{< /stateboard >}}
+
+这里计数的是交给后端的 FX 图。使用 `TORCH_LOGS="guards,recompiles"` 启动脚本可以对照实际条件与重新编译原因。
 
 ---
 
@@ -76,28 +79,17 @@ def fn(x, y):              [Trace & 编译]
 
 ## 3. Guard 的生命周期
 
-一个 guard 从创建到发挥作用，会经历以下完整的生命周期：
+下图描述常规缓存查找。首次运行时没有候选，直接来到是否可以捕获的判断。
 
 ```mermaid
-flowchart TB
-    A["用户调用 torch.compile(fn)"] --> B["Dynamo 拦截 Python Frame"]
-    B --> C["追踪（Trace）用户代码"]
-    C --> D["记录所有被访问的变量和属性"]
-    D --> E["为每个变量创建对应的 Guard"]
-    E --> F["GuardBuilder 构建 Guard 检查逻辑"]
-    F --> G["CheckFunctionManager 编译 Guard 函数"]
-    G --> H["Guard 函数 + 编译代码 存入缓存"]
-
-    H --> I["下次调用该函数"]
-    I --> J{"运行 Guard 检查"}
-    J -->|"全部通过"| K["复用缓存的编译代码"]
-    J -->|"任一失败"| L["触发重编译"]
-    L --> C
-
-    K --> M["执行优化后的代码"]
-    L --> N{"是否超过重编译限制?"}
-    N -->|"否"| C
-    N -->|"是"| O["回退到 Python 解释执行"]
+flowchart TD
+    A["收到一次调用"] --> B{"还有未检查的候选？"}
+    B -->|"有"| C{"这一份的条件全满足？"}
+    C -->|"否，换下一份"| B
+    C -->|"是"| D["执行已有结果"]
+    B -->|"没有"| E{"允许捕获新图？"}
+    E -->|"是"| F["捕获、存入缓存并执行"]
+    E -->|"否"| G["按配置回退或报告错误"]
 ```
 
 ### 3.1 生命周期各阶段详解
@@ -118,32 +110,12 @@ Dynamo 定义了多种 guard 类型，每种类型对应不同的检查策略。
 
 ### 4.1 类型总览
 
-```mermaid
-graph LR
-    subgraph tensor["Tensor 相关"]
-        TM["TENSOR_MATCH"]
-        DS["DYNAMIC_INDICES"]
-    end
-
-    subgraph value["值相关"]
-        EM["EQUALS_MATCH"]
-        IDM["ID_MATCH"]
-        TYM["TYPE_MATCH"]
-    end
-
-    subgraph attr["属性相关"]
-        HA["HASATTR"]
-        DV["DICT_VERSION"]
-        NP["NOT_PRESENT_IN_GENERIC_DICT"]
-    end
-
-    subgraph special["特殊 Guard"]
-        GM["GRAD_MODE"]
-        FS["FUNCTORCH_STACK_MATCH"]
-        DL["DUAL_LEVEL"]
-        SM["TENSOR_SUBCLASS_METADATA_MATCH"]
-    end
-```
+| 条件 | 检查什么 | 可尝试的变化 |
+| --- | --- | --- |
+| TENSOR_MATCH | 张量的类型、设备、大小和步幅等 | 把长度 4 换成 8 |
+| EQUALS_MATCH | 被特化的常量值 | 改变一个参与分支的标量 |
+| TYPE_MATCH | 对象类型 | 替换输入类 |
+| ID_MATCH | 对象身份 | 替换被追踪的对象 |
 
 ### 4.2 TENSOR_MATCH
 
@@ -303,29 +275,14 @@ class GuardSource(enum.Enum):
 ### 6.1 架构概览
 
 ```mermaid
-flowchart TB
-    subgraph input["输入"]
-        Guards["Guard 列表（追踪期间收集）"]
-        Scope["作用域（局部 + 全局变量）"]
-    end
-
-    subgraph builder["GuardBuilder"]
-        Init["初始化 - 准备作用域和引用"]
-        Dispatch["根据 guard.create_fn 分发"]
-        Install["安装到 GuardManager 树"]
-    end
-
-    subgraph output["输出"]
-        GMTree["GuardManager 树（C++ 层）"]
-        CodeParts["Code Parts（调试信息）"]
-    end
-
-    Guards --> Init
-    Scope --> Init
-    Init --> Dispatch
-    Dispatch --> Install
-    Install --> GMTree
-    Install --> CodeParts
+flowchart TD
+    X["局部变量 x"] --> S["来源 LocalSource"]
+    S --> T["需要检查的张量属性"]
+    T --> B["GuardBuilder 安装检查"]
+    B --> G["运行时从当前帧读 x"]
+    G --> D{"形状等条件匹配？"}
+    D -->|"否"| R["排除此候选"]
+    D -->|"是"| C["继续检查其余条件"]
 ```
 
 ### 6.2 Guard 分发机制
@@ -378,48 +335,11 @@ RootGuardManager
 2. 将 guard 编译为高效的检查函数
 3. 将检查函数与编译代码一起存入缓存
 
-```mermaid
-sequenceDiagram
-    participant CF as convert_frame
-    participant CFM as CheckFunctionManager
-    participant GB as GuardBuilder
-    participant GM as GuardManager（C++）
-    participant Cache as 缓存
-
-    CF->>CFM: 创建实例（guards, output_graph）
-    CFM->>CFM: sorted_guards = sort(guards)
-    CFM->>GB: build_guards(sorted_guards)
-    loop 每个 guard
-        GB->>GB: guard.create(builder)
-        GB->>GM: add_xxx_guard(...)
-    end
-    GB-->>CFM: 返回 builder + guard_manager
-    CFM->>CFM: compile_check_fn(builder, guards)
-    CFM->>GM: 验证 guard 通过（自检）
-    CFM->>Cache: 存入 guard_manager + 编译代码
-```
+构建阶段把检查对象与相应的代码存入同一缓存条目。上一节的树说明如何从局部变量访问张量。A 与 B 可以各有自己的树和执行结果。
 
 ### 7.2 运行时 Guard 检查流程
 
-当用户再次调用被编译的函数时，Dynamo 在 C++ 层（`torch/csrc/dynamo/eval_frame.c`）拦截 frame，然后遍历缓存链表：
-
-{{< stateboard >}}
-title: "输入条件怎样命中已有专门化"
-rows: ["本次输入", "已有条目", "执行"]
-steps:
-  - title: "固定尺寸 4"
-    detail: "示例关闭动态形状。当前函数按长度 4 首次编译为条目 A。"
-    cells: [["[4]"], ["A"], ["执行 A"]]
-    focus: [[1, 0]]
-  - title: "改成长度 8"
-    detail: "A 的尺寸 guard 不满足，且仍允许重编译，于是记录新条目 B。"
-    cells: [["[8]"], ["A、B"], ["执行 B"]]
-    focus: [[1, 0], [2, 0]]
-  - title: "再次输入长度 4"
-    detail: "已有条目 A 的条件仍匹配，复用 A，无需创建第三份结果。"
-    cells: [["[4]"], ["A、B"], ["复用 A"]]
-    focus: [[2, 0]]
-{{< /stateboard >}}
+以开头的第三次调用为例，值为 4 的长度不满足 B 的静态条件，但 A 足以处理这次输入。即便观察到一条条件失败，也不能据此断言又调用了后端。
 
 Guard 检查在 C++ 层执行，核心是 `RootGuardManager.check_nopybind` 方法，它直接操作 Python 的 `f_locals` 字典，避免了 Python 层面的函数调用开销。
 
@@ -451,7 +371,7 @@ def collect_diff_guard_sources(self):
 
 ### 8.1 Guard 失败与重编译触发
 
-当 guard 检查失败时，Dynamo 会记录失败原因并判断是否需要重编译：
+在没有候选可用、准备尝试重新编译时，可以遍历相关条目来解释各自为何失败。下列伪代码只记录原因，不负责决定是否允许重编译。
 
 ```python
 # torch/_dynamo/guards.py
@@ -473,49 +393,17 @@ def get_and_maybe_log_recompilation_reasons(cache_entry, frame, backend):
 
 ### 8.2 缓存大小限制
 
-Dynamo 通过两个配置项控制重编译次数：
-
-| 配置项 | 默认值 | 说明 |
-|--------|--------|------|
-| `torch._dynamo.config.cache_size_limit` | 8 | 每个 frame 的最大缓存条目数（别名 `recompile_limit`） |
-| `torch._dynamo.config.accumulated_cache_size_limit` | 256 | 跨所有 frame 的累计编译次数上限（别名 `accumulated_recompile_limit`） |
-
-当缓存大小超过限制时的处理策略：
-
-```mermaid
-flowchart TB
-    A["Guard 失败"] --> B{"缓存条目数 < cache_size_limit?"}
-    B -->|"是"| C["触发重编译"]
-    B -->|"否"| D{"fail_on_recompile_limit_hit?"}
-    D -->|"是"| E["抛出异常"]
-    D -->|"否"| F{"fullgraph=True?"}
-    F -->|"是"| G["抛出异常"]
-    F -->|"否"| H["回退到 Python 解释执行"]
-
-    C --> I["新编译结果加入缓存链表"]
-```
+[PyTorch 2.15 的 torch.compile 文档](https://docs.pytorch.org/docs/2.15/generated/torch.compile.html) 说明了每个代码对象可缓存多个编译结果。默认 `recompile_limit` 为 8。达到限制且仍没有可用结果时，常规配置可退回 eager，要求报错的配置则会暴露失败。
 
 ### 8.3 ID_MATCH 与缓存大小
 
-一个容易被忽视的细节：当使用 `ID_MATCH` guard 时，如果不同的调用传入了**不同的对象实例**，这些调用各自只有一个缓存条目，不算作"重编译"。
-
-例如，有 64 个不同的 `nn.Module` 实例，每个实例的 `ID_MATCH` 各产生一个缓存条目。虽然缓存中有 64 条记录，但 Dynamo 不会认为这是重编译问题，因为每个对象都只编译了一次。
-
-```python
-# torch/_dynamo/cache_size.py
-# 缓存大小计算会考虑 id_matched_objs 的影响
-# 只有同一个对象多次触发不同的编译时，才计入重编译次数
-```
+同一函数可以被不同对象调用。存在对象身份约束时，判断一组匹配对象对应的条目数，还要考虑同一代码对象的累计限制。后者避免反复出现新对象时缓存持续增长。具体计数与适用条件见 [cache_size.py](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/_dynamo/cache_size.py) 和 [config.py](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/_dynamo/config.py)。
 
 ---
 
 ## 9. 动态形状（Dynamic Shapes）
 
-### 9.1 静态形状 vs 动态形状
-
-默认情况下（`assume_static_by_default=True`），Dynamo 将所有 tensor 的 shape 视为静态值，生成精确的 shape guard。当输入 shape 变化时，就会触发重编译。
-
-动态形状机制允许 Dynamo 将某些维度标记为"动态的"，生成符号化的 shape guard（如 `s0 > 0` 而非 `s0 == 32`），从而避免因 shape 变化导致的重编译。
+上面的 `dynamic=False` 例子分别记录两个静态长度。如果允许形状变化，Dynamo 可以用符号和约束描述一组长度。这取决于程序实际执行的操作。
 
 ### 9.2 手动标记 - mark_dynamic
 
@@ -551,36 +439,15 @@ if hasattr(value, "_dynamo_dynamic_indices"):
 
 ### 9.3 自动动态形状
 
-`torch._dynamo.config.automatic_dynamic_shapes`（默认开启）使 Dynamo 能够在检测到 shape 变化时自动将维度提升为动态：
+将开头的 `dynamic=False` 改为默认的 `dynamic=None`，再用 4、8、12 三个长度观察。某些维度可能变为符号维，具体条件以日志为准。
 
-```mermaid
-stateDiagram-v2
-    [*] --> Static: 首次编译
-    Static --> Static: shape 不变（Guard 通过）
-    Static --> Recompile: shape 变化（Guard 失败）
-    Recompile --> Dynamic: automatic_dynamic_shapes=True
-    Dynamic --> Dynamic: shape 变化（符号 Guard 通过）
-    Dynamic --> Recompile2: 违反约束（如 shape=0）
+| 示例条件 | 长度 8 | 长度 12 |
+| --- | --- | --- |
+| 固定等于 4 | 不满足 | 不满足 |
+| 固定等于 8 | 满足 | 不满足 |
+| 只要求长度至少 2 | 满足 | 满足 |
 
-    state Recompile {
-        [*] --> Detect: 检测 shape 变化
-        Detect --> MarkDynamic: 标记变化的维度为动态
-        MarkDynamic --> Retrace: 重新追踪
-    }
-
-    state Recompile2 {
-        [*] --> ConstraintViolation: 约束违反
-        ConstraintViolation --> NewCompile: 更新约束并重编译
-    }
-```
-
-工作流程：
-
-1. **首次编译**：所有 shape 静态化，例如 `x.shape[0] == 32`
-2. **第二次调用 shape 变化**：Guard 失败（`x.shape[0] == 32` 不满足）
-3. **自动提升**：Dynamo 检测到是 shape 变化导致的失败，将对应维度标记为动态
-4. **重编译**：使用符号 shape（如 `s0`）重新追踪，guard 变为 `s0 >= 1`
-5. **后续调用**：只要符号约束满足，就复用编译结果
+表中只检查长度。其他条件仍须同时成立。某一条件失配时，仍按第 3 节查找其他候选。
 
 相关配置项：
 
@@ -832,7 +699,7 @@ if builder.shape_env_code:
 | **核心 Guard 类型** | `TENSOR_MATCH`（tensor 元数据）、`EQUALS_MATCH`（值相等）、`TYPE_MATCH`（类型检查）、`ID_MATCH`（对象身份） |
 | **GuardBuilder** | 将追踪期间收集的 guard 需求转化为 C++ 层 `GuardManager` 树中的检查逻辑 |
 | **运行时检查** | 遍历缓存链表，C++ 层执行 guard 函数，全部通过则复用编译结果 |
-| **重编译** | Guard 失败时触发，受 `cache_size_limit` 和 `accumulated_cache_size_limit` 限制 |
+| **重编译** | 没有可复用条目且配置允许时，才捕获新的专门化 |
 | **动态形状** | 通过 `mark_dynamic` 或 `automatic_dynamic_shapes` 将 shape 从静态提升为符号化 |
 | **Mutation Guard** | 通过 monkey-patch `__setattr__` 检测 `nn.Module` 属性变更，使缓存失效 |
 | **性能优化** | Diff Guard Manager、Recursive Dict Tag、Guard 排序、C++ 实现 |

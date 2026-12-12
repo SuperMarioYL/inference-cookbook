@@ -1,5 +1,6 @@
 ---
 title: "Python API 参考"
+description: "根据头数、打包轴、序列长度和缓存状态选择 FA2 接口，核对输入输出及原地更新。"
 weight: 1
 ---
 
@@ -31,11 +32,50 @@ Flash Attention 提供 7 个公开 API 函数：
 | `flash_attn_varlen_kvpacked_func` | 变长 + KV 打包 | 训练 + 推理 |
 | `flash_attn_with_kvcache` | KV Cache 推理 | 仅推理 |
 
-所有函数都支持：
-- **MQA / GQA**：`nheads_k` 可以小于 `nheads`，自动广播
-- **Causal Masking**：通过 `causal=True` 启用
-- **Sliding Window**：通过 `window_size=(left, right)` 设置
-- **Softcap**：通过 `softcap > 0` 启用分数截断
+假设 Q 有 4 个头，K、V 各有 2 个头。两个查询头共享同一个 KV 头。能否直接打包取决于哪几个张量要共用头维。
+
+| 输入布局 | Q、K、V 的头维 | 本例能否直接使用 |
+| --- | --- | --- |
+| 三个张量 | 分别为 4、2、2 | 可以 |
+| KV 打包 | Q 保持 4，KV 共用 2 | 可以 |
+| QKV 打包 | 形状 [B,S,3,H,D] 只有一个 H | 不可以直接堆叠 |
+| 变长版本 | 去掉填充，仍遵守对应的打包规则 | 按打包轴判断 |
+
+下面固定同一批输入，B=1、S=3、每头宽度 D=64。K 和 V 可以沿新轴叠在一起。试着把 Q 也放到同一轴上，观察哪一列先不匹配。
+
+{{< stateboard >}}
+title: "打包轴与头数是两个不同的维度"
+rows: ["轴", "Q", "K", "V"]
+steps:
+  - title: "先看三个张量"
+    detail: "一条序列有三个位置。Q 的头数为 4，K 和 V 的头数均为 2。横线表示还没有打包轴。"
+    cells: [["B", "S", "打包", "头数", "D"], ["1", "3", "–", "4", "64"], ["1", "3", "–", "2", "64"], ["1", "3", "–", "2", "64"]]
+    focus: [[1, 3], [2, 3], [3, 3]]
+  - title: "只打包 K 和 V"
+    detail: "把 K 与 V 沿新轴叠起，轴内索引 0 对应 K，1 对应 V。合起来的形状为 [1,3,2,2,64]。两个 2 的含义不同。"
+    cells: [["B", "S", "打包", "头数", "D"], ["1", "3", "–", "4", "64"], ["1", "3", "第 0 项", "2", "64"], ["1", "3", "第 1 项", "2", "64"]]
+    focus: [[2, 2], [3, 2]]
+  - title: "为什么不能直接放入 Q"
+    detail: "将打包轴长度改成 3 仍要求三者共享同一头数。这里 4 和 2 不同，应保留单独的 Q。"
+    cells: [["B", "S", "打包", "头数", "D"], ["1", "3", "待加入", "4", "64"], ["1", "3", "第 0 项", "2", "64"], ["1", "3", "第 1 项", "2", "64"]]
+    focus: [[1, 3], [2, 3]]
+{{< /stateboard >}}
+
+只验证布局时可在 CPU 上运行这段代码，无需安装 FlashAttention。比较形状时别忘了用相同的序列长度。
+
+```python
+import torch
+
+query = torch.empty(1, 3, 4, 64)
+key = torch.empty(1, 3, 2, 64)
+value = torch.empty_like(key)
+kv = torch.stack((key, value), dim=2)
+assert kv.shape == (1, 3, 2, 2, 64)
+assert query.shape[2] != kv.shape[3]
+assert query.shape[2] % kv.shape[3] == 0
+```
+
+Q 的头数须为 KV 头数的整数倍。若想理解共享后仍有多少个输出头，见 [GQA](/flashattention/06-advanced-features/03-gqa-mqa/)。
 
 ```python
 # 导入
@@ -56,7 +96,9 @@ from flash_attn import (
 
 ### 2.1 函数签名
 
-```python
+接口签名节选，省略函数体。
+
+```text
 # flash_attn/flash_attn_interface.py
 def flash_attn_func(
     q,                          # (batch_size, seqlen, nheads, headdim)
@@ -85,7 +127,7 @@ def flash_attn_func(
 
 - `H_k` 可以小于 `H`，此时自动启用 GQA（`H` 必须能被 `H_k` 整除）
 - `S_q` 和 `S_k` 可以不同（交叉注意力场景）
-- `D`（headdim）必须是 8 的倍数；不满足时自动 padding
+- 对齐要求需区分 Python 包装层和设备入口，部分前向路径会先补齐末维，返回前再裁掉。
 
 **关键参数**：
 
@@ -93,17 +135,18 @@ def flash_attn_func(
 |------|-------|------|
 | `softmax_scale` | `None` → `D**(-0.5)` | Attention 分数缩放因子 |
 | `causal` | `False` | Causal mask 对齐到矩阵右下角 |
-| `window_size` | `(-1, -1)` | 左右窗口大小，`(256, 0)` = 因果 + 窗口 256 |
+| `window_size` | `(-1,-1)` | 左右距离，`(256,0)` 含当前位置最多 257 项 |
 | `softcap` | `0.0` | 启用时 $S = \text{softcap} \cdot \tanh(S/\text{softcap})$ |
-| `deterministic` | `False` | True 时反向传播可复现但约慢 10-20% |
+| `deterministic` | `False` | True 请求确定性反向实现，实际开销依输入而异 |
 
 **ALiBi 支持**：
 
 ```python
-# ALiBi 位置偏置
-alibi_slopes = torch.tensor([1/2, 1/4, 1/8, ...], dtype=torch.float32)  # (nheads,)
-# 或按 batch 不同：
-alibi_slopes = torch.tensor(..., shape=(batch_size, nheads))
+import torch
+
+# 每个头一个斜率，或者让两条序列分别持有一份
+slopes = torch.tensor([0.5, 0.25, 0.125], dtype=torch.float32, device="cuda")
+batched_slopes = slopes.repeat(2, 1)  # 形状 [2,3]
 ```
 
 ### 2.3 返回值
@@ -112,10 +155,11 @@ alibi_slopes = torch.tensor(..., shape=(batch_size, nheads))
 out = flash_attn_func(q, k, v, causal=True)
 # out: (batch_size, seqlen, nheads, headdim)
 
-# 如果 return_attn_probs=True:
-out, softmax_lse, S_dmask = flash_attn_func(q, k, v, return_attn_probs=True)
-# softmax_lse: (batch_size, nheads, seqlen) — Log-Sum-Exp
-# S_dmask: (batch_size, nheads, seqlen_q, seqlen_k) — Dropout 后的 attention 矩阵
+# 仅供测试。额外返回值不能当成公开的、准确归一化的概率矩阵。
+out, softmax_lse, debug_mask = flash_attn_func(
+    q, k, v, dropout_p=0.1, return_attn_probs=True
+)
+# softmax_lse 的逻辑维度为 batch、head、查询位置
 ```
 
 ### 2.4 使用示例
@@ -151,7 +195,9 @@ out = flash_attn_func(q, k, v, dropout_p=0.1, causal=True)
 
 ### 3.1 flash_attn_qkvpacked_func
 
-```python
+接口签名节选，省略函数体。
+
+```text
 # flash_attn/flash_attn_interface.py
 def flash_attn_qkvpacked_func(
     qkv,                        # (batch_size, seqlen, 3, nheads, headdim)
@@ -179,7 +225,9 @@ out = flash_attn_qkvpacked_func(qkv, causal=True)
 
 ### 3.2 flash_attn_kvpacked_func
 
-```python
+接口签名节选，省略函数体。
+
+```text
 # flash_attn/flash_attn_interface.py
 def flash_attn_kvpacked_func(
     q,                          # (batch_size, seqlen_q, nheads, headdim)
@@ -205,20 +253,18 @@ def flash_attn_kvpacked_func(
 
 Varlen（Variable Length）变体处理 **无 padding 的批量序列**。序列按照 batch 维度拼接成一个长张量，通过累计长度数组 `cu_seqlens` 标记每个序列的边界：
 
-```
-标准格式 (有 padding):
-  Batch 0: [tok0, tok1, tok2, PAD, PAD]    shape: (B=2, S=5, H, D)
-  Batch 1: [tok0, tok1, tok2, tok3, tok4]
+| 序列 | 原五个槽位 | 拼接后的半开区间 |
+| --- | --- | --- |
+| A | A0 A1 A2 PAD PAD | [0,3) |
+| B | B0 B1 B2 B3 B4 | [3,8) |
 
-Varlen 格式 (无 padding):
-  [tok0_0, tok1_0, tok2_0, tok0_1, tok1_1, tok2_1, tok3_1, tok4_1]
-  cu_seqlens = [0, 3, 8]                   shape: (total=8, H, D)
-  max_seqlen = 5
-```
+拼接后得到 `A0 A1 A2 B0 B1 B2 B3 B4`，累计长度 `[0,3,8]`，最大长度 5。第一个位置总是从偏移 0 开始。
 
 ### 4.2 flash_attn_varlen_func
 
-```python
+接口签名节选，省略函数体。
+
+```text
 # flash_attn/flash_attn_interface.py
 def flash_attn_varlen_func(
     q,                          # (total_q, nheads, headdim)
@@ -269,7 +315,9 @@ out = flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, 256, 256, causal=T
 
 ### 5.1 函数签名
 
-```python
+接口签名节选，省略函数体。
+
+```text
 # flash_attn/flash_attn_interface.py
 def flash_attn_with_kvcache(
     q,                          # (batch_size, seqlen, nheads, headdim)
@@ -307,25 +355,31 @@ out = flash_attn_with_kvcache(
     cache_seqlens=cache_seqlens,  # 当前 cache 长度
     causal=True,
 )
-# k_cache 和 v_cache 已被 in-place 更新
+# 内核修改 K/V 数据。相同长度的批次还要由调用者更新长度。
+cache_seqlens += k_new.size(1)
 ```
 
 **分页 KV Cache（Paged Attention）**：
 
-```python
-# 分页模式
-block_table = torch.tensor([[0, 3, 5, 7], [1, 2, 4, 6]], dtype=torch.int32, device="cuda")
-# block_table[i, j] = 第 i 个序列的第 j 个物理块编号
-k_cache = torch.empty(num_blocks, page_size, H_kv, D, dtype=torch.float16, device="cuda")
-v_cache = torch.empty(num_blocks, page_size, H_kv, D, dtype=torch.float16, device="cuda")
+从空缓存开始，让两个独立请求分别使用物理页 1 和 0。调用前长度都为 0，调用后只有各自写入的一项可见。
 
-out = flash_attn_with_kvcache(
-    q, k_cache, v_cache,
-    block_table=block_table,
-    cache_seqlens=cache_seqlens,
-    causal=True,
-)
+```python
+import torch
+from flash_attn import flash_attn_with_kvcache
+
+kc = torch.zeros(2, 256, 4, 64, device="cuda", dtype=torch.float16)
+vc = torch.zeros_like(kc)
+pages = torch.tensor([[1], [0]], device="cuda", dtype=torch.int32)
+lengths = torch.zeros(2, device="cuda", dtype=torch.int32)
+q, k, v = [torch.randn(2, 1, 4, 64, device="cuda", dtype=kc.dtype) for _ in range(3)]
+out = flash_attn_with_kvcache(q, kc, vc, k=k, v=v, cache_seqlens=lengths,
+                              block_table=pages, causal=True)
+lengths += 1
+torch.testing.assert_close(out, v)
+torch.testing.assert_close(kc[1, 0], k[0, 0])
 ```
+
+追加到下一页之前，先核对[跨页写入示例](/flashattention/06-advanced-features/02-kv-cache-inference/)。
 
 **融合 Rotary Embedding**：
 
@@ -348,7 +402,7 @@ out = flash_attn_with_kvcache(
 out = flash_attn_with_kvcache(
     q, k_cache, v_cache,
     cache_seqlens=cache_seqlens,
-    num_splits=0,  # 0 = 自动选择最优分块数
+    num_splits=0,  # 由当前实现的启发式选择
     causal=True,
 )
 ```
@@ -391,7 +445,9 @@ def _get_block_size_n(device, head_dim, is_dropout, is_causal):
 
 Flash Attention 通过 `torch.library.custom_op` 注册自定义算子，支持 `torch.compile`：
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 # flash_attn/flash_attn_interface.py
 # PyTorch >= 2.4.0
 @torch.library.custom_op("flash_attn::_flash_attn_forward", mutates_args=())

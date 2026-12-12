@@ -1,10 +1,23 @@
 ---
 title: "TensorImpl 深度解析"
+description: "用转置与切片区分 TensorImpl、Storage、首地址和共享数据的生存期。"
 weight: 1
 ---
 
-对一个张量做转置后，它的形状和 stride 改了，底层数据可以仍在原处。PyTorch 用 `TensorImpl` 记录视图的这些属性。
-> 源码位置: `c10/core/TensorImpl.h`
+两个张量可以用不同的形状读取同一组数据。`TensorImpl` 管理张量的尺寸、步幅等元数据，`Storage` 表示背后的存储。先让原变量离开作用域。
+
+```python
+import torch
+
+t = torch.arange(6, dtype=torch.float32).view(2, 3)
+v = t.t()
+base = t.untyped_storage().data_ptr()
+del t
+assert v[1, 0].item() == 1
+assert v.untyped_storage().data_ptr() == base
+```
+
+`del t` 只移除这个 Python 名字。视图仍能让存储保持有效。对应 [TensorImpl.h](https://github.com/pytorch/pytorch/blob/v2.15.0/c10/core/TensorImpl.h) 中的 `storage_` 与 `sizes_and_strides_`。
 
 ---
 
@@ -21,7 +34,7 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
 };
 ```
 
-Python 层的 `torch.Tensor` 持有一个 `c10::intrusive_ptr<TensorImpl>`，当 Python 对象被回收时，引用计数减少；当引用计数归零时，`TensorImpl` 及其关联的 Storage 被释放。
+一个 TensorImpl 不再被持有时，会释放它对底层存储的引用。同一 StorageImpl 如果还有其他持有者，数据仍然有效。即使数据已释放给分配器，分配器也可能缓存这块空间。
 
 ---
 
@@ -30,51 +43,12 @@ Python 层的 `torch.Tensor` 持有一个 `c10::intrusive_ptr<TensorImpl>`，当
 下面的图展示了 `TensorImpl` 的核心成员变量及其分类：
 
 ```mermaid
-flowchart TB
-    subgraph tensorimpl["TensorImpl 核心成员变量"]
-        direction TB
-
-        subgraph data_group["数据存储"]
-            S["storage_ : Storage"]
-            SO["storage_offset_ : int64_t"]
-        end
-
-        subgraph shape_group["形状与步幅"]
-            SS["sizes_and_strides_ : SizesAndStrides"]
-            N["numel_ : int64_t"]
-        end
-
-        subgraph type_group["类型与设备"]
-            DT["data_type_ : TypeMeta"]
-            DO["device_opt_ : optional&lt;Device&gt;"]
-            KS["key_set_ : DispatchKeySet"]
-        end
-
-        subgraph meta_group["元数据"]
-            AM["autograd_meta_ : unique_ptr&lt;AutogradMetaInterface&gt;"]
-            EM["extra_meta_ : unique_ptr&lt;ExtraMeta&gt;"]
-            VC["version_counter_ : VariableVersion"]
-            PS["pyobj_slot_ : PyObjectSlot"]
-        end
-
-        subgraph bitfields_group["位域标志"]
-            BF["is_contiguous_ : 1 bit
-is_channels_last_ : 1 bit
-is_channels_last_contiguous_ : 1 bit
-is_non_overlapping_and_dense_ : 1 bit
-is_wrapped_number_ : 1 bit
-allow_tensor_metadata_change_ : 1 bit
-has_symbolic_sizes_strides_ : 1 bit
-..."]
-        end
-    end
-
-    style tensorimpl fill:#F5F5F5,stroke:#333,stroke-width:2px
-    style data_group fill:#E3F2FD,stroke:#1565C0,stroke-width:1px
-    style shape_group fill:#E8F5E9,stroke:#2E7D32,stroke-width:1px
-    style type_group fill:#FFF3E0,stroke:#E65100,stroke-width:1px
-    style meta_group fill:#F3E5F5,stroke:#6A1B9A,stroke-width:1px
-    style bitfields_group fill:#FFEBEE,stroke:#B71C1C,stroke-width:1px
+flowchart TD
+    T["t · shape 2×3"] --> I["步幅 3、1"]
+    V["t.T · shape 3×2"] --> J["步幅 1、3"]
+    I --> S["同一个 StorageImpl"]
+    J --> S
+    S --> D["0　1　2　3　4　5"]
 ```
 
 ---
@@ -290,40 +264,6 @@ struct C10_API ExtraMeta {
 };
 ```
 
-```mermaid
-flowchart TB
-    EM["ExtraMeta"]
-
-    EM --> SSM["SymbolicShapeMeta
-符号化形状元数据
-- 用于 torch.compile / dynamo
-- 存储符号化的 sizes/strides/storage_offset"]
-
-    EM --> NTM["NamedTensorMetaInterface
-命名张量元数据
-- 为每个维度关联名称
-- 如 torch.randn(3, 4, names=('N', 'C'))"]
-
-    EM --> BM["BackendMeta
-后端元数据
-- 特定后端的额外信息
-- 如 XLA/IPU 等设备的专有数据"]
-
-    EM --> CDPE["custom_data_ptr_error_msg_
-自定义错误消息
-- 当数据指针不可访问时使用"]
-
-    EM --> CSE["custom_storage_error_msg_
-自定义存储错误消息"]
-
-    style EM fill:#F3E5F5,stroke:#6A1B9A,stroke-width:2px
-    style SSM fill:#E8EAF6,stroke:#283593,stroke-width:1px
-    style NTM fill:#E8EAF6,stroke:#283593,stroke-width:1px
-    style BM fill:#E8EAF6,stroke:#283593,stroke-width:1px
-    style CDPE fill:#EFEBE9,stroke:#4E342E,stroke-width:1px
-    style CSE fill:#EFEBE9,stroke:#4E342E,stroke-width:1px
-```
-
 各组件的详细说明：
 
 | 组件 | 用途 | 何时存在 |
@@ -383,70 +323,23 @@ bool python_custom_layout_ : 1;              // Python 自定义 layout
 
 ## 8. TensorImpl 到原始数据的内存布局
 
-下面的图展示了从 `TensorImpl` 到实际原始数据的完整引用链路：
+一个切片可能和原张量共用底层地址，却有不同的首元素地址。对 float32，每跳过一个元素就偏移 4 字节。
 
-```mermaid
-flowchart LR
-    subgraph python_layer["Python 层"]
-        PT["torch.Tensor"]
-    end
+{{< stateboard >}}
+title: "存储基址和首元素地址"
+rows: ["元素下标", "字节偏移", "可访问值"]
+steps:
+  - title: "原张量 t"
+    detail: "令 t=torch.arange(4, dtype=torch.float32)，首个值就是 0。"
+    cells: [["0", "1", "2", "3"], ["0", "4", "8", "12"], ["0", "1", "2", "3"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "取 t[1:]"
+    detail: "第一个元素是 1。视图的 data_ptr 比底层基址大 4。"
+    cells: [["0", "1", "2", "3"], ["0", "4", "8", "12"], ["·", "1", "2", "3"]]
+    focus: [[1, 1], [2, 1]]
+{{< /stateboard >}}
 
-    subgraph cpp_layer["C++ 层"]
-        TI["TensorImpl
-- sizes_and_strides_
-- storage_offset_
-- numel_
-- data_type_
-- key_set_"]
-    end
-
-    subgraph storage_layer["Storage 层"]
-        ST["Storage
-intrusive_ptr&lt;StorageImpl&gt;"]
-        SI["StorageImpl
-- data_ptr_ : DataPtr
-- size_bytes_ : SymInt
-- allocator_ : Allocator*
-- resizable_ : bool"]
-    end
-
-    subgraph memory_layer["物理内存"]
-        DP["DataPtr
-- UniqueVoidPtr ptr_
-- Device device_"]
-        RAW["原始内存块
-0x7f8a...
-连续字节数据"]
-    end
-
-    PT -->|"intrusive_ptr&lt;TensorImpl&gt;"| TI
-    TI -->|"storage_"| ST
-    ST -->|"storage_impl_"| SI
-    SI -->|"data_ptr_"| DP
-    DP -->|"ptr_.get()"| RAW
-
-    style python_layer fill:#FFF9C4,stroke:#F9A825,stroke-width:2px
-    style cpp_layer fill:#E3F2FD,stroke:#1565C0,stroke-width:2px
-    style storage_layer fill:#E8F5E9,stroke:#2E7D32,stroke-width:2px
-    style memory_layer fill:#FFEBEE,stroke:#C62828,stroke-width:2px
-```
-
-数据访问的调用链路：
-
-```
-Python: tensor.data_ptr()
-  -> C++: TensorImpl::data()
-    -> storage_.data()
-      -> storage_impl_->data()
-        -> data_ptr_.get()   // 返回 void* 原始指针
-```
-
-带偏移的元素访问：
-
-```
-Python: tensor[i, j]
-  -> C++: storage_.data<float>() + storage_offset_ + i * stride(0) + j * stride(1)
-```
+对普通稠密二维张量，元素偏移是 `storage_offset + i*stride(0) + j*stride(1)`。从 `untyped_storage().data_ptr()` 起要包含 storage_offset，从 `tensor.data_ptr()` 起则已经跳过了它。
 
 ---
 
@@ -462,7 +355,7 @@ c10::intrusive_ptr<TensorImpl> tensor_ptr = c10::make_intrusive<TensorImpl>(...)
 auto another_ref = tensor_ptr;
 
 // 指针离开作用域 -> 引用计数 -1
-// 当引用计数归零 -> 调用 ~TensorImpl() -> 释放 storage_ 等资源
+// 该实现对象释放其持有的 Storage 引用，其他视图可继续持有同一存储。
 ```
 
 这种设计的好处：

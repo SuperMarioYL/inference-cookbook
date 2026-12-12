@@ -1,11 +1,35 @@
 ---
 title: "分布式训练概览"
+description: "两个 CPU 进程演示 DDP 梯度平均，三个 rank 追踪 FSDP 的参数展开、重分片和归约。"
 weight: 9
 ---
 
-> PyTorch 分布式训练的完整架构与核心组件导航
+把同一个线性层放在两个进程里，各自喂不同的数据。进程在通信组中的编号叫 rank。这个例子中两个 rank 的输入分别是 1 和 2。每份模型的权重从 1 起步，局部损失取线性层输出，求导后两个进程都应看到梯度 1.5。
 
----
+将下面的代码保存为 `ddp_cpu.py`，在支持 Gloo 的 PyTorch 环境运行 `torchrun --master-addr=127.0.0.1 --master-port=29500 --nproc-per-node=2 ddp_cpu.py`。每一行应依次打印 rank 编号、平均梯度与更新后的权重。
+
+```python
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+
+dist.init_process_group("gloo")
+try:
+    assert dist.get_world_size() == 2
+    layer = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        layer.weight.fill_(1.0)
+    model = DistributedDataParallel(layer)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    x = torch.tensor([[float(dist.get_rank() + 1)]])
+    model(x).sum().backward()
+    torch.testing.assert_close(layer.weight.grad, torch.tensor([[1.5]]))
+    opt.step()
+    torch.testing.assert_close(layer.weight, torch.tensor([[0.85]]))
+    print(dist.get_rank(), layer.weight.grad.item(), round(layer.weight.item(), 2))
+finally:
+    dist.destroy_process_group()
+```
 
 ## 1. 为什么需要分布式训练
 
@@ -20,49 +44,11 @@ weight: 9
 
 ### 并行策略对比
 
-```mermaid
-flowchart TD
-    subgraph dp["数据并行 (Data Parallel)"]
-        D1["GPU 0<br/>模型副本"]
-        D2["GPU 1<br/>模型副本"]
-        D3["GPU 2<br/>模型副本"]
-    end
-
-    subgraph mp["模型并行 (Model Parallel)"]
-        M1["GPU 0<br/>Layer 1-5"]
-        M2["GPU 1<br/>Layer 6-10"]
-        M3["GPU 2<br/>Layer 11-15"]
-    end
-
-    subgraph tp["张量并行 (Tensor Parallel)"]
-        T1["GPU 0<br/>权重分片 0"]
-        T2["GPU 1<br/>权重分片 1"]
-        T3["GPU 2<br/>权重分片 2"]
-    end
-
-    subgraph pp["流水线并行 (Pipeline Parallel)"]
-        P1["GPU 0<br/>Stage 0"]
-        P2["GPU 1<br/>Stage 1"]
-        P3["GPU 2<br/>Stage 2"]
-    end
-
-    D1 -.梯度同步.-> D2
-    D2 -.梯度同步.-> D3
-
-    M1 -->|激活传递| M2
-    M2 -->|激活传递| M3
-
-    T1 -.部分计算.-> T2
-    T2 -.部分计算.-> T3
-
-    P1 -->|Micro-batch| P2
-    P2 -->|Micro-batch| P3
-
-    style dp fill:#e8f5e9,stroke:#4caf50
-    style mp fill:#e3f2fd,stroke:#2196f3
-    style tp fill:#fff3e0,stroke:#ff9800
-    style pp fill:#f3e5f5,stroke:#9c27b0
-```
+| 两层网络、两份样本 | rank 0 计算什么 | rank 1 计算什么 |
+| --- | --- | --- |
+| 数据并行 | 样本甲的两层 | 样本乙的两层 |
+| 张量并行示例 | 两份样本的一部分输出通道 | 另一些通道，与对方合成输出 |
+| 流水线并行 | 先后处理甲和乙的第一层 | 接收第一层结果，依次处理第二层 |
 
 ---
 
@@ -72,53 +58,10 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    subgraph api["用户 API 层"]
-        A1["torch.distributed"]
-        A2["torch.nn.parallel"]
-        A3["torch.distributed.tensor"]
-        A4["torch.distributed.rpc"]
-    end
-
-    subgraph c10d["C10D 核心层"]
-        B1["ProcessGroup"]
-        B2["Collective Ops"]
-        B3["P2P Ops"]
-    end
-
-    subgraph backend["后端层"]
-        C1["NCCL<br/>(GPU)"]
-        C2["Gloo<br/>(CPU)"]
-        C3["MPI"]
-        C4["UCC"]
-    end
-
-    subgraph storage["存储层"]
-        D1["TCPStore"]
-        D2["FileStore"]
-        D3["HashStore"]
-    end
-
-    A1 --> B1
-    A2 --> B1
-    A3 --> B1
-    A4 --> B1
-
-    B1 --> B2
-    B1 --> B3
-
-    B2 --> C1
-    B2 --> C2
-    B2 --> C3
-    B2 --> C4
-
-    B1 --> D1
-    B1 --> D2
-    B1 --> D3
-
-    style api fill:#e8f5e9,stroke:#4caf50,stroke-width:2px
-    style c10d fill:#e3f2fd,stroke:#2196f3,stroke-width:2px
-    style backend fill:#fff3e0,stroke:#ff9800,stroke-width:2px
-    style storage fill:#f3e5f5,stroke:#9c27b0,stroke-width:2px
+    M["各进程的 DDP 模型"] --> R["Reducer 等待梯度就绪"]
+    R --> P["进程组协调集合通信"]
+    P -->|"本例 CPU"| G["Gloo"]
+    P -->|"GPU 常见选择"| N["NCCL"]
 ```
 
 ---
@@ -244,32 +187,15 @@ dist.init_process_group(backend="nccl")
 
 ### init_process_group 流程
 
-```mermaid
-sequenceDiagram
-    participant User
-    participant Init as init_process_group()
-    participant Rendezvous
-    participant Store
-    participant Backend
-    participant PG as ProcessGroup
-
-    User->>Init: backend, init_method
-    Init->>Init: 解析环境变量
-    Note over Init: RANK, WORLD_SIZE<br/>MASTER_ADDR, MASTER_PORT
-
-    Init->>Rendezvous: 创建 rendezvous
-    Rendezvous->>Store: 创建 Store (TCP/File)
-    Note over Store: 分布式 key-value 存储
-
-    Store->>Rendezvous: Store 就绪
-    Rendezvous->>Init: 返回 (rank, world_size, store)
-
-    Init->>Backend: 初始化后端
-    Note over Backend: NCCL/Gloo/MPI
-
-    Backend->>PG: 创建 ProcessGroup
-    PG->>User: 返回
-```
+{{< trace >}}
+title: "两个进程加入同一个组"
+actors: ["rank 0", "会合服务", "rank 1"]
+steps:
+  - {from: 0, to: 1, label: "声明编号 0", detail: "启动器给出组大小 2、地址和各自编号。"}
+  - {from: 2, to: 1, label: "声明编号 1", detail: "另一进程使用相同的地址和组大小。两次登记的先后可变。"}
+  - {from: 1, to: 0, label: "共享建组信息", detail: "后端据此建立进程间通信。"}
+  - {from: 1, to: 2, label: "共享建组信息", detail: "两边按相同顺序调用集合通信。此图只表示逻辑依赖。"}
+{{< /trace >}}
 
 ---
 
@@ -279,25 +205,35 @@ sequenceDiagram
 
 {{< stateboard >}}
 title: "DDP 把本地梯度规约为平均值"
-rows: ["rank 0", "rank 1", "共同权重"]
+rows: ["进程", "输入", "梯度", "本地权重"]
 steps:
   - title: "两份模型同一起点"
-    detail: "考虑一个无 bias 的标量线性层，两边权重都为 1，局部损失取各自的输出。"
-    cells: [["输入 1", "·"], ["输入 2", "·"], ["1", "1"]]
-    focus: [[0, 0], [1, 0]]
-  - title: "本地反向"
-    detail: "rank 0 的局部梯度为 1，rank 1 为 2；默认 DDP 跨两个 rank 规约。"
-    cells: [["梯度", "1"], ["梯度", "2"], ["1", "1"]]
-    focus: [[0, 1], [1, 1]]
-  - title: "两边获得平均梯度"
-    detail: "每个 rank 都收到 1.5。用学习率 0.1 的普通 SGD 更新，两份权重都变为 0.85。"
-    cells: [["梯度", "1.5"], ["梯度", "1.5"], ["0.85", "0.85"]]
+    detail: "脚本中用 fill_ 将两个进程的权重都设为 1。"
+    cells: [["0", "1"], ["1", "2"], ["·", "·"], ["1", "1"]]
+    focus: [[1, 0], [1, 1]]
+  - title: "各自求导"
+    detail: "局部损失为 wx，求导得到本地贡献 x。此为规约前的中间状态。"
+    cells: [["0", "1"], ["1", "2"], ["1", "2"], ["1", "1"]]
     focus: [[2, 0], [2, 1]]
+  - title: "反向结束"
+    detail: "两个进程都拿到平均梯度 1.5，尚未调用 step。"
+    cells: [["0", "1"], ["1", "2"], ["1.5", "1.5"], ["1", "1"]]
+    focus: [[2, 0], [2, 1]]
+  - title: "各自更新"
+    detail: "SGD 使用学习率 0.1，两份本地权重都变成 0.85。"
+    cells: [["0", "1"], ["1", "2"], ["1.5", "1.5"], ["0.85", "0.85"]]
+    focus: [[3, 0], [3, 1]]
 {{< /stateboard >}}
 
-**使用示例**:
+下面换成已初始化的四进程 CPU 组。示例采用显式求和，和上面的 DDP 默认平均梯度不同。片段放在初始化之后、销毁进程组之前，由所有 rank 以相同顺序执行。
+
 ```python
+import torch
 import torch.distributed as dist
+
+rank = dist.get_rank()
+world_size = dist.get_world_size()
+assert world_size == 4
 
 # 1. all_reduce - 所有进程归约并广播
 tensor = torch.tensor([rank + 1])
@@ -355,76 +291,39 @@ dist.gather(tensor, gather_list, dst=0)
 
 ### DDP 原理
 
-```mermaid
-flowchart TD
-    subgraph gpu0["GPU 0"]
-        M0["模型副本"]
-        D0["数据 batch 0"]
-    end
-
-    subgraph gpu1["GPU 1"]
-        M1["模型副本"]
-        D1["数据 batch 1"]
-    end
-
-    subgraph gpu2["GPU 2"]
-        M2["模型副本"]
-        D2["数据 batch 2"]
-    end
-
-    M0 -->|forward| F0["Loss 0"]
-    M1 -->|forward| F1["Loss 1"]
-    M2 -->|forward| F2["Loss 2"]
-
-    F0 -->|backward| G0["Grad 0"]
-    F1 -->|backward| G1["Grad 1"]
-    F2 -->|backward| G2["Grad 2"]
-
-    G0 -.all_reduce.-> AG["Averaged Grad"]
-    G1 -.all_reduce.-> AG
-    G2 -.all_reduce.-> AG
-
-    AG -->|update| M0
-    AG -->|update| M1
-    AG -->|update| M2
-
-    style gpu0 fill:#e8f5e9,stroke:#4caf50
-    style gpu1 fill:#e3f2fd,stroke:#2196f3
-    style gpu2 fill:#fff3e0,stroke:#ff9800
-```
+开头实例的两个进程分别完成前向和反向，通信后各自执行一次 `opt.step()`。两边的权重都是 `1 − 0.1 × 1.5 = 0.85`。实际 DDP 分桶归约时，已经就绪的梯度可以先参与通信。
 
 ### FSDP 原理
 
-```mermaid
-sequenceDiagram
-    participant GPU0
-    participant GPU1
-    participant GPU2
+改用三个 rank 追踪一组权重的三个分片 A、B、C。这里显式采用 `reshard_after_forward=True`。每个 rank 都处理自己的样本，展开这组权重后才计算。
 
-    Note over GPU0,GPU2: 初始状态 - 参数分片
+{{< stateboard >}}
+title: "FSDP 三个进程各自持有什么"
+rows: ["阶段", "rank 0", "rank 1", "rank 2"]
+steps:
+  - title: "长期保存"
+    detail: "分片分别由对应 rank 持有。"
+    cells: [["分片"], ["A"], ["B"], ["C"]]
+    focus: [[1, 0], [2, 0], [3, 0]]
+  - title: "前向前 all-gather"
+    detail: "三方都获得完整的这一组参数，独立计算。"
+    cells: [["前向"], ["ABC"], ["ABC"], ["ABC"]]
+    focus: [[1, 0], [2, 0], [3, 0]]
+  - title: "释放临时权重"
+    detail: "前向后重新分片。"
+    cells: [["重分片"], ["A"], ["B"], ["C"]]
+    focus: [[1, 0], [2, 0], [3, 0]]
+  - title: "反向前再收集"
+    detail: "各自根据样本计算对三片权重的梯度贡献。"
+    cells: [["反向"], ["ABC"], ["ABC"], ["ABC"]]
+    focus: [[1, 0], [2, 0], [3, 0]]
+  - title: "reduce-scatter"
+    detail: "相同参数片的贡献跨 rank 归约，结果交给持有该片的 rank。"
+    cells: [["梯度"], ["gA"], ["gB"], ["gC"]]
+    focus: [[1, 0], [2, 0], [3, 0]]
+{{< /stateboard >}}
 
-    GPU0->>GPU0: 持有参数分片 0
-    GPU1->>GPU1: 持有参数分片 1
-    GPU2->>GPU2: 持有参数分片 2
-
-    Note over GPU0,GPU2: Forward - all_gather 参数
-
-    GPU0->>GPU1: all_gather
-    GPU0->>GPU2: all_gather
-    GPU0->>GPU0: 完整参数 → forward
-
-    Note over GPU0,GPU2: Backward - reduce_scatter 梯度
-
-    GPU0->>GPU0: backward
-    GPU0->>GPU1: reduce_scatter grad
-    GPU0->>GPU2: reduce_scatter grad
-
-    Note over GPU0,GPU2: 释放完整参数,保留分片
-
-    GPU0->>GPU0: 释放参数,保留分片 0 + grad 0
-    GPU1->>GPU1: 保留分片 1 + grad 1
-    GPU2->>GPU2: 保留分片 2 + grad 2
-```
+这里表达各 rank 的数据状态。具体网络拓扑和传输次序由后端选择。参见 [PyTorch 2.15 fully_shard](https://docs.pytorch.org/docs/2.15/distributed.fsdp.fully_shard.html) 和[三方梯度分片图](/pytorch/05-advanced-topics/10-ddp-fsdp/)。
 
 ---
 
@@ -453,7 +352,8 @@ class Partial(Placement):
         self.reduce_op = reduce_op
 ```
 
-**示例**:
+以下片段在四个已绑定本地 GPU 的进程中执行。每个 rank 提供的是局部 8×4 张量，沿第 0 维拼合后全局形状为 32×4。
+
 ```python
 from torch.distributed.tensor import DTensor, DeviceMesh, Shard, Replicate
 
@@ -462,7 +362,7 @@ device_mesh = DeviceMesh("cuda", list(range(4)))
 
 # 2. 创建分片张量
 # 在维度 0 上分片,其他维度复制
-tensor = torch.randn(8, 4)
+tensor = torch.randn(8, 4, device="cuda")
 dtensor = DTensor.from_local(
     tensor,
     device_mesh,
@@ -481,25 +381,7 @@ dtensor_replicated = dtensor.redistribute(
 
 ## 10. 两个 CPU 进程观察梯度规约
 
-将下面的代码保存为 `ddp_cpu.py`，在支持 Gloo 的 PyTorch 环境运行 `torchrun --master-addr=127.0.0.1 --master-port=29500 --nproc-per-node=2 ddp_cpu.py`。两个 rank 各有一个权重相同、无 bias 的线性层；本地输入分别为 1 和 2。输出对权重的局部梯度刚好等于输入，因此两边第一次反向后应都看到 1.5。
-
-```python
-import torch
-import torch.distributed as dist
-from torch.nn.parallel import DistributedDataParallel
-
-dist.init_process_group("gloo")
-try:
-    assert dist.get_world_size() == 2
-    layer = torch.nn.Linear(1, 1, bias=False)
-    model = DistributedDataParallel(layer)
-    x = torch.tensor([[float(dist.get_rank() + 1)]])
-    model(x).sum().backward()
-    torch.testing.assert_close(layer.weight.grad, torch.tensor([[1.5]]))
-    print(dist.get_rank(), layer.weight.grad.item())
-finally:
-    dist.destroy_process_group()
-```
+运行开头的 `ddp_cpu.py` 后，按进程编号查看输出。两行应分别为 `0 1.5 0.85` 与 `1 1.5 0.85`，打印顺序可以不同。
 
 多机多 GPU 训练使用启动器提供的 `LOCAL_RANK` 绑定进程设备；全局 `RANK` 用于标识进程和协调通信，不能直接当作每台主机内的 GPU 编号。[两卡 FSDP 示例](/pytorch/05-advanced-topics/10-ddp-fsdp/)
 

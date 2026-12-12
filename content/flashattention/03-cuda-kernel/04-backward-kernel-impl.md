@@ -1,7 +1,11 @@
 ---
 title: "反向内核实现解析"
+description: "核对 Hopper 反向的五次矩阵乘、两个生产 warp 的分工及 dQ 写回前后的同步。"
 weight: 4
 ---
+
+每个反向工作项固定一对 K、V，陆续读取不同的查询行。dK 与 dV 留在本地累计，dQ 要把同一组查询来自不同列块的贡献合并。这里追踪使用独立 warp 协助回写 dQ 的变体。
+核对 [Hopper 反向主循环](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta39/hopper/mainloop_bwd_sm90_tma_gmma_ws.hpp) 时，先确认是否采用 TMA 传出 dQ。
 
 ## 目录
 
@@ -46,35 +50,16 @@ if (warp_group_idx == 0) {  // Producer
 
 ### 1.2 为什么需要两个 Warp
 
-```mermaid
-graph LR
-    subgraph warp0["Warp 0 - 加载"]
-        L1["TMA Load Q_m → smem_q"]
-        L2["TMA Load dO_m → smem_do"]
-        L3["TMA Load LSE_m → smem_lse"]
-        L4["Signal pipeline_q / pipeline_do"]
-        L1 --> L2 --> L3 --> L4
-    end
-
-    subgraph warp1["Warp 1 - 存储"]
-        S1["Wait dQFull"]
-        S2["TMA Store smem_dq → dQaccum (HBM)"]
-        S3["Signal dQEmpty"]
-        S1 --> S2 --> S3
-    end
-
-    subgraph consumer["Consumer WG1+"]
-        C1["Wait pipeline_q"]
-        C2["计算 S, dP, dS, dV, dK, dQ"]
-        C3["Write dQ → smem_dq"]
-        C4["Signal dQFull"]
-        C1 --> C2 --> C3 --> C4
-    end
-
-    L4 -.->|"pipeline_q"| C1
-    C4 -.->|"dQFull"| S1
-    S3 -.->|"dQEmpty"| C3
-```
+{{< trace >}}
+title: "两个生产 warp 如何与计算组协作"
+actors: ["加载 warp", "计算组", "回写 warp"]
+steps:
+  - {from: 0, to: 1, label: "交付 Q、dO 与统计", detail: "先确认本轮输入就绪。"}
+  - {from: 2, to: 1, label: "dQEmpty", detail: "目标共享槽可以写入。"}
+  - {from: 1, to: 1, label: "计算梯度", detail: "暂存 dK、dV，并把 dQ 贡献放进共享槽。"}
+  - {from: 1, to: 2, label: "dQFull", detail: "回写方可以取走这份 dQ。"}
+  - {from: 2, to: 1, label: "归还槽位", detail: "搬出完成后再允许下一轮覆盖。"}
+{{< /trace >}}
 
 如果只用一个 Warp 处理加载和存储，两者会互相阻塞：
 - Warp 0 在等待 TMA Load 完成时，无法执行 TMA Store
@@ -128,17 +113,13 @@ alignas(16) cutlass::arch::ClusterTransactionBarrier barrier_KV;
 
 `barrier_KV` 是一个简单的 Transaction Barrier（非多阶段 Pipeline），因为 K/V 只加载一次：
 
-```
-Producer Warp 0:
-  arrive_and_expect_tx(BytesK + BytesV)  // 设置期望字节数
-  TMA Load K → smem_k
-  TMA Load V → smem_v
-  // TMA 完成后 barrier 自动满足
+| 时机 | 本轮 K、V 传输还需完成的字节 |
+| --- | --- |
+| 登记期望量 | BytesK + BytesV |
+| 若 K 先完成 | BytesV |
+| 两份都完成 | 0，满足其余屏障条件后可读 |
 
-Consumer:
-  barrier_KV.wait(...)                    // 等待 K/V 加载完成
-  // 之后在整个 Q-inner 循环中重复使用 smem_k, smem_v
-```
+两次完成的先后可以变化，关键是相应阶段的期望字节总量。
 
 对比前向的 K/V Pipeline（每个 N-block 都需要新加载），反向的 K/V 加载简单得多。
 
@@ -224,27 +205,17 @@ if constexpr (Is_local && SeparateMaskingIterations) {
 
 下图按数据依赖展开五项矩阵乘。实现可以让相互独立的计算部分重叠，代码中的发射次序见下一节。
 
-{{< trace >}}
-title: "五次矩阵乘分别产生哪种梯度"
-actors: ["Q、K", "概率块", "dO、V", "梯度"]
-steps:
-  - from: 0
-    to: 1
-    label: "重算 QK"
-    detail: "第一项矩阵乘重建分数，用保存的行 LSE 重建当前概率块。"
-  - from: 1
-    to: 3
-    label: "贡献 dV"
-    detail: "第二项矩阵乘用 PᵀdO，累加到当前 KV 块的 dV。"
-  - from: 2
-    to: 1
-    label: "得到 dP"
-    detail: "第三项矩阵乘计算 dO Vᵀ，然后扣去 softmax 的逐行修正，生成 dS。"
-  - from: 1
-    to: 3
-    label: "贡献 dQ 和 dK"
-    detail: "最后两项矩阵乘分别为 dS K 与 dSᵀ Q，并计入前向打分使用的缩放。"
-{{< /trace >}}
+按下方简化实现的发射顺序列出五次 GEMM。第 1 和 2 项可以交错，恢复 P、逐行校正与乘缩放因子是额外操作。
+
+| 编号 | 矩阵乘 | 用途 |
+| --- | --- | --- |
+| 1 | Q Kᵀ | 重建分数，与 LSE 一起恢复 P |
+| 2 | dO Vᵀ | 得到 dP，与 D 和 P 计算 dS |
+| 3 | Pᵀ dO | 累计 dV |
+| 4 | dS K | 贡献 dQ |
+| 5 | dSᵀ Q | 累计 dK |
+
+D 是 dO 与 O 的逐行内积。dQ 和 dK 均需要计入前向使用的缩放一次。见[梯度推导](/flashattention/02-core-algorithm/04-backward-pass/)。
 
 ### 4.2 GEMM 1 & 2: S 和 dP 的异步重叠
 
@@ -280,7 +251,7 @@ if constexpr (Has_softcap) {
 // 应用 mask
 mask_fn(tSrS, m_block);
 
-// 恢复 P = exp2(S * scale * log2e - LSE)
+// 以 2 为底计算，两项均已乘 log2(e)，包括预处理后的 LSE。
 for (int mi = 0; mi < size<0>(scores); ++mi) {
     float lse_scaled = tLSErLSE(mi);
     for (int ni = 0; ni < size<1>(scores); ++ni) {
@@ -518,7 +489,7 @@ if constexpr (Deterministic) {
 // 同样处理 dK
 ```
 
-**Deterministic 模式**确保无论 GPU 的线程调度顺序如何，累加结果都是 bitwise 一致的。
+确定性路径控制并行归并的次序。跨设备型号、软件版本或数值精度比较时，仍需单独验证误差。
 
 ---
 
@@ -546,15 +517,10 @@ Consumer 需要同时在寄存器中保持以下数据：
 
 当启用时，P 和 dS 从寄存器直接作为 GMMA 的 A 操作数，跳过共享内存写入：
 
-```
-标准模式:
-  P(reg) → convert FP16 → write smem → sync → GMMA(smem × smem) → dV
-  dS(reg) → convert FP16 → write smem → sync → GMMA(smem × smem) → dK
-
-RS 模式:
-  P(reg) → convert FP16 → GMMA(reg × smem) → dV    // 跳过 smem 写
-  dS(reg) → convert FP16 → GMMA(reg × smem) → dK   // 跳过 smem 写
-```
+| 路径 | P 的位置 | 生成 dV 前的动作 |
+| --- | --- | --- |
+| 常规中转 | 先寄存器，再共享内存 | 转换、写入、同步后由矩阵乘读取 |
+| 寄存器直传 | 寄存器 | 布局符合要求时直接作为指令输入 |
 
 **优势**：减少 smem 带宽和 Named Barrier 同步。**代价**：寄存器保持 P/dS 更久。
 

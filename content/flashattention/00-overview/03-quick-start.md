@@ -1,5 +1,6 @@
 ---
 title: "Flash Attention 快速上手指南"
+description: "按软件包和设备核对稠密前向，比较等长与不等长因果掩码，并试用打包和变长输入。"
 weight: 3
 ---
 
@@ -50,6 +51,15 @@ print(actual.shape)
 ```
 
 这里的容差用于这组小规模 FP16 输入。将 Q/K 长度改为不相等时，要分别确认两种实现的 mask 对齐；直接用 PyTorch SDPA 的 `is_causal=True` 当参考可能会比较两个不同的问题。[FA2 不等长 mask 语义](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/README.md#21-change-behavior-of-causal-flag)
+
+例如 Q 长 2、K 长 5。右下对齐时，对齐中心为 `i+5−2`。请在改变长度之前先手算可见范围。
+
+| Q 行 | 可见的 K | 计数 |
+| --- | --- | --- |
+| 0 | 0、1、2、3 | 4 |
+| 1 | 0、1、2、3、4 | 5 |
+
+可直接使用 [FAQ 的 causal_reference](/flashattention/08-appendix/03-faq/) 构造相同的布尔掩码。
 
 ## FA2 的两种常见输入
 

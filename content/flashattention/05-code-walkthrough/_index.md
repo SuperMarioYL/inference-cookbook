@@ -6,4 +6,9 @@ description: >
   前向/反向调用链追踪与调试指南
 ---
 
-从 FA2 用户函数经过 Autograd 与 C++ 绑定，追到 CUDA 分发，再对照 FA3 与 FA4 各自的入口。数值不一致时，先核对布局、mask 对齐、dtype 与 dropout，再缩小到单个 kernel。
+| 遇到的现象 | 保留的信息 | 阅读入口 |
+| --- | --- | --- |
+| 前向没进入预期内核 | 导入路径、形状、设备 | [前向分发](/flashattention/05-code-walkthrough/01-forward-call-trace/) |
+| 输出一致，输入梯度不一致 | dO、头数和掩码 | [反向缓冲](/flashattention/05-code-walkthrough/02-backward-call-trace/) |
+| 不等长或低精度下出错 | 最小 QKV 与参考输出 | [调试判据](/flashattention/05-code-walkthrough/03-debug-guide/) |
+| 仅耗时不符 | 冷启动与热态的计时边界 | [性能测试](/flashattention/07-usage-tutorial/04-benchmarking/) |

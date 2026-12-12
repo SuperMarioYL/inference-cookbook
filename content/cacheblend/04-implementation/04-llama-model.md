@@ -1,146 +1,52 @@
 ---
 title: "LLaMA 模型实现"
+description: "在后端、解码层和模型循环中追踪同一组 1、4 下标，用可运行的小例子检查隐藏状态、残差和位置。"
 weight: 4
 ---
 
-`LlamaModel.forward` 在层循环里切换检查状态。到达检查层后，后续层需要的隐藏状态、残差和位置索引都要与同一批入选 token 对齐。
+检查层把五行输入缩成两行之后，下一层怎样知道两行各属于哪个 token？在作者实现中，查询、残差和位置的筛选发生在三个函数里。三者必须使用同一份 `imp_indices`。
 
-## 类结构
+## 先核对三处索引
 
-```python
-# 文件: vllm_blend/vllm/model_executor/models/llama.py
+假设手册 A、B、C、D 后面是问题 Q。检查层选择 B，Q 是受保护的后缀，原位置为 1、4。以下示意用字母表示真实张量的行标签。
 
-class LlamaModel(nn.Module):
-    """LLaMA 模型的主体实现"""
-
-    def __init__(self, config, linear_method=None, lora_config=None):
-        super().__init__()
-        self.config = config
-
-        # Token 嵌入层
-        self.embed_tokens = VocabParallelEmbedding(...)
-
-        # Transformer 层
-        self.layers = nn.ModuleList([
-            LlamaDecoderLayer(config, linear_method)
-            for _ in range(config.num_hidden_layers)
-        ])
-
-        # 最终层归一化
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-
-        # CacheBlend 核心数据结构
-        self.cache_fuse_metadata = {...}  # 配置字典
-        self.old_kvs = [[None, None]] * len(self.layers)  # 预计算 KV
-```
-
-## forward 方法详解
-
-```python
-def forward(
-    self,
-    input_ids: Optional[torch.Tensor],
-    positions: torch.Tensor,
-    kv_caches: List[torch.Tensor],
-    attn_metadata: AttentionMetadata,
-    inputs_embeds: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """
-    前向传播方法
-
-    Args:
-        input_ids: 输入 token ID [seq_len]
-        positions: 位置编码 [seq_len]
-        kv_caches: 每层的 KV Cache
-        attn_metadata: 注意力元数据
-        inputs_embeds: 可选的预计算嵌入
-
-    Returns:
-        hidden_states: 最终隐藏状态
-    """
-    # Step 1: 获取输入嵌入
-    if inputs_embeds is not None:
-        hidden_states = inputs_embeds
-    else:
-        hidden_states = self.get_input_embeddings(input_ids)
-
-    # Step 2: 确定初始状态
-    if attn_metadata.prefill_metadata:
-        temp_status = 0  # Prefill 模式
-        if self.cache_fuse_metadata["check"]:
-            # 初始化 CacheBlend 元数据
-            self.cache_fuse_metadata["org_seq_len"] = input_ids.shape[0]
-            self.cache_fuse_metadata["fake_q"] = None
-            self.cache_fuse_metadata["attn_bias"] = None
-            self.cache_fuse_metadata["imp_indices"] = None
-            self.cache_fuse_metadata["original_slot_mapping"] = None
-            self.cache_fuse_metadata["our_slot_mapping"] = None
-            self.cache_fuse_metadata['org_pos'] = positions[:]
-    else:
-        temp_status = -1  # Decode 模式
-
-    residual = None
-
-    # Step 3: 遍历所有层
-    for i in range(len(self.layers)):
-        # 状态转换
-        if self.cache_fuse_metadata["check"]:
-            if i in self.cache_fuse_metadata["check_layers"]:
-                temp_status = 1  # Check 层
-            elif i > self.cache_fuse_metadata["check_layers"][0]:
-                temp_status = 2  # After Check
-
-        # 获取当前层的旧 KV
-        old_kv = self.old_kvs[i]
-
-        # 执行层计算
-        layer = self.layers[i]
-        hidden_states, residual = layer(
-            positions,
-            hidden_states,
-            kv_caches[i],
-            attn_metadata,
-            residual,
-            status=temp_status,
-            cache_fuse_metadata=self.cache_fuse_metadata,
-            old_kv=old_kv
-        )
-
-        # Check 层后过滤 positions
-        if temp_status == 1:
-            positions = positions[self.cache_fuse_metadata["imp_indices"]]
-
-    # Step 4: 最终层归一化
-    hidden_states, _ = self.norm(hidden_states, residual)
-    return hidden_states
-```
-
-## 层间数据传递图
-
-{{< trace >}}
-title: "检查层之后三组张量一起缩短"
-actors: ["LlamaModel", "检查层", "位置索引", "后续层"]
+{{< stateboard >}}
+title: "检查层筛选后，三组数据要同时对齐"
+rows: ["变量", "查询输出", "残差", "位置"]
 steps:
-  - from: 0
-    to: 1
-    label: "传入完整序列"
-    detail: "模型传入本层的 hidden、residual 与 positions。"
-  - from: 1
-    to: 2
-    label: "选出相同行号"
-    detail: "注意力后端把入选位置记录到 imp_indices。"
-  - from: 2
-    to: 0
-    label: "回到模型循环"
-    detail: "模型据此筛选后续层使用的位置；三组数据的行号必须对应同一 token。"
-  - from: 0
-    to: 3
-    label: "进入下一层"
-    detail: "后续层收到较短的工作集，同时保留访问完整旧 KV 的映射。"
-{{< /trace >}}
+  - title: "检查前"
+    detail: "五列都以原文位置为准。这里的查询输出行展示筛选前的候选行标签。"
+    cells: [["0", "1", "2", "3", "4"], ["A", "B", "C", "D", "Q"], ["rA", "rB", "rC", "rD", "rQ"], ["0", "1", "2", "3", "4"]]
+    focus: [[0, 1], [0, 4]]
+  - title: "检查层选择查询"
+    detail: "后端只保留 B、Q 两行查询。解码层的残差与模型循环的位置还要分别跟上。"
+    cells: [["0", "1", "2", "3", "4"], ["·", "B", "·", "·", "Q"], ["rA", "rB", "rC", "rD", "rQ"], ["0", "1", "2", "3", "4"]]
+    focus: [[1, 1], [1, 4]]
+  - title: "下一层接收紧凑张量"
+    detail: "有效行只有两行。第 0 行是原 B，第 1 行是原 Q。完整的 K、V 仍然需要单独保留。"
+    cells: [["行 0", "行 1", "·", "·", "·"], ["B", "Q", "·", "·", "·"], ["rB", "rQ", "·", "·", "·"], ["1", "4", "·", "·", "·"]]
+    focus: [[3, 0], [3, 1]]
+{{< /stateboard >}}
 
----
+| 发生位置 | 本层改变了什么 | 错位会影响哪里 |
+|---|---|---|
+| [XFormersImpl.forward](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/attention/backends/xformers.py#L211-L222) | 以选中位置索引 query | 此层真正产生输出的行 |
+| [LlamaDecoderLayer.forward](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/model_executor/models/llama.py#L248-L270) | 状态 1 下对 residual 取同行 | 残差相加时是否仍是同一个词 |
+| [LlamaModel.forward](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/model_executor/models/llama.py#L350-L376) | 离开检查层后筛选 positions | 下一层给新 Q、K 使用的位置 |
 
-**上一步**: [状态机实现](./03-state-machine.md)
+## 只看形状抓不到顺序错误
 
-**下一步**: [LlamaAttention 实现](./05-llama-attention.md)
+```python
+tokens = ["A", "B", "C", "D", "Q"]
+indices = [1, 4]
+residual = ["r" + word for word in tokens]
+hidden_rows = [tokens[i] for i in indices]
+residual_rows = [residual[i] for i in indices]
+assert list(zip(hidden_rows, residual_rows, indices)) == [
+    ("B", "rB", 1), ("Q", "rQ", 4)
+]
+```
+
+只把 `residual_rows` 的次序反转，行数不会改变，最后的断言却会失败。调试时可以用同样的思路记录每层的原下标。检查后的层还需要把新 K、V 放回旧位置，见[写回过程](../05-algorithms/03-kv-fusion.md)。
+
+[上一节的层状态](./03-state-machine.md) · [下一节的旋转与收集](./05-llama-attention.md)

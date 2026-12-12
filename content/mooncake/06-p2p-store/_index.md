@@ -6,4 +6,9 @@ description: >
   点对点对象存储与 Checkpoint 支持
 ---
 
-P2P Store 的 Go 接口可用于模型权重等大对象的点到点分发。训练端发布内容，推理端通过元数据查找来源并取回数据。它的入口和部署条件与按 key 存储 KV 的 Mooncake Store 分属不同组件。[P2P Store 示例与构建选项](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/design/p2p-store.md)
+| 要分发的内容 | 调用方式 | 入口 |
+|---|---|---|
+| 模型检查点的多段已注册内存 | Go P2P Store，按名字查布局和来源 | [发布与拉取](/mooncake/06-p2p-store/01-overview-and-api/) |
+| 可按 key 查找的缓存对象 | Mooncake Store，经 Master 查副本 | [单机读写](/mooncake/00-beginner-guide/03-quick-start-tutorial/) |
+
+前一种路径读到一半时来源可能变化。可沿[分片、版本与重试](/mooncake/06-p2p-store/02-implementation-analysis/)查看接收者怎样决定是否保留结果。

@@ -1,307 +1,89 @@
 ---
 title: "KV Cache 原理"
 weight: 1
+description: "从首次采样与再次输入的不同时间点出发，计算 GQA 每个位置的 KV 载荷。"
 ---
 
-## 每个 worker 持有哪些 KV
+生成时，当前查询要和先前位置的键（K）计算注意力权重，再用这些权重汇总值（V）。以普通的因果自注意力为例，同一前缀后面增加文字，前缀自身不需要回头看新位置。引擎因此可以保存每一层已经产生的 K、V，下一步只为新位置生成新的投影。
 
-计算单个请求的理论 KV 大小时，明确是每层还是所有层、全模型还是每 rank。Dynamo 路由器关心可复用前缀在哪个实例，而每个实例内的注意力 KV 布局仍由具体引擎和模型决定。 [KV 路由设计](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/docs/fern/pages/developer-guide/knowledge-base/concepts/system-architecture/kv-aware-routing.md)
+## 首个输出的 KV 什么时候写入
 
-## 1. Self-Attention 机制回顾
+假设两个输入位置是 A、B，首次采样得到 C。下面把一层中每个位置的 K、V 合画成一格。模型内部会逐层执行这一步。
 
-### 1.1 Q/K/V 计算
+{{< stateboard >}}
+title: "看见 C 时，它还没作为输入"
+rows: ["位置", "本轮输入", "KV", "查询可见", "采样结果"]
+steps:
+  - title: "处理两个输入位置"
+    detail: "预填充并行处理 A、B。因果掩码使 A 只能看 A，B 可以看 A、B。这里展示末位查询。"
+    cells: [["0", "1", "2"], ["A", "B", "·"], ["A", "B", "·"], ["可见", "可见", "·"], ["·", "·", "·"]]
+    focus: [[2, 0], [2, 1], [3, 1]]
+  - title: "从末位采样"
+    detail: "B 的输出参与预测 C。客户端可以收到 C，但此时缓存仍只有 A、B。"
+    cells: [["0", "1", "2"], ["A", "B", "·"], ["A", "B", "·"], ["可见", "可见", "·"], ["·", "C", "·"]]
+    focus: [[4, 1]]
+  - title: "用 C 预测 D"
+    detail: "下一轮输入 C，查询读取 A、B 以及本轮的 C。新增长度是一，历史的两份 KV 无需再投影。"
+    cells: [["0", "1", "2"], ["·", "·", "C"], ["A", "B", "C"], ["可见", "可见", "可见"], ["·", "·", "D"]]
+    focus: [[1, 2], [2, 2], [4, 2]]
+{{< /stateboard >}}
 
-在 Transformer 架构中，Self-Attention 是核心组件。对于输入序列 $X \in \mathbb{R}^{n \times d}$（$n$ 为序列长度，$d$ 为隐藏维度），Self-Attention 首先将其投影为 Query、Key、Value 三个矩阵：
+读图时，“采样结果”一行按**产生该预测的输入位置**对齐。若起始长度为 n，接下来做 m 次单位置解码，读取的历史位置总数是 `n + (n+1) + … + (n+m−1)`。缓存节省了旧位置的重新投影与前向，当前查询仍要访问历史。
 
-$$
-Q = X \cdot W_Q, \quad K = X \cdot W_K, \quad V = X \cdot W_V
-$$
+## 先数 KV 头
 
-其中 $W_Q, W_K, W_V \in \mathbb{R}^{d \times d_k}$ 是可学习的投影矩阵。
-
-```
-输入 X [batch, seq_len, hidden_dim]
-       │
-       ├─── W_Q ───> Q [batch, seq_len, head_dim]
-       │
-       ├─── W_K ───> K [batch, seq_len, head_dim]  ← 这是需要缓存的
-       │
-       └─── W_V ───> V [batch, seq_len, head_dim]  ← 这是需要缓存的
-```
-
-### 1.2 Attention Score 计算
-
-Attention 的核心公式为：
-
-$$
-\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right) \cdot V
-$$
-
-计算流程：
-
-```mermaid
-graph LR
-    Q["Query"] --> MM1["矩阵乘法"]
-    K["Key"] --> MM1
-    MM1 --> Scale["缩放 /√d_k"]
-    Scale --> Mask["可选 - 掩码"]
-    Mask --> Softmax["Softmax"]
-    Softmax --> MM2["矩阵乘法"]
-    V["Value"] --> MM2
-    MM2 --> Output["注意力输出"]
-```
-
-### 1.3 Multi-Head Attention
-
-实际模型使用多头注意力，将注意力空间划分为多个子空间并行计算：
-
-```
-Multi-Head Attention:
-┌─────────────────────────────────────────────────────────┐
-│  Head 1: Q₁K₁ᵀV₁                                        │
-│  Head 2: Q₂K₂ᵀV₂                                        │
-│  ...                                                    │
-│  Head h: QₕKₕᵀVₕ                                        │
-│                                                         │
-│  最终输出 = Concat(Head₁, Head₂, ..., Headₕ) · W_O     │
-└─────────────────────────────────────────────────────────┘
-```
-
----
-
-## 2. 为什么需要 KV Cache
-
-### 2.1 自回归生成的计算冗余
-
-在自回归生成过程中，模型逐 Token 生成输出。每生成一个新 Token，都需要计算它与所有历史 Token 的注意力关系：
-
-```
-自回归生成过程：
-Step 1: "Hello"        → 计算 K,V for "Hello"
-Step 2: "Hello world"  → 重新计算 K,V for "Hello world" ❌ 浪费！
-                       → 只计算 K,V for "world"，复用 "Hello" 的 K,V ✓ 高效！
-```
-
-### 2.2 复杂度分析
-
-**没有 KV Cache 的情况**：
-- 每生成一个 Token，需要重新计算所有历史 Token 的 K 和 V
-- 时间复杂度：$O(n^2)$（$n$ 为当前序列长度）
-- 生成 $m$ 个 Token 的总复杂度：$O(m \cdot n^2)$
-
-**有 KV Cache 的情况**：
-- 缓存历史 Token 的 K 和 V，只计算新 Token 的 K 和 V
-- 每步时间复杂度：$O(n)$
-- 生成 $m$ 个 Token 的总复杂度：$O(m \cdot n)$
-
-```mermaid
-sequenceDiagram
-    participant User
-    participant Model
-    participant KVCache
-
-    User->>Model: Prompt "Hello world"
-    Model->>Model: 计算 K,V for "Hello world"
-    Model->>KVCache: 存储 K,V
-    Model->>User: 生成 "How"
-
-    User->>Model: 继续生成
-    KVCache->>Model: 提供历史 K,V
-    Model->>Model: 只计算 K,V for "How"
-    Model->>KVCache: 追加新 K,V
-    Model->>User: 生成 "are"
-```
-
----
-
-## 3. KV Cache 内存占用
-
-### 3.1 计算公式
-
-KV Cache 的内存占用公式为：
+将某一层的逻辑张量写成 `[B, H_kv, S, D]`。B 是等长请求数，S 是每条请求已保存的位置数，D 是每个头的维度。查询张量可以有更多的头。在分组查询注意力（GQA）里，64 个查询头可以分为 8 组，共享 **8 组** K 和 V。
 
 $$
-\text{KV Cache 大小} = 2 \times L \times H \times D \times S \times B \times \text{dtype\_size}
+\mathrm{bytes} = 2 \times L \times H_{kv} \times S \times D \times B \times b
 $$
 
-其中：
-- $2$：K 和 V 两个矩阵
-- $L$：层数（num_layers）
-- $H$：注意力头数（num_heads）
-- $D$：每头维度（head_dim）
-- $S$：序列长度（seq_len）
-- $B$：批大小（batch_size）
-- dtype_size：数据类型字节数（FP16=2，FP8=1）
+L 是层数，b 是每个元素占用的字节。开头的 2 对应 K、V 两份数据。假设采用 FP16，共 80 层、8 个 KV 头，每头 128 维，每个位置保存 `2 × 80 × 8 × 128 × 2 = 327680` 字节，即 320 KiB。
 
-### 3.2 实际案例计算
+| 一条请求的位置数 | 有效字节数 | GiB |
+|---:|---:|---:|
+| 1024 | 335544320 | 0.3125 |
+| 2048 | 671088640 | 0.625 |
+| 4096 | 1342177280 | 1.25 |
+| 8192 | 2684354560 | 2.5 |
+| 16384 | 5368709120 | 5 |
 
-**Llama 70B 模型参数**：
+{{< timeline >}}
+title: "相同布局下，位置翻倍，载荷也翻倍"
+unit: "GiB"
+ticks: [0, 1.25, 2.5, 3.75, 5]
+tracks:
+  - name: "4096"
+    bars: [[0, 1.25, "1.25"]]
+  - name: "8192"
+    bars: [[0, 2.5, "2.5"]]
+  - name: "16384"
+    bars: [[0, 5, "5"]]
+steps:
+  - title: "一份 4096"
+    detail: "横轴是有效容量。每份 4096 个位置需要 1.25 GiB。"
+    at: 1.25
+  - title: "两份"
+    detail: "8192 个位置恰好是两份，2.5 GiB。"
+    at: 2.5
+  - title: "四份"
+    detail: "16384 个位置占 5 GiB。没有分段增长阈值。"
+    at: 5
+{{< /timeline >}}
 
-| 参数 | 值 |
-|------|-----|
-| 层数 L | 80 |
-| 注意力头数 H | 64 (GQA: KV头=8) |
-| 每头维度 D | 128 |
-| 数据类型 | FP16 (2 bytes) |
+可在 CPU 上改变下面的头数，检查误用 64 个查询头会带来多大的差异。
 
-对于单个请求、序列长度 4096：
+```python
+def kv_bytes(positions, kv_heads=8):
+    return 2 * 80 * kv_heads * positions * 128 * 2
 
-$$
-\text{KV 大小} = 2 \times 80 \times 8 \times 128 \times 4096 \times 2 = 1.34 \text{ GB}
-$$
-
-### 3.3 内存增长曲线
-
-```
-KV Cache 内存 (Llama 70B, FP16)
-     │
- 8GB ┤                                    ╱
-     │                                  ╱
- 6GB ┤                                ╱
-     │                              ╱
- 4GB ┤                            ╱
-     │                          ╱
- 2GB ┤                        ╱
-     │                      ╱
- 1GB ┤────────────────────╱
-     │
-     └──────┬──────┬──────┬──────┬──────┬───
-          1K    2K    4K    8K   16K   序列长度
-```
-
----
-
-## 4. KV Cache 数据结构
-
-### 4.1 逻辑视图
-
-```mermaid
-graph TB
-    subgraph kvcache["KV Cache 逻辑结构"]
-        subgraph layer1["Layer 0"]
-            K0["K: [batch, num_kv_heads, seq_len, head_dim]"]
-            V0["V: [batch, num_kv_heads, seq_len, head_dim]"]
-        end
-        subgraph layer2["Layer 1"]
-            K1["K: [batch, num_kv_heads, seq_len, head_dim]"]
-            V1["V: [batch, num_kv_heads, seq_len, head_dim]"]
-        end
-        subgraph layerN["Layer N-1"]
-            KN["K: [batch, num_kv_heads, seq_len, head_dim]"]
-            VN["V: [batch, num_kv_heads, seq_len, head_dim]"]
-        end
-    end
+assert kv_bytes(4096) == 1_342_177_280
+assert kv_bytes(16384) == 5 * 1024**3
+assert kv_bytes(4096, 64) == 8 * kv_bytes(4096)
 ```
 
-### 4.2 物理布局
+## 为什么显存读数对不上
 
-在 GPU 内存中，KV Cache 通常按以下方式组织：
+公式数的是全模型有效元素。假设块长为 16，4097 个位置会占 257 块，最后一块有 15 个空位。多个请求引用同一完整前缀时，物理块还要去重。引擎可以在启动时预留整池显存，即使只用其中几块，设备侧总分配量也未必随请求逐步上涨。
 
-```
-GPU HBM 内存布局：
-┌────────────────────────────────────────────────────────┐
-│  Model Weights (固定)                                  │
-├────────────────────────────────────────────────────────┤
-│  Activations (临时)                                    │
-├────────────────────────────────────────────────────────┤
-│  KV Cache Pool                                         │
-│  ┌──────────┬──────────┬──────────┬──────────┐        │
-│  │ Request 1│ Request 2│ Request 3│   ...    │        │
-│  │ KV Blocks│ KV Blocks│ KV Blocks│          │        │
-│  └──────────┴──────────┴──────────┴──────────┘        │
-└────────────────────────────────────────────────────────┘
-```
-
----
-
-## 5. Prefill 与 Decode 阶段
-
-### 5.1 Prefill 阶段
-
-Prefill 阶段处理输入 Prompt，一次性计算所有输入 Token 的 KV：
-
-```mermaid
-graph LR
-    subgraph prefill["Prefill 阶段"]
-        Input["输入 Prompt<br/>[1, seq_len]"] --> Compute["并行计算 K,V"]
-        Compute --> Store["存储到 KV Cache"]
-        Store --> First["生成首个 Token"]
-    end
-```
-
-**特点**：
-- 计算密集：大量矩阵乘法
-- 内存写入：填充 KV Cache
-- 延迟决定 TTFT（Time To First Token）
-
-### 5.2 Decode 阶段
-
-Decode 阶段逐个生成 Token，每次只处理一个新 Token：
-
-```mermaid
-graph LR
-    subgraph decode["Decode 阶段"]
-        NewToken["新 Token<br/>[1, 1]"] --> ComputeKV["计算新 K,V"]
-        ComputeKV --> Append["追加到 KV Cache"]
-        ReadKV["读取历史 K,V"] --> Attention["计算 Attention"]
-        Append --> Attention
-        Attention --> Output["输出下一个 Token"]
-    end
-```
-
-**特点**：
-- 内存密集：频繁读取 KV Cache
-- 低计算强度：每次只处理 1 个 Token
-- 延迟决定生成速度
-
-### 5.3 两阶段对比
-
-| 维度 | Prefill | Decode |
-|------|---------|--------|
-| 输入大小 | N tokens | 1 token |
-| 计算模式 | 计算密集 | 内存密集 |
-| KV Cache | 写入 | 读取 + 追加 |
-| 瓶颈 | GPU 算力 | 内存带宽 |
-| 优化方向 | Tensor 并行 | 批处理 |
-
----
-
-## 6. 与 Dynamo 的关联
-
-### 6.1 KV Cache 管理的挑战
-
-在分布式推理场景中，KV Cache 带来新的挑战：
-
-```mermaid
-graph TB
-    subgraph challenges["KV Cache 挑战"]
-        A["内存碎片"] --> D["利用率低"]
-        B["跨节点共享"] --> E["传输延迟"]
-        C["前缀重复"] --> F["计算浪费"]
-    end
-
-    subgraph dynamo["Dynamo 解决方案"]
-        G["PagedAttention"] --> J["消除碎片"]
-        H["KV-Aware Router"] --> K["减少传输"]
-        I["Prefix Caching"] --> L["复用计算"]
-    end
-
-    challenges --> dynamo
-```
-
-### 6.2 后续章节预览
-
-本章后续文档将详细介绍：
-
-1. **KV Cache 优化技术综述**：PagedAttention、Prefix Caching、Offloading
-2. **KV-Aware Router**：基于 KV 命中的智能路由
-3. **RadixTree 索引**：高效的前缀匹配数据结构
-4. **KV Cache Manager**：块分配与多层存储
-5. **KV 事件系统**：分布式状态同步
-
----
-
-## 参考资料
-
-- [Attention Is All You Need](https://arxiv.org/abs/1706.03762) - Transformer 原论文
-- [Efficient Memory Management for Large Language Model Serving with PagedAttention](https://arxiv.org/abs/2309.06180) - PagedAttention
+按卡统计还要核对 TP 是否复制部分 KV 头、PP 分到了哪些层，以及各层有没有滑动窗口。上述线性估算假定所有层都保留完整历史，不包含量化元数据和对齐开销。[块表与共享](/dynamo/03-llm-inference-layer/02-vllm-internals/)说明逻辑位置如何落到设备，跨机估算则要看[本次真正移动了哪些块](/dynamo/05-distributed-communication/05-nixl-data-transfer/)。

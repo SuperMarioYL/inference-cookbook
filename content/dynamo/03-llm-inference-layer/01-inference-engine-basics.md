@@ -1,216 +1,55 @@
 ---
 title: "推理引擎原理"
 weight: 1
+description: "用一条等待中的请求，计算 GQA 的 KV 容量，区分前端路由、引擎选批和执行。"
 ---
 
-## 先区分部署调度与引擎调度
+前端已经把请求 C 发给一名 worker，但 C 还没开始计算。为什么？Dynamo 选定了执行请求的实例，实例内部的推理引擎还要决定这一轮运行哪些 token。即使模型已经加载，C 也可能在等计算预算或空闲的 KV 块。
 
-Dynamo 为请求选 worker，推理引擎再在 worker 内给 token 分配一轮运行机会。要解释一个长请求的等待时间，先从前端记录分配时间，再比较后端是否有可用 KV 槽与 token 预算。 [路由与引擎的边界](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/docs/fern/pages/developer-guide/knowledge-base/concepts/system-architecture/kv-aware-routing.md)
+## 引擎先分配什么
 
-## 1. 推理引擎核心功能
+加载权重时就要决定如何在设备间拆模型。张量并行（TP）让多张卡各算同一层的一部分，再按算子要求交换结果。流水线并行（PP）把不同层交给不同阶段，前一阶段把激活交给下一阶段。两者可以组合。它们同时改变每张卡需要保留的权重和 KV。
 
-LLM 推理引擎是将预训练模型部署为可用服务的核心组件：
+以 700 亿个 FP16 参数为例，权重本身约占 140 GB，即 130.4 GiB。若两卡恰好均分权重，每卡约占 65.2 GiB。即便每卡可用容量按 80 GiB 估算，剩余 14.8 GiB 也要同时容纳临时激活、通信缓冲、运行时开销和 KV。实际容量要从启动日志里查每卡分配的块数。
 
-```mermaid
-graph TB
-    subgraph engine["LLM 推理引擎核心功能"]
-        subgraph load["模型加载"]
-            L1["权重加载"]
-            L2["模型分片"]
-            L3["量化处理"]
-        end
+## 算一笔 KV 预算
 
-        subgraph batch["批处理调度"]
-            B1["请求排队"]
-            B2["动态批处理"]
-            B3["抢占与恢复"]
-        end
+假设 80 个全注意力层，每层有 64 个查询头，但只有 **8 个 KV 头**。分组查询注意力让每 8 个查询头共享一组 K、V。每个头有 128 个元素，每个元素占 2 字节。
 
-        subgraph mem["内存管理"]
-            M1["权重内存"]
-            M2["激活内存"]
-            M3["KV Cache 内存"]
-        end
+| 范围 | 计算 | KV 有效载荷 |
+|---|---|---|
+| 全模型一个位置 | 80 × 2（K 和 V）× 8 × 128 × 2 | 327680 字节 |
+| 一条 4096 token 的请求 | 4096 × 327680 | 1.25 GiB |
+| 单卡，假设 TP=2 且 KV 头均分 | 4096 × 327680 ÷ 2 | 640 MiB |
 
-        subgraph opt["计算优化"]
-            O1["算子融合"]
-            O2["FlashAttention"]
-            O3["并行策略"]
-        end
-    end
-```
+如果 KV 头在多个 rank 上复制，不能照搬最后一行。对不同长度的并发请求，先逐条算位置数，再考虑共享块、尾页和实际布局。下一节的例子直接用已分配的块数判断，避开换算误差。完整推导见[缓存容量与分页](/dynamo/04-kv-cache-system/01-transformer-kv-cache/)。
 
----
+## 下一轮可以接纳谁
 
-## 2. 模型加载与初始化
-
-### 2.1 权重加载
-
-推理引擎首先需要将预训练模型从存储加载到 GPU 内存中：
-
-1. **权重加载**：从磁盘读取模型权重（safetensors 或 PyTorch 格式）
-2. **模型分片**：将模型切分到多个 GPU（Tensor Parallelism）
-3. **量化处理**：可选地将 FP16/BF16 权重转换为 INT8/INT4/FP8
-
-### 2.2 并行策略
-
-```mermaid
-graph TB
-    subgraph parallel["并行策略"]
-        subgraph tp["Tensor Parallelism"]
-            GPU1_TP["GPU 1: 部分权重"]
-            GPU2_TP["GPU 2: 部分权重"]
-            GPU1_TP <--> GPU2_TP
-        end
-
-        subgraph pp["Pipeline Parallelism"]
-            GPU1_PP["GPU 1: Layer 1-20"]
-            GPU2_PP["GPU 2: Layer 21-40"]
-            GPU1_PP --> GPU2_PP
-        end
-    end
-```
-
-| 并行策略 | 说明 | 适用场景 |
-|---------|------|----------|
-| **Tensor Parallelism** | 将每层权重切分到多个 GPU | 单节点多卡 |
-| **Pipeline Parallelism** | 将不同层分配到不同 GPU | 多节点部署 |
-
----
-
-## 3. 批处理策略
-
-### 3.1 静态批处理
-
-传统方法：等待凑齐一个 batch 再一起处理。
-
-**问题**：最长请求决定整个 batch 的延迟。
-
-### 3.2 动态批处理 (Continuous Batching)
+假设只允许两个活动请求。B 每轮解码一个位置，所需块已分配。C 带着 24 个新 token 等待，块长 16。为看清两个限制，先假设本例没有前缀命中、没有抢占，也不拆分 C 的预填充。
 
 {{< stateboard >}}
-title: 同一 worker 怎样补入下一条请求
-rows: ["执行槽位", "等待请求"]
+title: "有空位时 C 还要等什么"
+rows: ["活动请求", "空闲 KV 块", "可给 C 的预算", "C 的状态"]
 steps:
-  - title: "首轮"
-    detail: "一个聚合 worker 本轮执行 A、B，C 等待。"
-    cells: [["A", "B"], ["C", "·"]]
-    focus: [[0, 0], [0, 1], [1, 0]]
-  - title: "A 提前结束"
-    detail: "A 完成退出，引擎下一次选批时获得一个可用执行位置。"
-    cells: [["·", "B"], ["C", "·"]]
-    focus: [[0, 0]]
-  - title: "C 进入"
-    detail: "把 C 纳入本地执行，B 保留之前的上下文并继续解码。"
-    cells: [["C", "B"], ["·", "·"]]
-    focus: [[0, 0], [0, 1]]
+  - title: "A 和 B 在执行"
+    detail: "两个活动位置已满，C 暂不参与。本例的预算只记分给其他请求以后能给 C 的 token 数。"
+    cells: [["A、B"], ["0"], ["0"], ["等待"]]
+    focus: [[0, 0], [3, 0]]
+  - title: "A 结束"
+    detail: "A 释放两块。C 的 24 个位置可以放下，但本轮留给 C 的预算只有 16。"
+    cells: [["B"], ["2"], ["16"], ["等预算"]]
+    focus: [[1, 0], [2, 0], [3, 0]]
+  - title: "预算充足"
+    detail: "下一轮可给 C 24 个位置。C 占两块，最后一块暂用 8 个位置。B 沿用原来的上下文。"
+    cells: [["B、C"], ["0"], ["24"], ["预填充"]]
+    focus: [[0, 0], [1, 0], [3, 0]]
 {{< /stateboard >}}
 
-**优势**：
-- 请求完成即释放，新请求可立即加入
-- GPU 利用率更高
-- 减少平均延迟
+打开分块预填充后，若调度器允许先算 16 个位置，C 就可能在第二步开始。一个请求完成，给了另一个请求进入批次的机会，能否利用还要看当轮策略。[vLLM 调度实例](/dynamo/03-llm-inference-layer/02-vllm-internals/)展示空间仍然不足时如何抢占。
 
----
+## 一轮执行之后
 
-## 4. 内存管理
+引擎对选中的位置做前向。执行后端可能把 Q、K、V 的投影合成一次矩阵乘法，注意力内核还要读取本轮用到的历史块。这两处优化各有自己的调用边界。随后，从需要采样的位置取词表分数。例如三个候选分数为 4、2、1，贪婪选择取第一项。若只启用 Top-K 且 K=2，则排除第三项，再从前两项中采样。
 
-### 4.1 内存类型
-
-LLM 推理中的内存主要分为三部分：
-
-| 内存类型 | 特点 | 大小估算（Llama-70B） |
-|---------|------|----------------------|
-| **权重内存** | 固定，与模型大小相关 | ~140GB (FP16) |
-| **激活内存** | 临时，与 batch_size 相关 | 可变 |
-| **KV Cache** | 动态增长，与序列长度相关 | 见下方公式 |
-
-### 4.2 KV Cache 内存计算
-
-```
-KV Cache 内存 = 2 × L × H × D × S × B × dtype_size
-```
-
-其中：
-- L = 层数 (80)
-- H = 注意力头数 (64)
-- D = 每头维度 (128)
-- S = 序列长度
-- B = 批大小
-- dtype_size = 数据类型字节数 (FP16 = 2)
-
-### 4.3 GPU HBM 容量限制
-
-```mermaid
-graph LR
-    subgraph memory["GPU 内存分配 - H100 80GB"]
-        WEIGHT["模型权重<br/>~70GB"]
-        KV["KV Cache<br/>~10GB"]
-        ACT["激活内存<br/>动态"]
-    end
-
-    WEIGHT --> LIMIT["容量受限"]
-    KV --> LIMIT
-```
-
----
-
-## 5. 计算优化
-
-### 5.1 算子融合
-
-将多个连续算子合并为一个 CUDA kernel：
-
-```mermaid
-graph LR
-    subgraph before["融合前"]
-        Q["Q 投影"]
-        K["K 投影"]
-        V["V 投影"]
-        Q --> ATTN["Attention"]
-        K --> ATTN
-        V --> ATTN
-    end
-
-    subgraph after["融合后"]
-        QKV["QKV 融合投影"] --> ATTN2["Fused Attention"]
-    end
-```
-
-### 5.2 FlashAttention
-
-FlashAttention 通过优化内存访问模式，显著提升 Attention 计算效率：
-
-- **Tiling**：将计算分块，充分利用 GPU 高速缓存
-- **减少 HBM 访问**：避免存储完整的 attention 矩阵
-- **IO 感知**：优化内存访问模式
-
----
-
-## 6. 采样策略
-
-### 6.1 采样参数
-
-| 参数 | 说明 | 典型值 |
-|------|------|--------|
-| **Temperature** | 控制随机性，越高越随机 | 0.0-2.0 |
-| **Top-P** | 核采样，累积概率阈值 | 0.9-0.95 |
-| **Top-K** | 只考虑前 K 个 token | 40-100 |
-| **Repetition Penalty** | 重复惩罚 | 1.0-1.2 |
-
-### 6.2 采样流程
-
-```mermaid
-graph LR
-    LOGITS["Logits"] --> TEMP["Temperature 缩放"]
-    TEMP --> TOPK["Top-K 过滤"]
-    TOPK --> TOPP["Top-P 过滤"]
-    TOPP --> SAMPLE["采样"]
-    SAMPLE --> TOKEN["输出 Token"]
-```
-
----
-
-## 下一篇
-
-继续阅读 [02-vLLM 技术解析](02-vllm-internals.md)，深入了解 vLLM 的核心技术。
+引擎更新每条请求的已计算长度、停止条件和缓存归属，前端只接收本次请求产生的结果。若要定位 C 的首 token 为什么慢，分别记录实例选定、引擎首次排入批次、首项返回的时刻。跨进程比较前要核对请求标识与时钟。[Dynamo 选路与活动负载](https://github.com/ai-dynamo/dynamo/blob/v1.6.2/docs/fern/pages/developer-guide/knowledge-base/concepts/system-architecture/kv-aware-routing.md)

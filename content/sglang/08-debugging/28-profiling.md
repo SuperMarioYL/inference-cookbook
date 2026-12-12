@@ -1,578 +1,96 @@
 ---
 title: "性能分析"
 weight: 2
+description: "读懂一批请求在 CPU、GPU 与通信之间的 9 毫秒，复现 SGLang 基线和采样窗口。"
 ---
 
-## 把采样窗口对齐到同一段负载
+“首个输出慢”可能发生在排队、输入准备、设备执行或响应发送。先找出时间花在哪一段，再用能看见这一段的工具采样。客户端统计描述用户体验，设备轨迹解释设备在做什么。
 
-先固定输入输出长度和到达率，等待预热后再开启有限的 profiling 窗口。对比 CPU 准备、设备活动和通信，在吞吐量与首 token、逐 token 延迟之间保留可比的请求分布。 [官方测量入口](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/developer_guide/benchmark_and_profiling.mdx)
+## 一条时间线怎样读
 
-## 性能分析工具
+下图是一批请求的教学时间，不是某张卡的实测。以调度器开始准备这批输入为 0，CPU 在 2 ms 提交，5–7 ms 做一次通信，9 ms 收到结果。图中没有更早的排队时间和更晚的 HTTP 回传。
 
-### 工具概览
-
-```mermaid
-graph TB
-    subgraph tools["性能分析工具"]
-        CPU["CPU 分析"]
-        GPU["GPU 分析"]
-        MEMORY["内存分析"]
-
-        CPU --> PYSPY["py-spy"]
-        CPU --> CPROFILE["cProfile"]
-        CPU --> LINE["line_profiler"]
-
-        GPU --> TORCH["torch.profiler"]
-        GPU --> NSIGHT["Nsight Systems"]
-        GPU --> NVPROF["nvprof"]
-
-        MEMORY --> TRACEMALLOC["tracemalloc"]
-        MEMORY --> MEMRAY["memray"]
-    end
-```
-
----
-
-## CPU 性能分析
-
-### py-spy 使用
-
-py-spy 是一个采样型 profiler，对性能影响极小：
-
-```bash
-# 安装
-pip install py-spy
-
-# 对运行中的进程进行分析
-py-spy record -o profile.svg --pid <PID>
-
-# 启动并分析
-py-spy record -o profile.svg -- python -m sglang.launch_server ...
-
-# 实时 top 视图
-py-spy top --pid <PID>
-```
-
-### 火焰图分析
-
-```mermaid
-graph TB
-    subgraph flame["火焰图结构"]
-        ROOT["main<br/>100%"]
-        A["function_a<br/>60%"]
-        B["function_b<br/>40%"]
-        A1["sub_a1<br/>30%"]
-        A2["sub_a2<br/>30%"]
-        B1["sub_b1<br/>40%"]
-
-        ROOT --> A
-        ROOT --> B
-        A --> A1
-        A --> A2
-        B --> B1
-    end
-```
-
-**解读火焰图**：
-- 宽度表示时间占比
-- 高度表示调用深度
-- 查找宽而高的块（热点）
-
-### cProfile 使用
-
-```python
-import cProfile
-import pstats
-
-# 基本使用
-cProfile.run('main()', 'output.prof')
-
-# 分析结果
-stats = pstats.Stats('output.prof')
-stats.sort_stats('cumulative')
-stats.print_stats(20)  # 打印前 20 条
-```
-
-### 代码级分析
-
-```python
-# 使用 line_profiler
-# pip install line_profiler
-
-from line_profiler import profile
-
-@profile
-def forward_batch(self, batch):
-    # 每行都会被分析
-    input_ids = batch.input_ids
-    attention_mask = batch.attention_mask
-    output = self.model(input_ids, attention_mask)
-    return output
-
-# 运行
-# kernprof -l -v script.py
-```
-
----
-
-## GPU 性能分析
-
-### torch.profiler
-
-```python
-import torch
-from torch.profiler import profile, ProfilerActivity
-
-# 基本使用
-with profile(
-    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-    record_shapes=True,
-    profile_memory=True,
-    with_stack=True
-) as prof:
-    # 运行推理
-    output = model.forward(batch)
-
-# 打印结果
-print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=20))
-```
-
-### 完整分析流程
-
-```python
-from torch.profiler import profile, ProfilerActivity, schedule, tensorboard_trace_handler
-
-# 配置 profiler
-with profile(
-    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-    schedule=schedule(
-        wait=1,      # 等待 1 步
-        warmup=1,    # 预热 1 步
-        active=3,    # 分析 3 步
-        repeat=2     # 重复 2 次
-    ),
-    on_trace_ready=tensorboard_trace_handler('./log'),
-    record_shapes=True,
-    profile_memory=True,
-    with_stack=True
-) as prof:
-    for step, batch in enumerate(dataloader):
-        output = model.forward(batch)
-        prof.step()
-
-# 使用 TensorBoard 查看
-# tensorboard --logdir=./log
-```
-
-### 分析输出解读
-
-```
----------------------------------  ------------  ------------  ------------
-                             Name    Self CPU %    Self CUDA %    CUDA total
----------------------------------  ------------  ------------  ------------
-                         aten::mm        5.23%       45.67%        45.67%
-              aten::flash_attn_func        2.15%       25.34%        25.34%
-                    aten::embedding        1.02%        8.45%         8.45%
-                       aten::layer_norm        0.89%        6.78%         6.78%
----------------------------------  ------------  ------------  ------------
-```
-
-### CUDA 内核分析
-
-```python
-# 获取 CUDA 内核详情
-with profile(activities=[ProfilerActivity.CUDA]) as prof:
-    output = model.forward(batch)
-
-# 打印 CUDA 内核
-for event in prof.key_averages():
-    if event.device_type == "cuda":
-        print(f"{event.key}: {event.cuda_time_total / 1000:.2f}ms")
-```
-
----
-
-## Nsight Systems
-
-### 安装和使用
-
-```bash
-# 安装 (通常随 CUDA Toolkit)
-# https://developer.nvidia.com/nsight-systems
-
-# 收集数据
-nsys profile -o report python -m sglang.launch_server ...
-
-# 分析报告
-nsys-ui report.nsys-rep
-```
-
-### 时间线分析
-
-{{< trace >}}
-title: 沿同一批标记一次时间线
-actors: ["CPU", "GPU", "通信组"]
+{{< timeline >}}
+title: "沿同一批标记一次时间线"
+unit: "毫秒"
+ticks: [0, 2, 5, 7, 9]
+tracks:
+  - name: "CPU"
+    bars: [[0, 2, "准备"]]
+  - name: "GPU"
+    bars: [[2, 5, "计算"], [7, 9, "计算"]]
+  - name: "通信"
+    bars: [[5, 7, "归约"]]
 steps:
-  - from: 0
-    to: 0
-    label: "0–2 ms · 准备"
-    detail: "示意采样窗口从 scheduler 为该批准备输入开始。"
-  - from: 0
-    to: 1
-    label: "2 ms · 提交"
-    detail: "设备开始计算；CPU 可继续响应其他就绪任务。"
-  - from: 1
-    to: 2
-    label: "5 ms · 通信"
-    detail: "一次张量并行同步在设备计算之后开始。"
-  - from: 2
-    to: 1
-    label: "7 ms · 返回"
-    detail: "通信完成后，该批继续后续模型工作。"
-  - from: 1
-    to: 0
-    label: "9 ms · 收取"
-    detail: "CPU 侧收到完成结果；各段应通过同一批次标识对应。"
-{{< /trace >}}
+  - at: 2
+    title: "开始执行"
+    detail: "准备占 2 ms，设备从这里开始计算。CPU 接下来可处理其他已经就绪的工作。"
+  - at: 5
+    title: "第一个计算区间结束"
+    detail: "从 2 到 5 共 3 ms。下一个算子在本例必须等到归约完成。"
+  - at: 7
+    title: "归约返回"
+    detail: "通信独占 2 ms，没有被其他计算覆盖。"
+  - at: 9
+    title: "收取结果"
+    detail: "后续计算用了 2 ms。这批从准备到完成共 9 ms，设备计算合计 5 ms。"
+{{< /timeline >}}
 
-### 关键指标
-
-| 指标 | 说明 | 理想值 |
-|------|------|--------|
-| GPU 利用率 | GPU 执行时间占比 | > 90% |
-| 内存带宽利用率 | 带宽使用率 | > 70% |
-| Compute 利用率 | 计算单元使用率 | > 80% |
-| 内核占用率 | SM 占用率 | > 60% |
-
----
-
-## 瓶颈定位
-
-### 常见瓶颈类型
-
-```mermaid
-graph TB
-    subgraph bottlenecks["瓶颈类型"]
-        COMPUTE["计算瓶颈<br/>GPU SM 饱和"]
-        MEMORY["内存瓶颈<br/>带宽受限"]
-        LATENCY["延迟瓶颈<br/>启动开销"]
-        SYNC["同步瓶颈<br/>等待时间"]
-    end
-```
-
-### 识别计算瓶颈
+若在 5–7 ms 期间发现另一批也在设备上执行，应按轨道比较重叠部分。对所有事件的 duration 求和会重复计算同一段墙钟时间。下面的标准库示例演示怎样核对区间。
 
 ```python
-def check_compute_bound():
-    """检查是否为计算瓶颈"""
-    # 增加 batch size
-    # 如果吞吐量线性增长 -> 非计算瓶颈
-    # 如果吞吐量不变 -> 计算瓶颈
+def occupied_ms(intervals):
+    total = 0
+    right = 0
+    for start, end in sorted(intervals):
+        assert 0 <= start <= end
+        total += max(0, end - max(right, start))
+        right = max(right, end)
+    return total
 
-    results = []
-    for batch_size in [1, 2, 4, 8, 16]:
-        throughput = benchmark(batch_size)
-        results.append((batch_size, throughput))
-
-    # 分析结果
-    for bs, tp in results:
-        print(f"Batch {bs}: {tp:.2f} tokens/s")
+compute = [(2, 5), (7, 9)]
+communication = [(5, 7)]
+assert occupied_ms(compute) == 5
+assert occupied_ms(compute + communication) == 7
+assert occupied_ms(compute + communication + [(4, 6)]) == 7
 ```
 
-### 识别内存瓶颈
+## 先跑无采样基线，再录一小段
 
-```python
-def check_memory_bound():
-    """检查是否为内存瓶颈"""
-    import torch
+以下使用 SGLang 0.5.23 自带的在线压测客户端。假设已按[快速开始](/sglang/01-getting-started/02-quick-start/)在本机 30000 端口启动 CUDA 文本服务，客户端可以访问同一模型的 tokenizer。这里生成随机提示，目标是观察一组受控请求，无法代替真实业务的长度及共享前缀分布。
 
-    # 测量内存带宽
-    size = 1024 * 1024 * 256  # 256 MB
-    a = torch.randn(size, device='cuda')
-    b = torch.randn(size, device='cuda')
-
-    # 预热
-    for _ in range(10):
-        c = a + b
-
-    # 计时
-    torch.cuda.synchronize()
-    start = time.time()
-    for _ in range(100):
-        c = a + b
-    torch.cuda.synchronize()
-    elapsed = time.time() - start
-
-    # 计算带宽
-    bytes_transferred = size * 4 * 3 * 100  # float32, a+b+c
-    bandwidth_gb = bytes_transferred / elapsed / 1e9
-    print(f"Achieved bandwidth: {bandwidth_gb:.2f} GB/s")
+```bash
+python -m sglang.bench_serving --backend sglang \
+  --model Qwen/Qwen3-0.6B --dataset-name random \
+  --random-input-len 256 --random-output-len 32 \
+  --max-concurrency 16 --num-prompts 80
 ```
 
-### 识别延迟瓶颈
+先让服务完成初始化和预热，再保留无采样的结果。使用相同参数另跑一个采样窗口。以下目录由服务端写入，应能被服务进程访问。
 
-```python
-def check_latency_bound():
-    """检查内核启动延迟"""
-    # 小批次可能受内核启动延迟影响
-
-    # 方法 1：使用 CUDA Graph
-    # 方法 2：合并小操作
-
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        for _ in range(100):
-            output = model.forward(small_batch)
-
-    # 分析内核数量
-    kernel_count = len([e for e in prof.events() if e.device_type == "cuda"])
-    print(f"Kernels per forward: {kernel_count / 100}")
+```bash
+python -m sglang.bench_serving --backend sglang \
+  --model Qwen/Qwen3-0.6B --dataset-name random \
+  --random-input-len 256 --random-output-len 32 \
+  --max-concurrency 16 --num-prompts 80 \
+  --profile --profile-output-dir /tmp/sglang-profile
 ```
 
----
+用轨迹查看器打开服务端产生的 trace，定位同一时间窗口、批次和 rank。带采样运行有额外开销，性能比较仍取无采样结果。需要逐条重放时，保留固定请求集和到达时间。预填充和解码分离部署时分别采集两侧，具体开关参见[官方测量入口](https://github.com/sgl-project/sglang/blob/v0.5.23/docs/docs/developer_guide/benchmark_and_profiling.mdx)。
 
-## 优化验证
+## 工具和证据怎样配对
 
-### A/B 测试
+| 要回答的问题 | 观察对象和工具 | 需要保留的证据 |
+|---|---|---|
+| CPU 在做分词还是等待 | 对应进程的 py-spy 栈采样 | 进程、采样时段、调用路径 |
+| 哪个算子占据设备时间 | worker 的 torch.profiler | CUDA 事件总时长、调用次数和输入形状 |
+| 设备空档前是谁没有提交 | Nsight Systems 的 CPU、CUDA 与通信轨 | 同一批的提交与依赖事件 |
+| 内存增长来自哪里 | Python 用 tracemalloc，GPU 看分配器与设备占用 | 分配前后变化、峰值和常驻量 |
 
-```python
-def ab_test(baseline_fn, optimized_fn, inputs, n_runs=100):
-    """A/B 性能测试"""
-    # 预热
-    for _ in range(10):
-        baseline_fn(inputs)
-        optimized_fn(inputs)
+火焰图与时间线的横轴含义不同。假设 100 个栈样本中，60 个经过 A，40 个经过 B，A 的两个子调用各出现 30 次。火焰图中 A 宽 60%，它的两个子块各占整图的 30%。子调用的样本已经计入父项，不能再加一次。宽度不表示这些调用连续运行了多久。
 
-    # 基准测试
-    torch.cuda.synchronize()
-    start = time.time()
-    for _ in range(n_runs):
-        baseline_fn(inputs)
-    torch.cuda.synchronize()
-    baseline_time = time.time() - start
+## 如何验证一次优化
 
-    # 优化版本测试
-    torch.cuda.synchronize()
-    start = time.time()
-    for _ in range(n_runs):
-        optimized_fn(inputs)
-    torch.cuda.synchronize()
-    optimized_time = time.time() - start
+假如归约占 2 ms，先确认这 2 ms 是否真的阻塞后续计算。观察其他 rank 何时进入同一 collective，区分链路传输和某个参与者晚到。若怀疑显存带宽，检查实际读写字节及带宽，再比较改变批量后每个输出的成本。单一 GPU 利用率不能确定瓶颈。
 
-    speedup = baseline_time / optimized_time
-    print(f"Baseline: {baseline_time/n_runs*1000:.2f}ms")
-    print(f"Optimized: {optimized_time/n_runs*1000:.2f}ms")
-    print(f"Speedup: {speedup:.2f}x")
-```
-
-### 回归测试
-
-```python
-import json
-
-def benchmark_and_record(version, metrics_file="metrics.json"):
-    """记录性能指标"""
-    metrics = {
-        "version": version,
-        "timestamp": time.time(),
-        "throughput": measure_throughput(),
-        "latency_p50": measure_latency(0.5),
-        "latency_p99": measure_latency(0.99),
-        "memory_peak": torch.cuda.max_memory_allocated() / 1e9
-    }
-
-    # 加载历史
-    try:
-        with open(metrics_file) as f:
-            history = json.load(f)
-    except FileNotFoundError:
-        history = []
-
-    history.append(metrics)
-
-    # 保存
-    with open(metrics_file, "w") as f:
-        json.dump(history, f, indent=2)
-
-    # 对比上一版本
-    if len(history) >= 2:
-        prev = history[-2]
-        print(f"Throughput: {metrics['throughput']:.2f} vs {prev['throughput']:.2f}")
-        print(f"Latency P99: {metrics['latency_p99']:.2f} vs {prev['latency_p99']:.2f}")
-```
-
----
-
-## 分析脚本
-
-### 完整分析脚本
-
-```python
-#!/usr/bin/env python
-"""SGLang 性能分析脚本"""
-
-import argparse
-import time
-import torch
-from torch.profiler import profile, ProfilerActivity
-
-def profile_model(model, batch, output_dir="./profile"):
-    """完整性能分析"""
-    import os
-    os.makedirs(output_dir, exist_ok=True)
-
-    # 1. 内存分析
-    print("=== Memory Analysis ===")
-    torch.cuda.reset_peak_memory_stats()
-    output = model.forward(batch)
-    peak_memory = torch.cuda.max_memory_allocated() / 1e9
-    print(f"Peak memory: {peak_memory:.2f} GB")
-
-    # 2. 时间分析
-    print("\n=== Timing Analysis ===")
-    torch.cuda.synchronize()
-    start = time.time()
-    n_runs = 100
-    for _ in range(n_runs):
-        output = model.forward(batch)
-    torch.cuda.synchronize()
-    avg_time = (time.time() - start) / n_runs * 1000
-    print(f"Average forward time: {avg_time:.2f}ms")
-
-    # 3. Profiler 分析
-    print("\n=== Detailed Profile ===")
-    with profile(
-        activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-        record_shapes=True,
-        profile_memory=True
-    ) as prof:
-        for _ in range(10):
-            output = model.forward(batch)
-
-    # 保存结果
-    prof.export_chrome_trace(f"{output_dir}/trace.json")
-    print(f"Trace saved to {output_dir}/trace.json")
-
-    # 打印摘要
-    print("\nTop CUDA operations:")
-    print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=10))
-
-    return {
-        "peak_memory_gb": peak_memory,
-        "avg_forward_ms": avg_time
-    }
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--seq-len", type=int, default=512)
-    args = parser.parse_args()
-
-    # 加载模型
-    model = load_model(args.model)
-
-    # 创建测试批次
-    batch = create_test_batch(args.batch_size, args.seq_len)
-
-    # 分析
-    results = profile_model(model, batch)
-
-    print("\n=== Summary ===")
-    print(f"Peak Memory: {results['peak_memory_gb']:.2f} GB")
-    print(f"Avg Forward: {results['avg_forward_ms']:.2f} ms")
-
-
-if __name__ == "__main__":
-    main()
-```
-
----
-
-## 可视化工具
-
-### TensorBoard
-
-```python
-from torch.profiler import tensorboard_trace_handler
-
-with profile(
-    on_trace_ready=tensorboard_trace_handler('./log/profiler')
-) as prof:
-    # 运行
-    pass
-
-# 启动 TensorBoard
-# tensorboard --logdir=./log
-```
-
-### Chrome Trace
-
-```python
-# 导出为 Chrome Trace 格式
-prof.export_chrome_trace("trace.json")
-
-# 在 Chrome 中打开
-# chrome://tracing
-# 加载 trace.json
-```
-
-### 自定义可视化
-
-```python
-import matplotlib.pyplot as plt
-
-def plot_latency_distribution(latencies):
-    """绘制延迟分布"""
-    plt.figure(figsize=(10, 6))
-
-    plt.hist(latencies, bins=50, edgecolor='black')
-    plt.axvline(x=np.percentile(latencies, 50), color='r', label='P50')
-    plt.axvline(x=np.percentile(latencies, 99), color='g', label='P99')
-
-    plt.xlabel('Latency (ms)')
-    plt.ylabel('Count')
-    plt.title('Latency Distribution')
-    plt.legend()
-    plt.savefig('latency_dist.png')
-```
-
----
-
-## 最佳实践
-
-### 分析流程
-
-```mermaid
-graph TB
-    BASELINE["建立基准"]
-    PROFILE["收集数据"]
-    IDENTIFY["识别瓶颈"]
-    OPTIMIZE["实施优化"]
-    VALIDATE["验证效果"]
-    REPEAT["重复"]
-
-    BASELINE --> PROFILE --> IDENTIFY --> OPTIMIZE --> VALIDATE
-    VALIDATE -->|"继续"| REPEAT
-    REPEAT --> PROFILE
-```
-
-### 注意事项
-
-1. **预热**：总是先运行几次预热
-2. **同步**：测量前后调用 `torch.cuda.synchronize()`
-3. **多次运行**：取平均值减少噪声
-4. **隔离变量**：一次只改变一个因素
-5. **记录环境**：记录 GPU 型号、驱动版本等
-
----
-
-## 按观测对象选择工具
-
-| 场景 | 推荐工具 |
-|------|---------|
-| 快速定位热点 | py-spy |
-| 详细 GPU 分析 | torch.profiler |
-| 系统级分析 | Nsight Systems |
-| 内存泄漏 | tracemalloc |
-
+只改变一项配置，保持预热、请求分布、并发和统计窗口一致。分别报告完成请求数、输出 token/s、首个非空文本的延迟分位数与相邻输出间隔。如果吞吐增加但尾部等待也增长，回到[逐轮选批](/sglang/02-core-architecture/06-scheduler-deep-dive/)检查长输入占用的预算。

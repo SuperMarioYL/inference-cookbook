@@ -1,11 +1,32 @@
 ---
 title: "Module 核心机制"
+description: "用同名赋值、置空和非法覆盖解释 Module 注册及递归遍历。"
 weight: 1
 ---
 
 ## 1. 概述
 
-给模块赋值 `self.proj = nn.Linear(4, 2)` 后，线性层会出现在 `named_modules()` 中，其权重也会出现在 `parameters()` 中。注册行为来自 `torch/nn/modules/module.py` 对属性赋值的处理。
+把层赋给模块属性后，框架能按名字找到它。普通 Python 数值、参数和子模块被记录在不同位置。先试试替换同名对象。
+
+```python
+import torch
+from torch import nn
+
+m = nn.Module()
+m.proj = nn.Linear(4, 2)
+m.scale = nn.Parameter(torch.ones(1))
+m.label = "left"
+print(list(dict(m.named_parameters())))  # scale、proj.weight、proj.bias
+try:
+    m.scale = 1.0
+except TypeError:
+    print("scale 已注册为参数")
+m.scale = None
+assert "scale" not in dict(m.named_parameters())
+assert m.scale is None
+```
+
+置空后名称仍占着注册表的位置，遍历参数时会跳过空值。[Module.__setattr__ 源码](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/nn/modules/module.py)
 
 源码文件定位：
 - Module 主体：`torch/nn/modules/module.py`
@@ -67,47 +88,11 @@ class Module:
 使用 `super().__setattr__` 而非 `self.xxx = xxx` 是一个关键的工程决策。由于 Module 重写了 `__setattr__`（见下文），直接赋值会触发类型检测逻辑，而此时 `_parameters` 等字典尚未创建，会导致 `AttributeError`。
 
 ```mermaid
-classDiagram
-    class Module {
-        +bool training
-        -dict _parameters
-        -dict _buffers
-        -dict _modules
-        -set _non_persistent_buffers_set
-        -OrderedDict _forward_hooks
-        -OrderedDict _forward_pre_hooks
-        -OrderedDict _backward_hooks
-        -OrderedDict _backward_pre_hooks
-        -OrderedDict _state_dict_hooks
-        -OrderedDict _load_state_dict_pre_hooks
-        +forward(*args, **kwargs) Any
-        +register_parameter(name, param)
-        +register_buffer(name, tensor, persistent)
-        +parameters(recurse) Iterator
-        +named_parameters(prefix, recurse) Iterator
-        +modules() Iterator
-        +named_modules(memo, prefix) Iterator
-        +state_dict(prefix, keep_vars) dict
-        +load_state_dict(state_dict, strict)
-        +train(mode) Self
-        +eval() Self
-        +to(device, dtype) Self
-    }
-
-    class Parameter {
-        +Tensor data
-        +bool requires_grad
-        +__new__(data, requires_grad)
-    }
-
-    class Buffer {
-        +Tensor data
-        +bool persistent
-    }
-
-    Module "1" *-- "0..*" Parameter : _parameters
-    Module "1" *-- "0..*" Buffer : _buffers
-    Module "1" *-- "0..*" Module : _modules
+flowchart TD
+    M["模块 m"] --> P["_parameters · scale"]
+    M --> N["_modules · proj"]
+    M --> B["_buffers · 本例为空"]
+    M --> A["普通属性 · label"]
 ```
 
 ## 3. `__setattr__` - 属性拦截与自动注册
@@ -182,40 +167,16 @@ def __setattr__(self, name: str, value: Union[Tensor, "Module"]) -> None:
 
 ```mermaid
 flowchart TD
-    Start["__setattr__(name, value)"] --> CheckParam{"value 是 Parameter?"}
-
-    CheckParam -->|"是"| RemoveOther1["从 _buffers / _modules / __dict__ 中移除同名项"]
-    RemoveOther1 --> RegParam["register_parameter(name, value)"]
-    RegParam --> End["完成注册"]
-
-    CheckParam -->|"否"| CheckExistParam{"name 已在 _parameters 中?"}
-    CheckExistParam -->|"是且 value 为 None"| RegParamNone["register_parameter(name, None)"]
-    RegParamNone --> End
-
-    CheckExistParam -->|"否"| CheckModule{"value 是 Module?"}
-    CheckModule -->|"是"| RemoveOther2["从 _parameters / _buffers / __dict__ 中移除同名项"]
-    RemoveOther2 --> RunModuleHooks["执行全局 module_registration_hooks"]
-    RunModuleHooks --> RegModule["_modules[name] = value"]
-    RegModule --> End
-
-    CheckModule -->|"否"| CheckExistModule{"name 已在 _modules 中?"}
-    CheckExistModule -->|"是"| RegModuleUpdate["更新 _modules[name]"]
-    RegModuleUpdate --> End
-
-    CheckExistModule -->|"否"| CheckBuffer{"value 是 Buffer<br/>或 name 在 _buffers 中?"}
-    CheckBuffer -->|"是"| RegBuffer["register_buffer(name, value, persistent)"]
-    RegBuffer --> End
-
-    CheckBuffer -->|"否"| NormalAttr["super().__setattr__(name, value)<br/>普通属性赋值"]
-    NormalAttr --> End
-
-    style Start fill:#4A90D9,color:#fff
-    style End fill:#27AE60,color:#fff
-    style RegParam fill:#9B59B6,color:#fff
-    style RegModule fill:#E67E22,color:#fff
-    style RegBuffer fill:#E74C3C,color:#fff
-    style NormalAttr fill:#95A5A6,color:#fff
+    A["给 scale 赋值"] --> B{"新值是 Parameter？"}
+    B -->|"是"| C["注册或替换参数"]
+    B -->|"否"| D{"该名已是参数？"}
+    D -->|"否"| E["继续判断子模块、缓冲与普通属性"]
+    D -->|"是"| F{"新值为 None？"}
+    F -->|"是"| G["保留名字，参数置空"]
+    F -->|"否"| H["抛出 TypeError"]
 ```
+
+这里只放大参数这一支。已经注册的子模块也会检查替换值，不能把一个已有模块名直接改成数字。
 
 ### 3.3 `remove_from` 的互斥保证
 
@@ -236,7 +197,6 @@ class _ParameterMeta(torch._C._TensorMeta):
             ):
                 return True
         return super().__instancecheck__(instance)
-
 
 class Parameter(torch.Tensor, metaclass=_ParameterMeta):
     def __new__(cls, data=None, requires_grad=True):
@@ -369,36 +329,24 @@ def named_modules(
 
 ### 6.3 模块树遍历示例
 
+以一个有两个子模块的模型为例，点号左边是父模块名。树上的边表示包含关系，下面打印的行才表示遍历次序。
+
 ```mermaid
-graph TD
-    subgraph traversal["遍历顺序 - named_modules()"]
-        direction TB
-        M0["1 - Model (prefix='')"]
-        M1["2 - features (prefix='features')"]
-        M2["3 - features.0 (Conv2d)"]
-        M3["4 - features.1 (BatchNorm2d)"]
-        M4["5 - features.2 (ReLU)"]
-        M5["6 - classifier (prefix='classifier')"]
-        M6["7 - classifier.0 (Linear)"]
-        M7["8 - classifier.1 (ReLU)"]
+flowchart TD
+    M["model"] --> F["features"]
+    M --> C["classifier"]
+    F --> A["0 · Linear"]
+    F --> B["1 · ReLU"]
+    C --> D["0 · Linear"]
+```
 
-        M0 --> M1
-        M1 --> M2
-        M1 --> M3
-        M1 --> M4
-        M0 --> M5
-        M5 --> M6
-        M5 --> M7
-    end
-
-    style M0 fill:#4A90D9,color:#fff
-    style M1 fill:#50B5A9,color:#fff
-    style M2 fill:#F5A623,color:#fff
-    style M3 fill:#F5A623,color:#fff
-    style M4 fill:#F5A623,color:#fff
-    style M5 fill:#50B5A9,color:#fff
-    style M6 fill:#F5A623,color:#fff
-    style M7 fill:#F5A623,color:#fff
+```python
+from torch import nn
+model = nn.Module()
+model.features = nn.Sequential(nn.Linear(4, 2), nn.ReLU())
+model.classifier = nn.Sequential(nn.Linear(2, 1))
+print([name for name, _ in model.named_modules()])
+# ['', 'features', 'features.0', 'features.1', 'classifier', 'classifier.0']
 ```
 
 ### 6.4 children() vs modules()

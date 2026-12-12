@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 425 284" role="img" aria-labelledby="fa-roofline-title">
+  <title id="fa-roofline-title">A100 示例 · 两条上界取较低值</title>
+  <desc>横轴是每字节的运算数，纵轴是每秒浮点运算量。</desc>
+  <text x="15" y="29" class="diagram-title" text-anchor="start">A100 示例 · 两条上界取较低值</text>
+  <path class="edge" d="M58 51 V225 H400"/>
+  <path class="edge" d="M58 225 L214 69 H400"/>
+  <path class="lifeline" d="M214 69 V225 M58 69 H214"/>
+  <text x="71" y="59" class="number" text-anchor="start">TFLOP/s</text>
+  <text x="48" y="75" class="label" text-anchor="end">312</text>
+  <text x="58" y="246" class="label" text-anchor="middle">0</text>
+  <text x="214" y="246" class="label" text-anchor="middle">156</text>
+  <text x="398" y="267" class="number" text-anchor="end">FLOP/B</text>
+  <text x="303" y="57" class="label" text-anchor="middle">算力平台</text>
+  <text x="116" y="117" class="label" text-anchor="middle">带宽上界</text>
+  <g data-frame="0">
+    <title>强度 62 FLOP/B</title>
+    <desc>62 FLOP/B 乘 2 TB/s，带宽上界约 124 TFLOP/s。</desc>
+    <path class="lifeline" d="M120 225 V163"/>
+    <circle cx="120" cy="163" r="6" class="packet"/>
+    <text x="306" y="145" class="number" text-anchor="middle">62 FLOP/B</text>
+    <text x="306" y="174" class="number" text-anchor="middle">≤ 124 TFLOP/s</text>
+  </g>
+  <g data-frame="1" display="none">
+    <title>强度 156 FLOP/B</title>
+    <desc>两条上界相交于 312÷2=156 FLOP/B。</desc>
+    <path class="lifeline" d="M214 225 V69"/>
+    <circle cx="214" cy="69" r="6" class="packet"/>
+    <text x="306" y="145" class="number" text-anchor="middle">156 FLOP/B</text>
+    <text x="306" y="174" class="number" text-anchor="middle">≤ 312 TFLOP/s</text>
+  </g>
+  <g data-frame="2" display="none">
+    <title>强度 248 FLOP/B</title>
+    <desc>继续提高强度也无法突破本例给定的计算峰值。</desc>
+    <path class="lifeline" d="M306 225 V190 M306 118 V69"/>
+    <circle cx="306" cy="69" r="6" class="packet"/>
+    <text x="306" y="145" class="number" text-anchor="middle">248 FLOP/B</text>
+    <text x="306" y="174" class="number" text-anchor="middle">≤ 312 TFLOP/s</text>
+  </g>
+</svg>

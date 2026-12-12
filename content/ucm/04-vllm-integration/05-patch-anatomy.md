@@ -1,5 +1,6 @@
 ---
 title: "从 0.30.0 的混合状态问题读补丁"
+description: "区分同步加载标志缺失与共享、私有状态分发错误，按请求和 rank 找出未完成的依赖。"
 weight: 5
 ---
 
@@ -12,6 +13,8 @@ v0.9.1 发布记录里有两种不同的 GLM5.3 问题。GLM5.3-W8A8C8 在部分
 ## 同一逻辑块里的两类内容
 
 共享 MLA 缓存可以按共享策略传递；每个 rank 各自持有的 Mamba/KDA 状态需要对应 rank 的内容。将两者合成一次具有相同分发策略的任务会丢失这个区别。排查时记录缓存布局、各 rank 期待的目标张量和后端实际建立的 load 任务，再检查所有等待是否都有对应完成路径。[Connector 布局与任务构造](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/integration/vllm/ucm_connector.py)
+
+以下两张表用相同请求 R 对照两类问题。先判定调度器有没有把加载意图送出去，再问每个参与者有没有收到自己的状态。两个判断相互独立。
 
 ## 案例一：一个布尔标志出现在哪一步
 
@@ -26,6 +29,22 @@ v0.9.1 发布记录里有两种不同的 GLM5.3 问题。GLM5.3-W8A8C8 在部分
 ## 案例二：一个请求为什么需要两个加载任务
 
 HLA 直接加载路径先准备计划，然后将共享 MLA 的键段和 rank 私有状态的键段分开提交。对每段调用 `RankConsistencyManager.submit_load` 时传入各自的 `distribute_backend_load`，等待时通过与该任务关联的 Store 调用 `wait_load`。这意味着“是否分摊后端读取”是具体传输任务的属性；把配置存在全局会让本应私有读取的数据误用共享策略。[HLA 实现](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/integration/vllm/hla_connector.py) · [任务与 Store 的绑定](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/integration/vllm/rank_consistency.py)
+
+下面取两个 rank，假设一份共享的 MLA 段 S 和两份私有状态 P0、P1 都需要加载。
+
+{{< stateboard >}}
+title: "同一请求需要的三份数据"
+rows: ["数据段", "rank 0", "rank 1"]
+steps:
+  - title: "只核对共享段"
+    detail: "两个 rank 都能访问共享部分，并不能说明各自的私有状态已经就绪。"
+    cells: [["S", "P0", "P1"], ["可用", "待取", "·"], ["可用", "·", "待取"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "逐个匹配私有段"
+    detail: "P0 的目标属于 rank 0，P1 的目标属于 rank 1。要给各自的等待找到对应完成任务。"
+    cells: [["S", "P0", "P1"], ["可用", "可用", "·"], ["可用", "·", "可用"]]
+    focus: [[1, 1], [2, 2]]
+{{< /stateboard >}}
 
 ## 混合层的 forward 也要接上等待与保存
 

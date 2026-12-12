@@ -1,561 +1,105 @@
 ---
 title: "输出处理"
 weight: 5
+description: "从按请求排列的采样 ID 到 SSE 增量，分清核心的停止条件与前端的字符串匹配。"
 ---
 
-## 模型输出与用户看到的消息之间还有哪些状态
+假设请求 R7 先后得到可解码为 h、i 的两个 token，用户想在屏幕上看到 hi。引擎核心处理的是 ID 和生成进度，前端负责把每条请求的新增 ID 解码成文本，HTTP 层再把文本写进对应连接。它们各有自己的结束条件。
 
-调度器收回设备结果后，需要将各请求的新增 token 发给对应前端；OutputProcessor 按请求累积或解码输出，处理停止条件和增量输出。调试时先比 token ID，再比分词后的文本和 HTTP 结构。 [0.33.0 输出处理](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/output_processor.py)
+## 从批次找到 R7 的一行
 
-采样器返回 token ID。输出处理还要将它转换成文字、判断停止条件，并在流式请求中确定这一轮可以发送的增量。
-
----
-
-## 1. 输出处理在整体流程中的位置
-
-```mermaid
-graph LR
-    subgraph model_exec["模型执行"]
-        Sample[采样] --> SamplerOut[SamplerOutput]
-    end
-
-    subgraph output_processing["输出处理"]
-        SamplerOut --> Update[更新请求状态]
-        Update --> Check[检查停止条件]
-        Check --> Detok[Detokenize]
-        Detok --> Build[构建输出]
-    end
-
-    subgraph return_user["返回用户"]
-        Build --> Stream[流式返回]
-        Build --> Final[最终返回]
-    end
-```
-
----
-
-## 2. 输出数据结构
-
-### 2.1 SamplerOutput
+在 vLLM 0.33.0 中，[ModelRunnerOutput](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/outputs.py#L267-L282)用多个并行字段表示一个批次。读取时先找本批的行号，同一请求下一轮可能换行。
 
 ```python
-# vllm/v1/outputs.py
-
-@dataclass
-class SamplerOutput:
-    """采样器的输出"""
-
-    # 采样的 token IDs [num_requests, 1]
-    sampled_token_ids: torch.Tensor
-
-    # Logprobs 信息（可选）
-    logprobs_tensors: LogprobsTensors | None = None
-
-@dataclass
-class LogprobsTensors:
-    """Logprobs 张量"""
-
-    # Top-k token indices [num_tokens, num_logprobs + 1]
-    indices: torch.Tensor
-
-    # Top-k logprobs [num_tokens, num_logprobs + 1]
-    logprobs: torch.Tensor
-
-    # 采样 token 的排名 [num_tokens]
-    ranks: torch.Tensor
+req_ids = ["R8", "R7"]
+req_id_to_index = {rid: i for i, rid in enumerate(req_ids)}
+sampled_token_ids = [[31], [41]]
+assert sampled_token_ids[req_id_to_index["R7"]] == [41]
 ```
 
-### 2.2 ModelRunnerOutput
-
-```python
-# vllm/v1/outputs.py
-
-@dataclass
-class ModelRunnerOutput:
-    """ModelRunner 的输出"""
-
-    # 每个请求的采样结果
-    # Dict[request_id, SamplerOutput]
-    sampler_output: dict[str, SamplerOutput]
-
-    # 模型特定的输出（如 pooling embeddings）
-    model_output: Any | None = None
-```
-
-### 2.3 EngineCoreOutput
-
-```python
-# vllm/v1/engine/__init__.py
-
-@dataclass
-class EngineCoreOutput:
-    """EngineCore 的单个请求输出"""
-
-    request_id: str
-
-    # 新生成的 token IDs
-    new_token_ids: list[int]
-
-    # 完成原因（如果完成）
-    finish_reason: FinishReason | None = None
-
-    # 停止字符串（如果因停止字符串完成）
-    stop_str: str | None = None
-
-    # Logprobs 信息
-    new_logprobs: list[dict[int, Logprob]] | None = None
-
-@dataclass
-class EngineCoreOutputs:
-    """EngineCore 的批量输出"""
-
-    outputs: list[EngineCoreOutput]
-
-    # 完成的请求 IDs
-    finished_req_ids: set[str] | None = None
-```
-
-### 2.4 RequestOutput（最终用户输出）
-
-```python
-# vllm/outputs.py
-
-@dataclass
-class RequestOutput:
-    """用户可见的最终输出"""
-
-    request_id: str
-
-    # 原始 prompt
-    prompt: str | None
-    prompt_token_ids: list[int]
-
-    # 生成结果（可能多个，如 beam search）
-    outputs: list[CompletionOutput]
-
-    # 是否完成
-    finished: bool
-
-    # 指标
-    metrics: RequestMetrics | None = None
-
-@dataclass
-class CompletionOutput:
-    """单个生成序列的输出"""
-
-    index: int                    # 序列索引
-    text: str                     # 生成的文本
-    token_ids: list[int]          # 生成的 token IDs
-    cumulative_logprob: float | None  # 累积对数概率
-    logprobs: list[dict] | None   # 每个 token 的 logprobs
-    finish_reason: str | None     # 完成原因
-    stop_reason: str | int | None # 停止原因
-```
-
----
-
-## 3. 输出处理流程详解
-
-### 3.1 update_from_output() - 状态更新
-
-```python
-# vllm/v1/core/sched/scheduler.py
-
-def update_from_output(
-    self,
-    model_runner_output: ModelRunnerOutput,
-    sampler_output: SamplerOutput | None,
-    scheduler_output: SchedulerOutput,
-) -> EngineCoreOutputs:
-    """根据模型输出更新请求状态"""
-
-    outputs: list[EngineCoreOutput] = []
-
-    for req_id, req_output in model_runner_output.items():
-        request = self.requests[req_id]
-
-        # 1. 获取新生成的 token IDs
-        new_token_ids = req_output.sampled_token_ids.tolist()
-
-        # 2. 追加到请求
-        request.append_output_token_ids(new_token_ids)
-
-        # 3. 检查停止条件
-        finish_reason, stop_str = check_stop(request, self.max_model_len)
-
-        # 4. 处理完成的请求
-        if finish_reason is not None:
-            self._finish_request(request, finish_reason)
-
-        # 5. 构建输出
-        output = EngineCoreOutput(
-            request_id=req_id,
-            new_token_ids=new_token_ids,
-            finish_reason=finish_reason,
-            stop_str=stop_str,
-            new_logprobs=self._process_logprobs(req_output),
-        )
-        outputs.append(output)
-
-    return EngineCoreOutputs(outputs=outputs)
-```
-
-### 3.2 停止条件检查
-
-```python
-# vllm/v1/core/sched/utils.py
-
-def check_stop(
-    request: Request,
-    max_model_len: int,
-) -> tuple[FinishReason | None, str | None]:
-    """检查请求是否应该停止"""
-
-    # 1. 检查 EOS token
-    last_token_id = request.all_token_ids[-1]
-    if last_token_id == request.eos_token_id:
-        return FinishReason.STOP, None
-
-    # 2. 检查最大输出长度
-    if request.num_output_tokens >= request.max_tokens:
-        return FinishReason.LENGTH, None
-
-    # 3. 检查模型最大长度
-    if len(request.all_token_ids) >= max_model_len:
-        return FinishReason.LENGTH, None
-
-    # 4. 检查停止 token IDs
-    if request.stop_token_ids:
-        if last_token_id in request.stop_token_ids:
-            return FinishReason.STOP, None
-
-    # 5. 检查停止字符串
-    if request.stop_strings:
-        output_text = request.get_output_text()
-        for stop_str in request.stop_strings:
-            if stop_str in output_text:
-                return FinishReason.STOP, stop_str
-
-    return None, None  # 继续生成
-```
-
-### 3.3 流程图
-
-```mermaid
-flowchart TD
-    A[SamplerOutput] --> B[遍历每个请求]
-    B --> C[获取 new_token_ids]
-    C --> D[append_output_token_ids]
-    D --> E[check_stop]
-
-    E --> F{停止?}
-    F -->|EOS| G[finish_reason = STOP]
-    F -->|max_tokens| H[finish_reason = LENGTH]
-    F -->|stop_string| I[finish_reason = STOP<br/>stop_str = ...]
-    F -->|否| J[继续]
-
-    G --> K[_finish_request]
-    H --> K
-    I --> K
-
-    K --> L[释放 KV Cache]
-    L --> M[从 running 移除]
-
-    J --> N[构建 EngineCoreOutput]
-    M --> N
-
-    N --> O[EngineCoreOutputs]
-```
-
----
-
-## 4. Detokenization - 反向分词
-
-### 4.1 增量 Detokenize
-
-```python
-# vllm/v1/engine/detokenizer.py
-
-class IncrementalDetokenizer:
-    """增量反向分词器"""
-
-    def __init__(self, tokenizer: TokenizerLike, request: Request):
-        self.tokenizer = tokenizer
-        self.request = request
-
-        # 已解码的文本
-        self.output_text = ""
-
-        # 待解码的 token 缓冲区
-        self.token_buffer: list[int] = []
-
-        # 上一次的偏移量（用于流式输出）
-        self.prev_output_len = 0
-
-    def decode(self, new_token_ids: list[int]) -> str:
-        """解码新的 token，返回新增的文本"""
-
-        # 添加到缓冲区
-        self.token_buffer.extend(new_token_ids)
-
-        # 尝试解码
-        text = self.tokenizer.decode(
-            self.token_buffer,
-            skip_special_tokens=True,
-        )
-
-        # 检查是否有完整的字符
-        # （某些 token 可能是部分字符，需要等待后续 token）
-        if self._is_valid_utf8(text):
-            self.output_text = text
-            new_text = text[self.prev_output_len:]
-            self.prev_output_len = len(text)
-            return new_text
-
-        return ""
-```
-
-### 4.2 增量解码的必要性
-
-```
-Token IDs: [15496, 284, 262, 995, 0]
-
-逐个解码:
-15496 → "Hello"     ✓ 完整单词
-284   → " to"       ✓ 完整
-262   → " the"      ✓ 完整
-995   → " wor"      ？ 可能是 "world" 的一部分
-0     → "ld"        ✓ 完成 "world"
-
-增量解码会等待 995+0 一起解码为 " world"
-而不是输出 " wor" 然后 "ld"
-```
-
----
-
-## 5. 流式输出
-
-### 5.1 流式输出架构
+41 是教学 ID，实际含义取决于分词器。每一行都是一个列表。普通生成通常得到一个 ID，投机验证可能提交多个。中间预填充也可能还没有新输出。
+
+| 观察层 | 观察什么 | 说明 |
+|---|---|---|
+| 模型执行侧 | req_id_to_index、sampled_token_ids | 本轮哪一行属于 R7 |
+| 调度器与 EngineCoreOutput | request_id、new_token_ids、finish_reason | 哪些 ID 被提交，请求是否已在核心结束 |
+| 输出处理器 | 每请求反分词状态、停止原因、返回形式 | 哪些文本已经可以发送 |
+| HTTP 聊天端点 | delta.content、finish_reason | 客户端看到哪一段新增内容 |
+
+## 两个地方都可以结束生成
+
+[调度器的 check_stop](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/core/sched/utils.py#L98-L140)返回布尔值，并更新请求状态。沿普通文本路径看，先判断 EOS，再检查配置的停止 ID，然后检查最大上下文或输出长度。若同一个新 ID 既是停止 ID 又恰好达到长度上限，前面的停止判断已经返回。重复检测等其余条件单独处理。
+
+[前端 OutputProcessor](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/output_processor.py#L818-L833)把新增 ID 交给反分词器，在文本层面检查停止字符串。假设要在 `END` 处停下且不把它显示出来，字符串可能被拆成多轮。为了避免先把 E 或 EN 发给用户又无法收回，[反分词器](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/detokenizer.py#L76-L90)会预留最长停止串长度减一的字符。
+
+{{< stateboard >}}
+title: "停止字符串跨越三轮"
+rows: ["已解码", "可见累计", "待定尾部"]
+steps:
+  - title: "第一轮得到 hiE"
+    detail: "只配置 END 且要求隐藏停止串，预留末尾两个字符。"
+    cells: [["hiE"], ["h"], ["iE"]]
+    focus: [[2, 0]]
+  - title: "第二轮追加 N"
+    detail: "尾部 EN 仍可能成为停止串，本次新增可发送文本为 i。"
+    cells: [["hiEN"], ["hi"], ["EN"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "第三轮追加 D"
+    detail: "匹配 END 后裁掉停止串，已发送的 hi 不变。这里第一行显示裁剪前的候选。"
+    cells: [["hiEND"], ["hi"], ["·"]]
+    focus: [[0, 0], [1, 0]]
+{{< /stateboard >}}
+
+若前端先识别出终止条件而引擎还在运行，输出处理器会[记录需要取消的请求](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/engine/output_processor.py#L869-L893)。因此 HTTP 的 stop 可能来自文本检查。核对时同时记录最后一个 ID 和停止原因。
+
+## 不设停止字符串时，两次增量怎样送达
 
 {{< trace >}}
-title: 两个 token 写进同一个响应流
-actors: ["EngineCore", "输出处理", "HTTP", "客户端"]
+title: "两个 token 写进同一个响应流"
+actors: ["核心", "输出处理", "HTTP", "客户端"]
 steps:
   - from: 0
     to: 1
-    label: "R7 得到 h"
-    detail: "引擎结果带着 R7 的请求标识和新增 token。"
+    label: "R7 的首个 ID"
+    detail: "调度器已经按 R7 的行取出第一个 ID。"
   - from: 1
     to: 2
-    label: "解码 h"
-    detail: "前端把可见文本写进 R7 的增量对象。"
+    label: "解码出 h"
+    detail: "前端找到 R7 的解码状态，得到第一段可发送文本。"
   - from: 2
     to: 3
-    label: "发送第一段"
-    detail: "客户端收到 delta，其中只含本次新增文本。"
+    label: "发送 h"
+    detail: "客户端将新内容追加到本地缓冲。"
   - from: 0
     to: 1
-    label: "R7 得到 i"
-    detail: "下一轮带来第二个输出，输出处理器仍使用 R7 的已有解码状态。"
+    label: "R7 的下一 ID"
+    detail: "下一轮 R7 在批次中的行号可能改变。"
+  - from: 1
+    to: 2
+    label: "解码出 i"
+    detail: "仍然沿用 R7 的解码状态，只送新增部分。"
+  - from: 2
+    to: 3
+    label: "发送 i"
+    detail: "客户端现在累计得到了 hi。"
   - from: 2
     to: 3
     label: "结束事件"
-    detail: "流依次送出后续增量和终止标记，客户端拼出 hi。"
+    detail: "本例达到两个输出的长度上限，随后服务端结束这条流。"
 {{< /trace >}}
 
-### 5.2 Server-Sent Events (SSE) 格式
+下面是省略无关字段的 SSE 数据。使用[聊天端点](/vllm/04-code-walkthrough/01-entry-points/)时按事件边界解析，不要假设一次网络读取恰好对应一个 token。
 
-```python
-# 流式响应示例
-async def stream_response():
-    async for output in engine.generate_stream(prompt, params):
-        yield f"data: {json.dumps(output)}\n\n"
+```text
+data: {"choices":[{"delta":{"content":"h"}}]}
 
-    yield "data: [DONE]\n\n"
-```
+data: {"choices":[{"delta":{"content":"i"}}]}
 
-**实际输出示例：**
-
-```
-data: {"id":"chatcmpl-xxx","choices":[{"delta":{"content":"Hello"}}]}
-
-data: {"id":"chatcmpl-xxx","choices":[{"delta":{"content":" there"}}]}
-
-data: {"id":"chatcmpl-xxx","choices":[{"delta":{"content":"!"}}]}
-
-data: {"id":"chatcmpl-xxx","choices":[{"delta":{},"finish_reason":"stop"}]}
+data: {"choices":[{"delta":{},"finish_reason":"length"}]}
 
 data: [DONE]
 ```
 
----
+当输入 token 只覆盖一个 UTF-8 字符的一部分时，反分词也可能暂时得不到新增文本。可以用[字节分片示例](/sglang/02-core-architecture/07-detokenizer/)理解这个现象。两种框架的具体状态字段各自独立。
 
-## 6. Logprobs 处理
-
-### 6.1 Logprobs 数据结构
-
-```python
-@dataclass
-class Logprob:
-    """单个 token 的 logprob 信息"""
-
-    logprob: float           # 对数概率
-    rank: int | None         # 在词表中的排名
-    decoded_token: str       # 解码后的文本
-
-# Dict[token_id, Logprob]
-```
-
-### 6.2 Logprobs 处理流程
-
-```python
-def _process_logprobs(
-    self,
-    sampler_output: SamplerOutput,
-) -> list[dict[int, Logprob]] | None:
-    """处理 logprobs 输出"""
-
-    if sampler_output.logprobs_tensors is None:
-        return None
-
-    tensors = sampler_output.logprobs_tensors
-    result = []
-
-    for i in range(tensors.indices.shape[0]):
-        token_logprobs = {}
-
-        # 获取 top-k token IDs 和 logprobs
-        for j in range(tensors.indices.shape[1]):
-            token_id = tensors.indices[i, j].item()
-            logprob = tensors.logprobs[i, j].item()
-
-            # 解码 token
-            decoded = self.tokenizer.decode([token_id])
-
-            token_logprobs[token_id] = Logprob(
-                logprob=logprob,
-                rank=j if j > 0 else tensors.ranks[i].item(),
-                decoded_token=decoded,
-            )
-
-        result.append(token_logprobs)
-
-    return result
-```
-
----
-
-## 7. 输出格式化
-
-### 7.1 OpenAI 兼容格式
-
-```python
-# vllm/entrypoints/openai/chat_completion/protocol.py
-
-class ChatCompletionResponse(BaseModel):
-    """OpenAI Chat Completion 响应格式"""
-
-    id: str
-    object: str = "chat.completion"
-    created: int
-    model: str
-    choices: list[ChatCompletionResponseChoice]
-    usage: UsageInfo
-
-class ChatCompletionResponseChoice(BaseModel):
-    index: int
-    message: ChatMessage
-    finish_reason: str | None
-    logprobs: ChoiceLogprobs | None
-
-class ChatMessage(BaseModel):
-    role: str
-    content: str
-```
-
-### 7.2 格式转换
-
-```python
-def create_chat_completion_response(
-    request_output: RequestOutput,
-    model_name: str,
-) -> ChatCompletionResponse:
-    """将 RequestOutput 转换为 OpenAI 格式"""
-
-    choices = []
-    for i, output in enumerate(request_output.outputs):
-        choice = ChatCompletionResponseChoice(
-            index=i,
-            message=ChatMessage(
-                role="assistant",
-                content=output.text,
-            ),
-            finish_reason=output.finish_reason,
-            logprobs=_convert_logprobs(output.logprobs),
-        )
-        choices.append(choice)
-
-    return ChatCompletionResponse(
-        id=f"chatcmpl-{request_output.request_id}",
-        created=int(time.time()),
-        model=model_name,
-        choices=choices,
-        usage=UsageInfo(
-            prompt_tokens=len(request_output.prompt_token_ids),
-            completion_tokens=sum(len(o.token_ids) for o in request_output.outputs),
-            total_tokens=...,
-        ),
-    )
-```
-
----
-
-## 8. 输出处理完整流程图
-
-```mermaid
-flowchart TD
-    subgraph engine_core["EngineCore"]
-        SO[SamplerOutput] --> UO[update_from_output]
-        UO --> CS[check_stop]
-        CS --> ECO[EngineCoreOutput]
-    end
-
-    subgraph llm_engine["LLMEngine"]
-        ECO --> DT[Detokenize]
-        DT --> PL[Process Logprobs]
-        PL --> RO[RequestOutput]
-    end
-
-    subgraph api_server["API Server"]
-        RO --> FMT[格式化]
-        FMT --> |非流式| JSON[JSON Response]
-        FMT --> |流式| SSE[SSE Events]
-    end
-
-    subgraph user["用户"]
-        JSON --> User1[完整响应]
-        SSE --> User2[增量响应]
-    end
-```
-
----
-
-## 9. 代码位置速查
-
-| 组件 | 文件 | 关键类/函数 |
-|-----|------|------------|
-| 输出数据结构 | `vllm/v1/outputs.py` | `SamplerOutput`, `ModelRunnerOutput` |
-| EngineCore 输出 | `vllm/v1/engine/__init__.py` | `EngineCoreOutput` |
-| 用户输出 | `vllm/outputs.py` | `RequestOutput`, `CompletionOutput` |
-| 状态更新 | `vllm/v1/core/sched/scheduler.py` | `update_from_output()` |
-| 停止检查 | `vllm/v1/core/sched/utils.py` | `check_stop()` |
-| Detokenizer | `vllm/v1/engine/detokenizer.py` | `IncrementalDetokenizer` |
-| OpenAI 格式 | `vllm/entrypoints/openai/chat_completion/protocol.py` | `ChatCompletionResponse` |
-
----
-
-## 导航
-
-- 上一篇：[采样过程分析](04-sampling.md)
-- 下一篇：[请求完整生命周期](06-request-lifecycle.md)
-- [返回目录](/vllm/00-overview/overview/)
+[回到请求生命周期](/vllm/04-code-walkthrough/06-request-lifecycle/)，把首个模型结果、首个 HTTP 事件和首个非空文本分开计时。

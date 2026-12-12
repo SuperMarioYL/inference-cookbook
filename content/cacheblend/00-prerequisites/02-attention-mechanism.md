@@ -1,127 +1,46 @@
 ---
 title: "注意力机制深度解析"
+description: "通过一行手算、两种因果边界与可运行的多头注意力，理解历史位置如何影响新的查询。"
 weight: 2
 ---
 
-手册前面加了一段检索材料，手册里的词就能读到这段新上文。沿 Q、K、V 的计算过程可以看到这种变化怎样进入注意力。
+手册的第三个位置能读到前两个位置以及自己。它先用查询 Q 与三个键 K 打分，用 softmax 将分数转为权重，再把三个值 V 按权重相加。先算一个输出分量，就能知道新上文在哪里影响了结果。
 
----
-
-
-## 1. Scaled Dot-Product Attention
-
-### 1.1 计算公式
-
-$$
-\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right) V
-$$
-
-### 1.2 计算步骤分解
+## 手算第三个位置
 
 {{< stateboard >}}
-title: "第三个词怎样读前面三个位置"
-rows: ["位置", "权重", "值"]
+title: "把三个分数变成一个输出"
+rows: ["位置", "缩放后", "指数", "权重", "V", "贡献"]
 steps:
-  - title: "计算分数"
-    detail: "把第三个词的 Q 与三个 K 做点积。"
-    cells:
-      - ["1", "2", "3"]
-      - ["待算", "待算", "待算"]
-      - ["V1", "V2", "V3"]
-    focus: [[0, 2]]
-  - title: "归一化"
-    detail: "假设缩放后的分数为 0、0、ln 2，softmax 给出三个权重。"
-    cells:
-      - ["1", "2", "3"]
-      - ["¼", "¼", "½"]
-      - ["V1", "V2", "V3"]
-    focus: [[1, 0], [1, 1], [1, 2]]
-  - title: "加权求和"
-    detail: "输出包含 V1 和 V2 各四分之一，加上 V3 的二分之一。"
-    cells:
-      - ["1", "2", "3"]
-      - ["¼", "¼", "½"]
-      - ["¼V1", "¼V2", "½V3"]
-    focus: [[2, 0], [2, 1], [2, 2]]
+  - title: "按列打分"
+    detail: "三个键来自三个不同位置，缩放后的分数给定为 0、0、ln 2。这里仅看 V 的一个分量。"
+    cells: [["1", "2", "3"], ["0", "0", "ln 2"], ["·", "·", "·"], ["·", "·", "·"], ["2", "4", "6"], ["·", "·", "·"]]
+    focus: [[1, 2]]
+  - title: "沿行归一化"
+    detail: "三个分数的指数为 1、1、2，除以总和 4。权重和为 1。"
+    cells: [["1", "2", "3"], ["0", "0", "ln 2"], ["1", "1", "2"], ["¼", "¼", "½"], ["2", "4", "6"], ["·", "·", "·"]]
+    focus: [[3, 0], [3, 1], [3, 2]]
+  - title: "得到 4.5"
+    detail: "逐列计算权重与 V 的乘积，再沿行相加。0.5 + 1 + 3 = 4.5。"
+    cells: [["1", "2", "3"], ["0", "0", "ln 2"], ["1", "1", "2"], ["¼", "¼", "½"], ["2", "4", "6"], ["0.5", "1", "3"]]
+    focus: [[5, 0], [5, 1], [5, 2]]
 {{< /stateboard >}}
 
-### 1.3 为什么要缩放？
+对一个头，若查询有 m 行、键有 n 行，每个键的维度为 d，则 $QK^\top$ 的形状是 m×n。用 $\sqrt{d}$ 缩放点积可以控制分数幅度。加上表示可见性的偏置 M 后，每行独立归一化。
 
-缩放因子 $\sqrt{d_k}$ 的作用是防止点积值过大导致 softmax 进入饱和区：
+$$
+P = \operatorname{softmax}\left(QK^\top/\sqrt{d} + M\right),\qquad O = PV .
+$$
 
-| 维度 $d_k$ | 无缩放的点积范围 | 缩放后范围 |
-|-----------|----------------|----------|
-| 64 | [-64, 64] | [-8, 8] |
-| 128 | [-128, 128] | [-11.3, 11.3] |
-| 256 | [-256, 256] | [-16, 16] |
+## 两种容易混淆的跨段关系
 
-当点积值过大时，softmax 的梯度会接近 0，导致训练困难。
+| 场景 | Q 从哪里来 | K、V 从哪里来 |
+|---|---|---|
+| 普通因果自注意力 | 当前序列的一个位置 | 同一序列的可见位置 |
+| 编码器与解码器之间的交叉注意力 | 解码器 | 另一条输入经过编码器后的输出 |
+| CacheBlend 论文讨论的跨文档注意力 | 手册 M 中的一个位置 | 同一提示中可见的 R 与 M |
 
-### 1.4 维度分析
-
-假设：
-- Batch size: $B$
-- Sequence length: $S$
-- Hidden size: $H$
-- Number of heads: $N$
-- Head dimension: $d = H / N$
-
-各张量维度：
-
-| 张量 | 维度 | 说明 |
-|-----|------|------|
-| $Q$ | $[B, N, S, d]$ | Query |
-| $K$ | $[B, N, S, d]$ | Key |
-| $V$ | $[B, N, S, d]$ | Value |
-| $QK^T$ | $[B, N, S, S]$ | 注意力分数 |
-| Attention Weights | $[B, N, S, S]$ | Softmax 后的权重 |
-| Output | $[B, N, S, d]$ | 加权求和结果 |
-
----
-
-## 2. Self-Attention vs Cross-Attention
-
-### 2.1 Self-Attention（自注意力）
-
-在 Self-Attention 中，Q、K、V 都来自**同一个输入序列**：
-
-```mermaid
-graph TB
-    subgraph "Self-Attention"
-        X["Input X"] --> Q["Q = X @ W_Q"]
-        X --> K["K = X @ W_K"]
-        X --> V["V = X @ W_V"]
-        Q --> Attn["Attention"]
-        K --> Attn
-        V --> Attn
-        Attn --> Out["Output"]
-    end
-```
-
-**用途**: 建模序列内部的依赖关系
-
-### 2.2 Cross-Attention（交叉注意力）
-
-在 Cross-Attention 中，Q 来自一个序列，K 和 V 来自**另一个序列**：
-
-```mermaid
-graph TB
-    subgraph "Cross-Attention"
-        Dec["Decoder Input"] --> Q["Q = Dec @ W_Q"]
-        Enc["Encoder Output"] --> K["K = Enc @ W_K"]
-        Enc --> V["V = Enc @ W_V"]
-        Q --> Attn["Attention"]
-        K --> Attn
-        V --> Attn
-        Attn --> Out["Output"]
-    end
-```
-
-**用途**: Encoder-Decoder 架构中，Decoder 关注 Encoder 的输出
-
-### 2.3 CacheBlend 中的 Cross-Attention
-
-在 RAG 场景中，当多个文本块（chunks）拼接时：
+最后一行依然在运行因果自注意力。把 R 放到 M 的前面，会为后者增加可见的列。
 
 {{< stateboard >}}
 title: "把检索结果放到手册之前"
@@ -147,166 +66,44 @@ steps:
     focus: [[1, 0], [1, 1]]
 {{< /stateboard >}}
 
-后一段的 token 可以读到前一段。给两段文字单独计算 KV 再拼接，就少算了这部分上下文。
+## 先决定可见列，再归一化
 
----
+序列 A、B、C、D 中，查询 C 可以读 A、B、C。若四个分数本来都是 0，因果掩码会在 softmax 之前把 D 排除。下表中的 0 有两种含义，先看所在行。
 
-## 3. Causal Attention Mask
+| 查询 C | A | B | C | D |
+|---|---:|---:|---:|---:|
+| 原分数 | 0 | 0 | 0 | 0 |
+| 加性偏置 | 0 | 0 | 0 | −∞ |
+| 指数 | 1 | 1 | 1 | 0 |
+| 最终权重 | 1/3 | 1/3 | 1/3 | 0 |
 
-### 3.1 为什么需要因果掩码？
-
-在自回归生成中，位置 $i$ 的 token 只能看到位置 $\leq i$ 的 token：
-
-```
-Token:     [A]  [B]  [C]  [D]
-Position:   0    1    2    3
-
-A 可以看到: [A]
-B 可以看到: [A, B]
-C 可以看到: [A, B, C]
-D 可以看到: [A, B, C, D]
-```
-
-### 3.2 掩码矩阵
-
-因果掩码是一个下三角矩阵：
-
-```
-     A   B   C   D
-A  [ 0, -∞, -∞, -∞ ]
-B  [ 0,  0, -∞, -∞ ]
-C  [ 0,  0,  0, -∞ ]
-D  [ 0,  0,  0,  0 ]
-```
-
-### 3.3 实现代码
-
-```python
-def create_causal_mask(seq_len, device):
-    """创建因果掩码"""
-    # 创建上三角矩阵，对角线以上为 True
-    mask = torch.triu(torch.ones(seq_len, seq_len, device=device), diagonal=1)
-    # 将 True 转换为 -inf
-    mask = mask.masked_fill(mask == 1, float('-inf'))
-    return mask
-
-# 使用示例
-seq_len = 4
-mask = create_causal_mask(seq_len, 'cuda')
-# tensor([[  0., -inf, -inf, -inf],
-#         [  0.,   0., -inf, -inf],
-#         [  0.,   0.,   0., -inf],
-#         [  0.,   0.,   0.,   0.]])
-```
-
-### 3.4 CacheBlend 中的特殊掩码
-
-作者原型的 xFormers 路径使用 `LowerTriangularFromBottomRightMask`。当 Q 的行数少于 K 的列数时，掩码把可见边界对齐到右下角。下面用 2 行 Q、4 列 K 展示每一行实际能看见哪些列。
+作者原型在检查层压紧查询，用 [xFormers 的右下对齐掩码](https://github.com/YaoJiayi/CacheBlend/blob/55ad02675939f783a38d579393527d218a7fd581/vllm_blend/vllm/attention/backends/xformers.py#L210-L222)。2 行 Q 与 4 列 K 的第一行读到哪一列，取决于矩形尺寸。把查询原位置从 2、3 换成 1、3，观察第三帧。
 
 {{< mechanism "cacheblend-causal-corner" >}}
 
----
-
-## 4. 注意力的计算复杂度
-
-### 4.1 时间复杂度
-
-| 操作 | 复杂度 | 说明 |
-|------|-------|------|
-| $QK^T$ | $O(S^2 \cdot d)$ | 矩阵乘法 |
-| Softmax | $O(S^2)$ | 逐元素操作 |
-| $\text{Attn} \cdot V$ | $O(S^2 \cdot d)$ | 矩阵乘法 |
-| **总计** | $O(S^2 \cdot d)$ | 二次复杂度 |
-
-### 4.2 空间复杂度
-
-| 张量 | 大小 | 说明 |
-|-----|------|------|
-| Attention Scores | $O(B \cdot N \cdot S^2)$ | 存储注意力矩阵 |
-| KV Cache | $O(B \cdot L \cdot S \cdot d)$ | 存储所有层的 KV |
-
-### 4.3 瓶颈分析
-
-```mermaid
-graph LR
-    subgraph "计算瓶颈"
-        A["短序列 (S<1K)"] --> B["计算受限<br>GPU 利用率高"]
-        C["长序列 (S>10K)"] --> D["内存受限<br>KV Cache 成为瓶颈"]
-    end
-```
-
-**CacheBlend 的价值**: 在长序列 RAG 场景中，通过选择性重计算减少 Prefill 延迟。
-
----
-
-## 5. 注意力稀疏性
-
-### 5.1 什么是注意力稀疏性？
-
-实验观察：在大多数情况下，注意力权重集中在少数 token 上。
-
-```mermaid
-graph TB
-    subgraph "注意力权重分布"
-        A["Token 1: 0.01"]
-        B["Token 2: 0.02"]
-        C["Token 3: 0.85"]
-        D["Token 4: 0.10"]
-        E["Token 5: 0.02"]
-
-        style C fill:#90EE90
-    end
-```
-
-### 5.2 量化度量
-
-注意力稀疏度定义：
-
-$$
-\text{Sparsity}(A, \epsilon) = \frac{|\{(i,j): A_{ij} < \epsilon\}|}{n^2}
-$$
-
-实际测量结果：
-
-| 阈值 $\epsilon$ | 稀疏度 |
-|----------------|-------|
-| 0.01 | 90-95% |
-| 0.001 | 85-90% |
-| 0.0001 | 75-85% |
-
-### 5.3 稀疏性的来源
-
-1. **Softmax 的特性**: Softmax 会放大大值，压制小值
-2. **位置偏好**: 模型倾向于关注特定位置（如开头、结尾）
-3. **语义结构**: 自然语言中只有少数 token 携带关键信息
-
-### 5.4 对 CacheBlend 的启示
-
-注意力稀疏性意味着：
-- **大多数 token 对注意力输出贡献很小**
-- **只需要精确计算少数关键 token 的 KV**
-- **这是 HKVD Token 选择策略的理论基础**
+这个掩码没有接收逐行的原 token 下标。若需要严格按原位置构造因果边界，可以用下面的 CPU 例子对照原位置和右对齐的区别。
 
 ```python
-# 注意力稀疏性验证代码
-def analyze_attention_sparsity(attn_weights, thresholds=[0.01, 0.001, 0.0001]):
-    """分析注意力矩阵的稀疏性"""
-    results = {}
-    total_elements = attn_weights.numel()
+import torch
 
-    for thresh in thresholds:
-        sparse_count = (attn_weights < thresh).sum().item()
-        sparsity = sparse_count / total_elements
-        results[thresh] = sparsity
-
-    return results
+keys = torch.arange(4)
+positions = torch.tensor([1, 3])
+original = keys[None, :] <= positions[:, None]
+aligned = keys[None, :] <= (torch.arange(2) + 4 - 2)[:, None]
+assert original.sum(1).tolist() == [2, 4]
+assert aligned.sum(1).tolist() == [3, 4]
+assert (aligned & ~original).nonzero().tolist() == [[0, 2]]
 ```
 
----
+## 少算几行，能省什么
 
-## 6. 从零实现注意力机制
+只看注意力的两次矩阵乘法，若 Q、K、V 的每头维度都是 d，密集打分和加权的工作量都与 m×n×d 同阶。把 Q 从 4 行压到 2 行，可以少算一半的分数位置，仍有 4 列 KV。若读取或选择候选花费较大，[端到端时间](../03-system-design/04-pipeline-optimization.md)不会按行数等比例下降。
 
-### 6.1 完整实现
+权重是否集中也不足以决定哪些文档位置该重算。例如五个权重为 0.01、0.02、0.85、0.10、0.02，第三项占 85%。若第三项的新旧 V 恰好相同，它的 V 差值分数为 0。比较[高偏差位置](../02-theory/02-mathematical-foundations.md)时必须另取一份参考。
+
+## 在 CPU 上验证整段和逐步计算
+
+下面是单层 PyTorch 参考实现。这里传给 `masked_fill` 的布尔值 True 表示遮蔽，与上一例表示可见的布尔值相反。示例不加位置编码，追加缓存使用拼接，便于检查每一行。
 
 ```python
 import torch
@@ -386,7 +183,7 @@ class MultiHeadSelfAttention(torch.nn.Module):
         """
         Args:
             hidden_states: [batch, seq_len, hidden_size]
-            attention_mask: [batch, 1, seq_len, seq_len]
+            attention_mask: 可广播至 [batch, heads, seq_len, past_len + seq_len]
             use_cache: 是否返回 KV Cache
             past_kv: (past_key, past_value) 之前缓存的 KV
 
@@ -431,86 +228,17 @@ class MultiHeadSelfAttention(torch.nn.Module):
         x = x.view(batch_size, -1, self.num_heads, self.head_dim)
         return x.transpose(1, 2)
 
-
-# 使用示例
-def demo_attention():
-    batch_size = 2
-    seq_len = 10
-    hidden_size = 256
-    num_heads = 8
-
-    # 创建模型
-    attn = MultiHeadSelfAttention(hidden_size, num_heads)
-
-    # 创建输入
-    x = torch.randn(batch_size, seq_len, hidden_size)
-
-    # 创建因果掩码
-    mask = torch.triu(torch.ones(seq_len, seq_len), diagonal=1).bool()
-    mask = mask.unsqueeze(0).unsqueeze(0)  # [1, 1, seq, seq]
-
-    # 前向传播
-    output, (key, value) = attn(x, attention_mask=mask, use_cache=True)
-
-    print(f"Input shape: {x.shape}")
-    print(f"Output shape: {output.shape}")
-    print(f"KV Cache shapes: K={key.shape}, V={value.shape}")
-
-if __name__ == "__main__":
-    demo_attention()
+torch.manual_seed(7)
+attn = MultiHeadSelfAttention(hidden_size=8, num_heads=2).eval()
+x = torch.randn(1, 4, 8)
+blocked = torch.ones(4, 4, dtype=torch.bool).triu(1)
+with torch.no_grad():
+    whole = attn(x, attention_mask=blocked)
+    first, kv = attn(x[:, :3], attention_mask=blocked[:3, :3], use_cache=True)
+    last, full_kv = attn(x[:, 3:], past_kv=kv, use_cache=True)
+torch.testing.assert_close(first, whole[:, :3])
+torch.testing.assert_close(last, whole[:, 3:])
+assert full_kv[0].shape == (1, 2, 4, 4)
 ```
 
-### 6.2 KV Cache 的使用
-
-```python
-def generate_with_kv_cache(model, prompt_tokens, max_new_tokens=100):
-    """使用 KV Cache 进行自回归生成"""
-
-    # Prefill 阶段：处理 prompt
-    hidden = model.embed(prompt_tokens)  # [1, prompt_len, hidden]
-    output, kv_cache = model.attention(hidden, use_cache=True)
-
-    # Decode 阶段：逐 token 生成
-    generated = []
-    for _ in range(max_new_tokens):
-        # 只处理最后一个 token
-        last_hidden = hidden[:, -1:, :]  # [1, 1, hidden]
-
-        # 使用缓存的 KV
-        output, kv_cache = model.attention(
-            last_hidden,
-            use_cache=True,
-            past_kv=kv_cache
-        )
-
-        # 预测下一个 token
-        next_token = model.lm_head(output[:, -1, :]).argmax(dim=-1)
-        generated.append(next_token)
-
-        # 更新 hidden（仅用于下一次迭代的 embedding）
-        hidden = model.embed(next_token.unsqueeze(1))
-
-        if next_token == EOS_TOKEN:
-            break
-
-    return generated
-```
-
----
-
-## 总结
-
-1. **Scaled Dot-Product Attention**: 基础计算公式和维度分析
-2. **Self-Attention vs Cross-Attention**: CacheBlend 关注的核心问题
-3. **Causal Mask**: 自回归生成的必要条件
-4. **计算复杂度**: 长序列的瓶颈分析
-5. **注意力稀疏性**: HKVD Token 选择的理论基础
-
-这些概念是理解 CacheBlend 如何通过选择性重计算来恢复 Cross-Attention 的基础。
-
----
-
-## 下一步
-
-- [LLM 推理流程](./03-llm-inference.md)
-- [KV Cache 基础原理](./04-kv-cache-fundamentals.md)
+最后一次调用只有一个最新位置，所有键都可见。若一次追加多个位置，仍要遮住新片段中相对当前查询位于未来的列。下一篇跟着[生成的第一个 token](./03-llm-inference.md)看模型何时留下这些 KV。

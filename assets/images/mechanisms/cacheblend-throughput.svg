@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 408 378" role="img" aria-labelledby="cacheblend-throughput-title">
+  <title id="cacheblend-throughput-title">同一延迟下能服务多少请求</title>
+  <desc>沿 200 毫秒的水平线找到三条示意曲线的交点，再向下读取吞吐。</desc>
+  <text x="14" y="28" class="diagram-title" text-anchor="start">同一延迟下能服务多少请求</text>
+  <text x="14" y="57" class="note" text-anchor="start">纵轴为首 token 延迟（ms），教学数据</text>
+  <path d="M55 74 V282 H387" class="edge"/>
+  <text x="44" y="287" class="note" text-anchor="end">0</text>
+  <text x="44" y="222" class="note" text-anchor="end">100</text>
+  <path d="M55 217 H382" class="lifeline"/>
+  <text x="44" y="157" class="note" text-anchor="end">200</text>
+  <path d="M55 152 H382" class="lifeline"/>
+  <text x="44" y="92" class="note" text-anchor="end">300</text>
+  <path d="M55 87 H382" class="lifeline"/>
+  <path d="M95 282 v4" class="edge"/>
+  <text x="95" y="305" class="note" text-anchor="middle">1</text>
+  <path d="M135 282 v4" class="edge"/>
+  <text x="135" y="305" class="note" text-anchor="middle">2</text>
+  <path d="M175 282 v4" class="edge"/>
+  <text x="175" y="305" class="note" text-anchor="middle">3</text>
+  <path d="M215 282 v4" class="edge"/>
+  <text x="215" y="305" class="note" text-anchor="middle">4</text>
+  <path d="M255 282 v4" class="edge"/>
+  <text x="255" y="305" class="note" text-anchor="middle">5</text>
+  <path d="M295 282 v4" class="edge"/>
+  <text x="295" y="305" class="note" text-anchor="middle">6</text>
+  <path d="M335 282 v4" class="edge"/>
+  <text x="335" y="305" class="note" text-anchor="middle">7</text>
+  <path d="M375 282 v4" class="edge"/>
+  <text x="375" y="305" class="note" text-anchor="middle">8</text>
+  <text x="216" y="331" class="subhead" text-anchor="middle">每秒完成的请求数</text>
+  <path d="M75 191 L135 152 L175 87" class="edge"/>
+  <path d="M95 198 L175 152 L235 87" class="edge" stroke-dasharray="9 4"/>
+  <path d="M175 210 L295 152 L355 87" class="edge" stroke-dasharray="3 4"/>
+  <text x="165" y="77" class="subhead" text-anchor="middle">全算</text>
+  <text x="235" y="77" class="subhead" text-anchor="middle">前缀</text>
+  <text x="352" y="77" class="subhead" text-anchor="middle">融合</text>
+  <g data-frame="0">
+    <title>固定同一延迟</title>
+    <desc>三条折线均为教学数据。先定 200 ms，从纵轴沿水平线向右找交点。</desc>
+    <path d="M55 152 H382" class="time-cursor"/>
+    <text x="14" y="361" class="note" text-anchor="start">在 200 ms 处查三条曲线。</text>
+  </g>
+  <g data-frame="1" display="none">
+    <title>读出两个基准</title>
+    <desc>完整重算与前缀缓存对应每秒 2 和 3 个请求。两种分母不能混在一起。</desc>
+    <path d="M55 152 H382" class="time-cursor"/>
+    <path d="M135 159 V278" class="edge" stroke-dasharray="4 4"/>
+    <circle cx="135" cy="152" r="5" class="time-cursor"/>
+    <rect x="119" y="238" width="32" height="29" rx="4" class="fresh"/>
+    <text x="135.0" y="257.5" class="number" text-anchor="middle">2</text>
+    <path d="M175 159 V278" class="edge" stroke-dasharray="4 4"/>
+    <circle cx="175" cy="152" r="5" class="time-cursor"/>
+    <rect x="159" y="238" width="32" height="29" rx="4" class="fresh"/>
+    <text x="175.0" y="257.5" class="number" text-anchor="middle">3</text>
+    <text x="14" y="361" class="note" text-anchor="start">全算每秒 2 个，前缀每秒 3 个。</text>
+  </g>
+  <g data-frame="2" display="none">
+    <title>再比较融合</title>
+    <desc>融合在 200 ms 处对应每秒 6 个请求。相对前两种方式的吞吐分别是 3 倍与 2 倍。</desc>
+    <path d="M55 152 H382" class="time-cursor"/>
+    <path d="M135 159 V278" class="edge" stroke-dasharray="4 4"/>
+    <circle cx="135" cy="152" r="5" class="time-cursor"/>
+    <rect x="119" y="238" width="32" height="29" rx="4" class="fresh"/>
+    <text x="135.0" y="257.5" class="number" text-anchor="middle">2</text>
+    <path d="M175 159 V278" class="edge" stroke-dasharray="4 4"/>
+    <circle cx="175" cy="152" r="5" class="time-cursor"/>
+    <rect x="159" y="238" width="32" height="29" rx="4" class="fresh"/>
+    <text x="175.0" y="257.5" class="number" text-anchor="middle">3</text>
+    <path d="M295 159 V278" class="edge" stroke-dasharray="4 4"/>
+    <circle cx="295" cy="152" r="5" class="time-cursor"/>
+    <rect x="279" y="238" width="32" height="29" rx="4" class="fresh"/>
+    <text x="295.0" y="257.5" class="number" text-anchor="middle">6</text>
+    <text x="14" y="361" class="note" text-anchor="start">融合每秒 6 个，6 ÷ 2 与 6 ÷ 3 不同。</text>
+  </g>
+</svg>

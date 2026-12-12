@@ -1,7 +1,10 @@
 ---
 title: "常见问题"
+description: "查询安装、布局与数值问题，核对因果解码的可见位置、有效吞吐和滑动窗口边界。"
 weight: 3
 ---
+
+下面的函数签名以 [FA2 接口](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/flash_attn/flash_attn_interface.py) 为主。FA3 和 FA4 的特殊选项分别注明导入路径。
 
 ## 目录
 
@@ -141,11 +144,7 @@ FA2 的 `deterministic=True` 选择确定性反向路径，所需工作区和延
 
 ### Q14: 如何选择最优的 num_splits？
 
-推荐使用 `num_splits=0`（自动决策）。自动策略考虑了 SM 数量、L2 Cache 大小和序列长度。手动调优：
-
-- `batch × heads >= SM_count`：`num_splits=1`
-- `batch × heads < SM_count / 2`：增加 splits 直到接近 SM_count
-- 超长序列（KV > L2）：增加 splits 使每个 split 的 KV 能放入 L2
+固定 batch、KV 长度与头数，比较自动选择、1 段和多个候选值。拆分能增加并行任务，也要支付部分结果的归并开销。以完整调用的测量为准。
 
 ### Q15: GQA 比 MHA 慢？
 
@@ -158,19 +157,15 @@ out = flash_attn_func(q, k, v, pack_gqa=False)
 
 ### Q16: 如何测量 Flash Attention 的实际吞吐量？
 
-```python
-from triton.testing import do_bench
+先用同一输入核对输出，再测热态调用。计时单位若为毫秒，有效 TFLOP/s 等于有效 FLOP 数除以 `耗时毫秒 × 10⁹`。计算量复用[性能测试的 visible_pairs 和 flops](/flashattention/07-usage-tutorial/04-benchmarking/)，其中头数取 Q 头数。
 
-# 正确的测量方式（包含 warmup）
-time_ms = do_bench(lambda: flash_attn_func(q, k, v, causal=True),
-                   warmup=5, rep=30)
+| 因果输入 | 每行可见项数 | 有效位置总数 |
+| --- | --- | --- |
+| 4 行 4 列 | 1、2、3、4 | 10 |
+| 2 行 5 列 | 4、5 | 9 |
+| 1 行 8 列 | 8 | 8 |
 
-# 计算 TFLOPS
-total_flops = batch * nheads * 2 * seqlen_q * (seqlen_k / 2) * (headdim * 2)  # causal
-tflops = total_flops / (time_ms * 1e-3 * 1e12)
-```
-
-> 详见 [性能测试](/flashattention/07-usage-tutorial/04-benchmarking/)
+最后一行就是单 token 解码，不能把键长度减半。开启局部窗口时，还要与窗口范围取交集。
 
 ---
 
@@ -222,14 +217,11 @@ g.replay()
 ### Q21: 如何同时使用因果遮蔽和滑动窗口？
 
 ```python
-# 因果 + 向左 256 token 的滑动窗口
-out = flash_attn_func(q, k, v, window_size=(256, 0))
-
-# 等价于 causal=True 并限制左侧窗口
-# 位置 i 只能看到 [max(0, i-256), i] 范围的 K
+# 等长 Q、K，含当前 token 在内最多 256 项
+out = flash_attn_func(q, k, v, causal=True, window_size=(255, 0))
 ```
 
-`window_size=(left, right)` 中 `right=0` 即因果，`left` 控制滑动窗口大小。
+左距离为 255 时，等长输入的可见区间为 [max(0,i−255),i]。要看前面 256 个位置并包含当前项，使用 `(256,0)`，最多 257 项。不等长时用对齐位置 `i+Sk−Sq` 作为中心。
 
 ### Q22: Softcap 和因果遮蔽可以同时使用吗？
 

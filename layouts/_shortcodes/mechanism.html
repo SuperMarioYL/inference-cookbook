@@ -5,7 +5,9 @@
   {{- $steps := findRESubmatch `(?s)<g data-frame="[0-9]+"[^>]*>\s*<title>([^<]+)</title>\s*<desc>([^<]+)</desc>` .Content -}}
   {{- if not $steps }}{{ errorf "No described steps in %s" $src }}{{ end -}}
   <figure id="fig-{{ $name }}" class="mechanism" data-mechanism>
-    {{ partial "inline-svg" (dict "src" $src "id" $id "class" "svg-inline-custom" "aria-labelledby" (printf "%s-title" $name)) }}
+    <div class="diagram-viewport">
+      {{ partial "inline-svg" (dict "src" $src "id" $id "class" "svg-inline-custom" "aria-labelledby" (printf "%s-title" $name)) }}
+    </div>
     <figcaption>
       {{- $captions := slice -}}
       {{- range $steps }}{{ $captions = $captions | append (dict "title" (index . 1 | htmlUnescape) "detail" (index . 2 | htmlUnescape)) }}{{ end -}}

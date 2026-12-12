@@ -1,5 +1,6 @@
 ---
 title: "Host Cache 在读取和写回时的职责"
+description: "用两个任务读取同一分片说明共享 Host 缓冲的填充责任、就绪条件和两次独立的设备复制。"
 weight: 4
 ---
 
@@ -18,31 +19,39 @@ weight: 4
 
 `LoadQueue::DispatchOneTask` 将一次 load 按 shard 展开。对每个 shard，从 `TransBuffer` 取出句柄：缓冲已就绪可以进入 H2D；尚未就绪且本任务是 owner 时，才提交从后端填充这块 Host 缓冲的请求。其他使用同一份缓冲的任务可以等待相应的 ready 状态。随后 `TransferOneTask` 处理等待和 H2D。即使上层只有一个 block，内部也可能产生多个 shard，指标分母必须与观察的层一致。[加载队列](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/ucm/store/cache/cc/load_queue.cc)
 
+设同一层的块拆成 X、Y 两个分片。下面只跟踪 X。两个任务在同一 Host 缓冲范围内都要读 X，设备目的地址却不同。
+
 {{< trace >}}
-title: "两个加载任务同时需要同一份 shard"
-actors: ["任务 A", "Host 缓冲", "后端", "任务 B"]
+title: "同一份 X，一次填充和两次设备复制"
+actors: ["任务 A", "任务 B", "共享缓冲", "文件端"]
 steps:
   - from: 0
-    to: 1
-    label: "获取句柄"
-    detail: "A 发现缓冲尚未就绪，取得当前填充责任。"
+    to: 2
+    label: "取 X，负责填充"
+    detail: "缓冲尚未就绪。A 取得这次填充的责任。"
+  - from: 0
+    to: 3
+    label: "发起一次读"
+    detail: "由 A 所在的加载队列申请下层读取，目标是共享的 X。"
   - from: 1
     to: 2
-    label: "发起读取"
-    detail: "A 的路径为这个 shard 提交一次后端读取。"
+    label: "也取 X，等待"
+    detail: "B 获得同一份缓冲的句柄，不必为同一份在途数据另读一次。"
   - from: 3
-    to: 1
-    label: "等待同一缓冲"
-    detail: "B 也需要该数据；遇到已有的填充过程，等待对应句柄就绪。"
+    to: 2
+    label: "填充 X"
+    detail: "X 可供复制后，两个等待者分别继续。"
+  - from: 2
+    to: 0
+    label: "复制到 D0"
+    detail: "A 的设备目标是 D0。"
   - from: 2
     to: 1
-    label: "填充完成"
-    detail: "数据到达 Host 后，等待方才能继续各自的 H2D。"
-  - from: 1
-    to: 3
-    label: "继续复制"
-    detail: "B 从就绪的 Host 缓冲取数，具备复制到其目的块的条件。"
+    label: "复制到 D1"
+    detail: "B 的设备目标是 D1。两次复制不要求按图中次序串行。"
 {{< /trace >}}
+
+若 Y 已在主机，Y 就没有 X 的文件读取阶段。按任务数、按逻辑块数、按下层实际处理的分片数统计会得到不同结果。
 
 ## 写回端的两个队列
 

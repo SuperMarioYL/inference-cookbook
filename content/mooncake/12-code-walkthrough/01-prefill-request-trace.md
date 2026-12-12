@@ -1,9 +1,10 @@
 ---
 title: "沿 vLLM 源码跟踪一次 prefill 交接"
 weight: 1
+description: "沿 vLLM v0.30.0 的发送记录对比目标先到和源先到，解释为什么需要保留源块。"
 ---
 
-本篇和[下一篇](/mooncake/12-code-walkthrough/02-decode-request-trace/)追踪同一条请求：假设一个普通全注意力模型的提示已经切成 48 个 token，每块 16 个，TP=1、PP=1，只有一个 KV group。P 上已计算的三个物理块号是 `[7,11,12]`；D 本地已经命中第一块，给后两块分配 `[31,32]`。这些编号是帮助走读的例子，真实运行时从两边的 metadata 取得。
+本篇和[下一篇](/mooncake/12-code-walkthrough/02-decode-request-trace/)追踪同一条请求。假设一个普通全注意力模型的提示已经切成 48 个 token，每块 16 个，TP=1、PP=1，只有一个 KV group。P 上已计算的三个物理块号是 `[7,11,12]`。D 本地已经命中第一块，给后两块分配 `[31,32]`。这些编号是帮助走读的例子，真实运行时从两边的 metadata 取得。
 
 这里跟踪 vLLM `v0.30.0` 的 `MooncakeConnector`，Mooncake 安装和 P/D 入口参考 `v0.3.14` 指南。后者的 V1 安装说明使用“latest”，并未给出这两个版本与任意驱动组合的实测兼容承诺。先确认 vLLM、Mooncake wheel、CUDA/驱动和目标 GPU 匹配，再在真实环境测试。代码阅读不需要 GPU。[P/D 指南](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/integrations/vllm/disagg-prefill-decode.md) · [connector 固定源码](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py)
 
@@ -15,31 +16,40 @@ weight: 1
 
 {{< trace >}}
 title: "同一条交接从 HTTP 请求走到源块"
-actors: ["代理", "P 调度器", "P worker", "D worker"]
+actors: ["代理", "P 调度器", "P worker", "D 端"]
 steps:
   - from: 0
     to: 1
-    label: "标记请求"
-    detail: "代理为这次交接生成 transfer ID，让 P 保留相应的发送信息。"
-  - from: 1
-    to: 2
-    label: "留住源块"
-    detail: "P 完成 prefill 后，把源块及请求状态交给 worker；发送源在传输中保持有效。"
+    label: "给 P 的请求"
+    detail: "代理安排 P 侧调用，带上本次 transfer ID。"
+  - from: 0
+    to: 3
+    label: "给 D 的请求"
+    detail: "代理同时准备 D 的响应流，不等待 P 的响应体传回 KV。"
   - from: 3
     to: 2
-    label: "提供目标"
-    detail: "D worker 携带同一 transfer ID，告知 P 已分配的目的块。"
+    label: "先到目标 31、32"
+    detail: "本次示例中 D 较快。P 按 transfer ID 建立发送记录，ready 尚未置位。"
+  - from: 1
+    to: 2
+    label: "源块 7、11、12"
+    detail: "P 完成后登记源表并设置 ready，发送期间这些块不能提前复用。"
   - from: 2
     to: 3
-    label: "发出 KV"
-    detail: "P 对齐源、目的范围，通过引擎写入 D。"
+    label: "写入两个目标"
+    detail: "D 已命中第一块，P 发送 11、12 所在范围，随后返回结果。"
   - from: 2
     to: 1
-    label: "报告完成"
-    detail: "发送侧完成后，P 可按引擎的生命周期释放相应的源资源。"
+    label: "报告发送结束"
+    detail: "本例必需的发送成功后，调度侧才可根据完成报告回收源资源。"
 {{< /trace >}}
 
-图中控制消息可以先后互换。D 的目的块先到时，P 可以先建立 `ready` 未置位的发送记录；源块先到时则等 D 的写入请求。重要的是传输开始前两个条件都已满足。
+| 先到的记录 | 还在等什么 | 从哪里跟进 |
+|---|---|---|
+| D 的目标位置 | P 的源块还没登记，等待 ready | [按 transfer ID 建立记录并等待](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py#L1291-L1306) |
+| P 的源块已登记 | 等 D 提供可写的目标范围 | [写入本地块表并置位](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py#L2098-L2118) |
+
+两种到达顺序都需要相同的源、目的条件。`ready.set()` 仅说明源信息就绪，还要等实际写入及所需的完成报告。
 
 ## P 为什么不在模型计算完就释放块
 
@@ -52,7 +62,7 @@ steps:
 | `send_kv_to_decode`、`_send_blocks` | 按 D 提交的目的分组与源分组配对，后台调用 `batch_transfer_sync_write`。只有对应写入成功、所需发送数完成后，正常路径才把 P 的 ID 加入 `finished_sending_reqs`。 |
 | `get_finished` | 返回该 worker 的已发送与已接收集合，引擎按完成报告回收资源。异常、中止及等待超时另有清理路径，清理了资源并不自动表示 D 收到了有效数据。 |
 
-`send_meta.sent` 计数的是发给配对对端的完成任务。单卡例子里只需一份；TP 与 PP 改变时还要看 `resolve_need_send`、层和 rank 的匹配，不能用“看到了第一次发送”作为整条请求完成条件。
+`send_meta.sent` 计数的是发给配对对端的完成任务。单卡例子里只需一份。TP 与 PP 改变时还要看 `resolve_need_send`、层和 rank 的匹配，不能用“看到了第一次发送”作为整条请求完成条件。
 
 ## 在固定源码中定位
 
@@ -65,4 +75,4 @@ rg -n 'dp_engine_id|def _handle_completions|xfer-|create_task' "$proxy"
 rg -n 'class SendBlockMeta|def (request_finished|record_send_reqs|send_kv_to_decode)|ready.set|finished_sending_reqs.add' "$conn"
 ```
 
-在支持的部署上，用 vLLM 的 debug 日志对照 P 的 `request_finished`、D 的 `update_state_after_alloc`、各 rank 的 `get_finished`。在 P 的模型服务端口和 bootstrap 端口分别检查 `/health` 与 `/query`。一条“缺 transfer ID”的普通请求也可能在 D 本地重算并产出文本；确认是直传需要把双方的 transfer ID、目标范围和完成结果连起来。[D 端怎样消费这些块](/mooncake/12-code-walkthrough/02-decode-request-trace/)
+在支持的部署上，用 vLLM 的 debug 日志对照 P 的 `request_finished`、D 的 `update_state_after_alloc`、各 rank 的 `get_finished`。在 P 的模型服务端口和 bootstrap 端口分别检查 `/health` 与 `/query`。一条“缺 transfer ID”的普通请求也可能在 D 本地重算并产出文本。确认是直传需要把双方的 transfer ID、目标范围和完成结果连起来。[D 端怎样消费这些块](/mooncake/12-code-walkthrough/02-decode-request-trace/)

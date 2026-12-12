@@ -1,6 +1,10 @@
 ---
+weight: 1
 title: "UCM 阅读指南"
+description: "按是否具备设备、需要核对哪一层命中，选择 UCM 原理、部署、管线与源码入口。"
 ---
+
+第一次了解外部前缀缓存时，可以先在纸上做两步。[计算 9 个位置能保存几个完整块](./00-prerequisites/02-kv-cache-fundamentals.md)，再查[设备里已有一块时还缺多少](./00-prerequisites/03-vllm-architecture.md)。下面的入口适合已经有具体运行问题的读者。
 
 本栏的工程示例对应 `UCM v0.9.1`。选择安装包时同时核对推理引擎、CUDA 或 CANN 版本、Python ABI 和芯片。前缀缓存、稀疏注意力、ReRoPE、CacheBlend 各有自己的支持范围。[发布组合](https://github.com/ModelEngine-Group/unified-cache-management/releases/tag/v0.9.1) · [特性支持表](https://github.com/ModelEngine-Group/unified-cache-management/blob/v0.9.1/docs/source/user-guide/support-matrix/support_matrix.md)
 

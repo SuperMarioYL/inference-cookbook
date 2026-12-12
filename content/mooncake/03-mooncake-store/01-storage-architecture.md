@@ -1,548 +1,18 @@
 ---
 title: "存储架构设计"
 weight: 1
+description: "从 8 MiB 对象的双副本放置开始，跟踪 Master、写者和读者各自持有的状态。"
 ---
 
-一个 key 可以有多个副本。Master 记录它们属于哪个租户、在哪个 segment、是否已写完；客户端拿到可读位置后再传输字节。
+写入一个 8 MiB 的对象 K，要求在两个不同的内存段上各保存一份。Master 负责为 K 选择位置，客户端负责把字节写到这些位置。先看一笔成功的分配，再核对什么时候能够读到 K。
 
-## 5.1 整体存储架构
+## 从三个候选里选择两个
 
-Mooncake Store 是一个专门为 KVCache 设计的分布式存储系统。与传统的分布式存储不同，它针对 LLM 推理场景进行了深度优化：
-
-```mermaid
-graph TB
-    subgraph "Mooncake Store 架构"
-        subgraph "Client Layer"
-            C1[Prefill Client]
-            C2[Decode Client]
-            C3[Admin Client]
-        end
-
-        subgraph "Master Service"
-            MS[MasterService]
-            MM[MetadataManager]
-            SM[SegmentManager]
-            AM[AllocatorManager]
-            EM[EvictionManager]
-        end
-
-        subgraph "Worker Layer"
-            W1[Worker Node 1]
-            W2[Worker Node 2]
-            W3[Worker Node 3]
-        end
-
-        subgraph "Storage Backends"
-            MEM[Memory Backend<br/>GPU/CPU Memory]
-            DISK[Disk Backend<br/>NVMe SSD]
-            LDISK[Local Disk<br/>客户端本地]
-        end
-
-        C1 & C2 & C3 --> MS
-        MS --> MM
-        MS --> SM
-        MS --> AM
-        MS --> EM
-        SM --> W1 & W2 & W3
-        W1 & W2 & W3 --> MEM & DISK
-        C1 & C2 --> LDISK
-    end
-```
-
-## 5.2 核心数据结构
-
-### 5.2.1 类型定义（types.h）
-
-从 `mooncake-store/include/types.h` 中可以看到系统的核心类型定义：
-
-```cpp
-// 关键类型别名
-using ObjectKey = std::string;          // 对象键
-using Version = uint64_t;               // 版本号
-using SegmentId = int64_t;              // 段 ID
-using UUID = std::pair<uint64_t, uint64_t>; // 唯一标识符
-
-// 错误码枚举（部分）
-enum class ErrorCode : int32_t {
-    OK = 0,
-    INTERNAL_ERROR = -1,
-    NO_AVAILABLE_HANDLE = -200,   // 内存分配失败
-    OBJECT_NOT_FOUND = -704,      // 对象未找到
-    OBJECT_ALREADY_EXISTS = -705, // 对象已存在
-    OBJECT_HAS_LEASE = -706,      // 对象持有租约
-    // ...
-};
-
-// Segment 结构：表示一块连续的内存区域
-struct Segment {
-    UUID id{0, 0};
-    std::string name{};       // 逻辑段名称
-    uintptr_t base{0};        // 基地址
-    size_t size{0};           // 大小
-    std::string te_endpoint{}; // Transfer Engine 端点
-};
-```
-
-### 5.2.2 副本管理（replica.h）
-
-副本（Replica）是 Mooncake Store 中数据存储的基本单元：
-
-```cpp
-// 副本类型
-enum class ReplicaType {
-    MEMORY,     // 内存副本（GPU/CPU）
-    DISK,       // 磁盘副本（共享存储）
-    LOCAL_DISK  // 本地磁盘副本
-};
-
-// 副本状态机
-enum class ReplicaStatus {
-    UNDEFINED = 0,   // 未初始化
-    INITIALIZED,     // 空间已分配，等待写入
-    PROCESSING,      // 写入进行中
-    COMPLETE,        // 写入完成，可用
-    REMOVED,         // 已移除
-    FAILED,          // 失败状态
-};
-
-// 副本配置
-struct ReplicateConfig {
-    size_t replica_num{1};              // 副本数量
-    bool with_soft_pin{false};          // 软钉住（soft pin）
-    std::string preferred_segment{};     // 首选段
-    bool prefer_alloc_in_same_node{false}; // 优先在同节点分配
-};
-```
-
-副本状态转换图：
-
-{{< stateboard >}}
-title: "一个副本从分配到可读"
-rows: ["副本位置", "写入状态", "读者"]
-steps:
-  - title: "获得位置"
-    detail: "Master 分配位置，写入方拿到描述符，读者还拿不到可读副本。"
-    cells:
-      - ["S0"]
-      - ["处理中"]
-      - ["等待"]
-    focus: [[0, 0], [1, 0]]
-  - title: "传输数据"
-    detail: "写者正在填充 S0，Master 尚未得到完成通知。"
-    cells:
-      - ["S0"]
-      - ["写入中"]
-      - ["等待"]
-    focus: [[1, 0]]
-  - title: "发布副本"
-    detail: "写者完成数据传输并成功结束写入，有效副本才可供查询。"
-    cells:
-      - ["S0"]
-      - ["已完成"]
-      - ["能读取"]
-    focus: [[1, 0], [2, 0]]
-  - title: "移除副本"
-    detail: "驱逐或删除使 S0 退出可读集合；其他副本按各自状态处理。"
-    cells:
-      - ["·"]
-      - ["已移除"]
-      - ["查其他"]
-    focus: [[0, 0], [2, 0]]
-{{< /stateboard >}}
-
-### 5.2.3 Replica 类实现
-
-```cpp
-class Replica {
-public:
-    // 内存副本构造函数
-    Replica(std::unique_ptr<AllocatedBuffer> buffer, ReplicaStatus status)
-        : data_(MemoryReplicaData{std::move(buffer)}), status_(status) {}
-
-    // 磁盘副本构造函数
-    Replica(std::string file_path, uint64_t object_size, ReplicaStatus status)
-        : data_(DiskReplicaData{std::move(file_path), object_size}),
-          status_(status) {
-        // RAII 方式更新文件大小指标
-        MasterMetricManager::instance().inc_allocated_file_size(object_size);
-    }
-
-    // 本地磁盘副本构造函数
-    Replica(UUID client_id, uint64_t object_size,
-            std::string transport_endpoint, ReplicaStatus status)
-        : data_(LocalDiskReplicaData{client_id, object_size,
-                                     std::move(transport_endpoint)}),
-          status_(status) {}
-
-    // 获取副本描述符（用于网络传输）
-    [[nodiscard]] Descriptor get_descriptor() const;
-
-    // 类型检查
-    [[nodiscard]] bool is_memory_replica() const;
-    [[nodiscard]] bool is_disk_replica() const;
-    [[nodiscard]] bool is_local_disk_replica() const;
-
-    // 标记完成
-    void mark_complete() {
-        if (status_ == ReplicaStatus::PROCESSING) {
-            status_ = ReplicaStatus::COMPLETE;
-        }
-    }
-
-private:
-    // 使用 std::variant 实现类型安全的联合体
-    std::variant<MemoryReplicaData, DiskReplicaData, LocalDiskReplicaData> data_;
-    ReplicaStatus status_{ReplicaStatus::UNDEFINED};
-};
-```
-
-## 5.3 Segment 管理
-
-### 5.3.1 Segment 层次结构
-
-```mermaid
-classDiagram
-    class SegmentManager {
-        -segment_mutex_: shared_mutex
-        -allocator_manager_: AllocatorManager
-        -mounted_segments_: Map~UUID, MountedSegment~
-        -client_segments_: Map~UUID, vector~UUID~~
-        +getSegmentAccess(): ScopedSegmentAccess
-        +getAllocatorAccess(): ScopedAllocatorAccess
-    }
-
-    class MountedSegment {
-        +segment: Segment
-        +status: SegmentStatus
-        +buf_allocator: shared_ptr~BufferAllocatorBase~
-    }
-
-    class ScopedSegmentAccess {
-        -segment_manager_: SegmentManager*
-        -lock_: unique_lock
-        +MountSegment()
-        +UnmountSegment()
-        +GetClientSegments()
-    }
-
-    class ScopedAllocatorAccess {
-        -allocator_manager_: AllocatorManager&
-        -lock_: shared_lock
-        +getAllocatorManager()
-    }
-
-    SegmentManager --> MountedSegment
-    SegmentManager --> ScopedSegmentAccess
-    SegmentManager --> ScopedAllocatorAccess
-```
-
-### 5.3.2 Segment 状态
-
-```cpp
-enum class SegmentStatus {
-    UNDEFINED = 0,  // 未初始化
-    OK,             // 已挂载，可用于分配
-    UNMOUNTING,     // 正在卸载
-};
-```
-
-### 5.3.3 RAII 风格的访问控制
-
-Mooncake Store 使用 RAII（Resource Acquisition Is Initialization）模式来保证线程安全：
-
-```cpp
-// Segment 访问的 RAII 封装
-class ScopedSegmentAccess {
-public:
-    explicit ScopedSegmentAccess(SegmentManager* segment_manager,
-                                 std::shared_mutex& mutex)
-        : segment_manager_(segment_manager), lock_(mutex) {}
-
-    // 挂载 segment
-    ErrorCode MountSegment(const Segment& segment, const UUID& client_id);
-
-    // 准备卸载（删除分配器）
-    ErrorCode PrepareUnmountSegment(const UUID& segment_id,
-                                    size_t& metrics_dec_capacity);
-
-    // 提交卸载（删除 segment）
-    ErrorCode CommitUnmountSegment(const UUID& segment_id,
-                                   const UUID& client_id,
-                                   const size_t& metrics_dec_capacity);
-
-private:
-    SegmentManager* segment_manager_;
-    std::unique_lock<std::shared_mutex> lock_;  // 独占锁
-};
-
-// Allocator 访问的 RAII 封装
-class ScopedAllocatorAccess {
-public:
-    explicit ScopedAllocatorAccess(const AllocatorManager& allocator_manager,
-                                   std::shared_mutex& mutex)
-        : allocator_manager_(allocator_manager), lock_(mutex) {}
-
-    const AllocatorManager& getAllocatorManager() { return allocator_manager_; }
-
-private:
-    const AllocatorManager& allocator_manager_;
-    std::shared_lock<std::shared_mutex> lock_;  // 共享锁（读锁）
-};
-```
-
-这种设计的优势：
-1. **自动释放锁**：离开作用域时自动释放，避免死锁
-2. **读写分离**：Segment 操作用独占锁，Allocator 查询用共享锁
-3. **编译时检查**：类型系统保证正确使用
-
-## 5.4 内存分配器
-
-### 5.4.1 分配器类型
-
-Mooncake Store 支持两种内存分配器：
-
-```cpp
-enum class BufferAllocatorType {
-    CACHELIB = 0,  // Facebook CacheLib 分配器
-    OFFSET = 1,    // Offset 分配器
-};
-```
-
-### 5.4.2 分配器接口
-
-```cpp
-class BufferAllocatorBase {
-public:
-    virtual ~BufferAllocatorBase() = default;
-
-    // 分配内存
-    virtual std::unique_ptr<AllocatedBuffer> allocate(size_t size) = 0;
-
-    // 释放内存
-    virtual void deallocate(AllocatedBuffer* handle) = 0;
-
-    // 容量信息
-    virtual size_t capacity() const = 0;
-    virtual size_t size() const = 0;
-
-    // 元数据
-    virtual std::string getSegmentName() const = 0;
-    virtual std::string getTransportEndpoint() const = 0;
-
-    // 获取最大可用空闲区域（用于分配决策）
-    virtual size_t getLargestFreeRegion() const = 0;
-};
-```
-
-### 5.4.3 CacheLib 分配器
-
-CacheLib 是 Facebook 开源的高性能缓存库，采用 Slab 分配策略：
-
-```cpp
-class CachelibBufferAllocator
-    : public BufferAllocatorBase,
-      public std::enable_shared_from_this<CachelibBufferAllocator> {
-public:
-    CachelibBufferAllocator(std::string segment_name, size_t base, size_t size,
-                            std::string transport_endpoint);
-
-    std::unique_ptr<AllocatedBuffer> allocate(size_t size) override;
-    void deallocate(AllocatedBuffer* handle) override;
-
-    // CacheLib 无法精确获知最大空闲区域，返回特殊值
-    size_t getLargestFreeRegion() const override {
-        return kAllocatorUnknownFreeSpace;
-    }
-
-private:
-    const std::string segment_name_;
-    const size_t base_;
-    const size_t total_size_;
-    std::atomic_size_t cur_size_;
-
-    // CacheLib 内部结构
-    std::unique_ptr<char[]> header_region_start_;
-    std::unique_ptr<facebook::cachelib::MemoryAllocator> memory_allocator_;
-    facebook::cachelib::PoolId pool_id_;
-};
-```
-
-CacheLib Slab 分配原理：
-
-```mermaid
-graph TB
-    subgraph "CacheLib Slab Allocator"
-        subgraph "Pool"
-            S1[Slab 1<br/>4MB]
-            S2[Slab 2<br/>4MB]
-            S3[Slab 3<br/>4MB]
-        end
-
-        subgraph "Slab 1 内部"
-            C1[Class 64B]
-            C2[Class 128B]
-            C3[Class 256B]
-            C4[Class 512B]
-        end
-
-        subgraph "64B Class"
-            B1[Block 1]
-            B2[Block 2]
-            B3[Block 3]
-            B4[...]
-        end
-
-        S1 --> C1 & C2 & C3 & C4
-        C1 --> B1 & B2 & B3 & B4
-    end
-```
-
-### 5.4.4 Offset 分配器
-
-Offset 分配器提供更精细的内存管理：
-
-```cpp
-class OffsetBufferAllocator
-    : public BufferAllocatorBase,
-      public std::enable_shared_from_this<OffsetBufferAllocator> {
-public:
-    OffsetBufferAllocator(std::string segment_name, size_t base, size_t size,
-                          std::string transport_endpoint);
-
-    std::unique_ptr<AllocatedBuffer> allocate(size_t size) override;
-    void deallocate(AllocatedBuffer* handle) override;
-
-    // Offset 分配器可以返回精确的最大空闲区域
-    size_t getLargestFreeRegion() const override;
-
-private:
-    const std::string segment_name_;
-    const size_t base_;
-    const size_t total_size_;
-    std::atomic_size_t cur_size_;
-
-    // 使用 offset_allocator 库
-    std::shared_ptr<offset_allocator::OffsetAllocator> offset_allocator_;
-};
-```
-
-### 5.4.5 AllocatedBuffer
-
-`AllocatedBuffer` 是分配结果的 RAII 封装：
-
-```cpp
-class AllocatedBuffer {
-public:
-    AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
-                    void* buffer_ptr, std::size_t size,
-                    std::optional<offset_allocator::OffsetAllocationHandle>&&
-                        offset_handle = std::nullopt)
-        : allocator_(std::move(allocator)),  // 使用 weak_ptr 避免循环引用
-          buffer_ptr_(buffer_ptr),
-          size_(size),
-          offset_handle_(std::move(offset_handle)) {}
-
-    ~AllocatedBuffer(); // 析构时自动归还内存
-
-    // 获取描述符（用于 RDMA 传输）
-    [[nodiscard]] Descriptor get_descriptor() const;
-
-    // 描述符结构
-    struct Descriptor {
-        uint64_t size_;
-        uintptr_t buffer_address_;      // RDMA 远程地址
-        std::string transport_endpoint_; // 传输端点
-    };
-
-private:
-    std::weak_ptr<BufferAllocatorBase> allocator_;  // 弱引用
-    void* buffer_ptr_{nullptr};
-    std::size_t size_{0};
-    std::optional<offset_allocator::OffsetAllocationHandle> offset_handle_;
-};
-```
-
-## 5.5 分配策略
-
-### 5.5.1 分配策略接口
-
-```cpp
-class AllocationStrategy {
-public:
-    virtual ~AllocationStrategy() = default;
-
-    // 分配副本
-    virtual tl::expected<std::vector<Replica>, ErrorCode> Allocate(
-        const AllocatorManager& allocator_manager,
-        uint64_t size,
-        size_t replica_num,
-        const std::vector<std::string>& preferred_segments) = 0;
-};
-```
-
-### 5.5.2 随机分配策略
-
-```cpp
-class RandomAllocationStrategy : public AllocationStrategy {
-public:
-    tl::expected<std::vector<Replica>, ErrorCode> Allocate(
-        const AllocatorManager& allocator_manager,
-        uint64_t size,
-        size_t replica_num,
-        const std::vector<std::string>& preferred_segments) override {
-
-        std::vector<Replica> replicas;
-        auto& allocators = allocator_manager.getAllocators();
-
-        // 1. 首先尝试首选 segment
-        for (const auto& preferred : preferred_segments) {
-            if (auto it = allocators.find(preferred); it != allocators.end()) {
-                auto buffer = it->second->allocate(size);
-                if (buffer) {
-                    replicas.emplace_back(std::move(buffer),
-                                         ReplicaStatus::PROCESSING);
-                    if (replicas.size() >= replica_num) {
-                        return replicas;
-                    }
-                }
-            }
-        }
-
-        // 2. 随机选择其他 segment
-        std::vector<std::string> candidates;
-        for (const auto& [name, alloc] : allocators) {
-            if (alloc->getLargestFreeRegion() >= size) {
-                candidates.push_back(name);
-            }
-        }
-
-        std::shuffle(candidates.begin(), candidates.end(),
-                    std::default_random_engine{});
-
-        for (const auto& name : candidates) {
-            auto buffer = allocators.at(name)->allocate(size);
-            if (buffer) {
-                replicas.emplace_back(std::move(buffer),
-                                     ReplicaStatus::PROCESSING);
-                if (replicas.size() >= replica_num) {
-                    return replicas;
-                }
-            }
-        }
-
-        if (replicas.empty()) {
-            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-        }
-        return replicas;
-    }
-};
-```
-
-分配决策流程：
+假设 A、B、C 是三个已挂载的 segment。只有 B 和 C 各自存在足够大的可分配区间。忽略配额、介质差异和对齐开销，本次采用 B、C 的顺序，仅为演示。
 
 {{< stateboard >}}
 title: "请求两份副本时怎样遍历候选"
-rows: ["候选", "剩余空间", "结果"]
+rows: ["候选", "余量 MiB", "结果"]
 steps:
   - title: "先看首选段"
     detail: "假设本次对象需 8 MiB，A 只剩 4 MiB，B、C 空间足够。"
@@ -566,3 +36,56 @@ steps:
       - ["跳过", "副本1", "副本2"]
     focus: [[1, 2], [2, 2]]
 {{< /stateboard >}}
+
+池子一共减少 16 MiB，对象有效内容仍是 8 MiB。若 B 剩余的 16 MiB 被切成多个不相邻的小空洞，结果还可能不同。可在[分配器示例](/mooncake/03-mooncake-store/04-memory-allocators/)对比可用总量与最大连续范围。
+
+## Master 负责记录，谁搬字节
+
+{{< trace >}}
+title: "K 从分配到读回"
+actors: ["写者", "Master", "持有者", "读者"]
+steps:
+  - from: 0
+    to: 1
+    label: "PutStart"
+    detail: "按租户和对象键开始写，提出本次副本需求。"
+  - from: 1
+    to: 0
+    label: "返回 B、C"
+    detail: "Master 记录处理中副本，回复各位置描述。"
+  - from: 0
+    to: 2
+    label: "填充两份数据"
+    detail: "这里将 B、C 的持有者合为一列。实际字节沿客户端的数据通路写入。"
+  - from: 2
+    to: 0
+    label: "确认各自结果"
+    detail: "写者检查本次需要完成的写入。"
+  - from: 0
+    to: 1
+    label: "PutEnd"
+    detail: "Master 核验写者并推进目标副本状态。"
+  - from: 3
+    to: 1
+    label: "查询 K"
+    detail: "读取方取得当前可用的位置。"
+  - from: 1
+    to: 3
+    label: "返回可读描述"
+    detail: "读取方选择一份有效副本，不需要把两份都读回来。"
+  - from: 2
+    to: 3
+    label: "读回 8 MiB"
+    detail: "持有者提供字节。若一份副本已经离场，需要核实其他副本仍然有效。"
+{{< /trace >}}
+
+## 同一个 key 在不同阶段能查到什么
+
+| K 的状态 | 普通读者的观察 |
+|---|---|
+| 从未写入或记录已删除 | 可能得到 `OBJECT_NOT_FOUND` |
+| 已分配，尚无可读副本 | 可能得到 `REPLICA_IS_NOT_READY` |
+| 至少一份完成且句柄有效 | 返回可读位置及相应租约 |
+| B 已失效，C 有效 | 可以改读 C，实际是否能读回还依赖数据通路 |
+
+对照 [v0.3.14 的元数据设计](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/design/store/metadata-management.md)。对象记录里保留租户、写者、大小和副本向量。访问器保护特定键的状态，内存句柄依赖所在 segment 仍有效。下一步沿 [PutEnd 和撤销](/mooncake/03-mooncake-store/02-master-service/)找出中途失败时由谁释放未完成的副本。

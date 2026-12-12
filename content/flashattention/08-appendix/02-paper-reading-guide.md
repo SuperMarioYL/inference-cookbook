@@ -1,5 +1,6 @@
 ---
 title: "论文阅读指南"
+description: "沿标准注意力、在线归一化和 FA1 至 FA4 的论文问题追踪相应算例与源码。"
 weight: 2
 ---
 
@@ -217,38 +218,22 @@ $$m_j = \max(m_{j-1}, x_j), \quad d_j = d_{j-1} \cdot e^{m_{j-1} - m_j} + e^{x_j
 
 ### 5.1 入门路线
 
-适合刚接触 Flash Attention 的读者：
-
-```mermaid
-graph TD
-    S1["1. 标准注意力机制<br/>Attention Is All You Need"] --> S2["2. Flash Attention v1<br/>理解 Tiling + Online Softmax"]
-    S2 --> S3["3. Flash Attention v2<br/>并行与工作分配优化"]
-    S3 --> S4["4. 本文档系列<br/>代码实现解读"]
-```
-
-1. **Attention Is All You Need**（Vaswani et al., 2017）— 理解基础注意力机制
-2. **Online Softmax**（Milakov & Gimelshein, 2018）— 理解在线归一化
-3. **Flash Attention v1** — 核心算法
-4. **Flash Attention v2** — 工程优化
-5. 本文档系列 — 代码级理解
+| 先读什么 | 读完能回答什么 | 核对 |
+| --- | --- | --- |
+| [Attention Is All You Need](https://arxiv.org/abs/1706.03762) | 分数为何按行归一化 | [两项加权](/flashattention/01-theory/01-standard-attention/) |
+| [Online Softmax](https://arxiv.org/abs/1805.02867) | 新的最大值怎样修正过去的权重 | [两块手算](/flashattention/02-core-algorithm/01-online-softmax/) |
+| [FA1](https://arxiv.org/abs/2205.14135) | 哪些矩阵不必写回 | [访存统计](/flashattention/01-theory/02-io-awareness/) |
+| [FA2](https://arxiv.org/abs/2307.08691) | 如何让更多查询行独立执行 | [循环次序](/flashattention/01-theory/03-flash-attention-theory/) |
 
 ### 5.2 进阶路线
 
-适合需要修改或扩展 Flash Attention 的开发者：
-
-```mermaid
-graph TD
-    A1["1. CUDA 编程基础<br/>Thread/Block/Grid"] --> A2["2. CUTLASS/CuTe 框架<br/>Tensor Layout 抽象"]
-    A2 --> A3["3. Hopper 架构白皮书<br/>TMA/GMMA/Warp Spec"]
-    A3 --> A4["4. Flash Attention v3<br/>Hopper 优化论文"]
-    A4 --> A5["5. 源码阅读<br/>本文档 CUDA 内核章节"]
-```
-
-1. **CUDA C Programming Guide** — 基础并行编程
-2. **CUTLASS 文档** — 理解 Layout、TiledCopy、TiledMma
-3. **H100 Architecture Whitepaper** — 硬件特性
-4. **Flash Attention v3 论文** — Hopper 优化策略
-5. 本文档 [GPU 编程基础](/flashattention/03-cuda-kernel/01-gpu-programming-basics/) 和 [SM90 内核架构](/flashattention/03-cuda-kernel/02-kernel-architecture-sm90/)
+| 路线 | 抓住一个问题 | 在手册中验证 |
+| --- | --- | --- |
+| CUDA 线程与内存 | 线程块能共享哪段数据 | [GPU 基础](/flashattention/03-cuda-kernel/01-gpu-programming-basics/) |
+| CUTLASS 与 CuTe | 布局如何映射到线程和地址 | [SM90 布局](/flashattention/03-cuda-kernel/02-kernel-architecture-sm90/) |
+| [Hopper 调优指南](https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html) | 如何确认异步拷贝完成 | [双缓冲](/flashattention/02-core-algorithm/03-forward-pass/) |
+| [FA3](https://arxiv.org/abs/2407.08691) | 矩阵乘与行处理能怎样重叠 | [前向内核](/flashattention/03-cuda-kernel/03-forward-kernel-impl/) |
+| [FA4](https://arxiv.org/abs/2603.05451) | CuTeDSL 入口如何选择代码 | [分代架构](/flashattention/00-overview/02-architecture-overview/) |
 
 ### 5.3 推理优化路线
 

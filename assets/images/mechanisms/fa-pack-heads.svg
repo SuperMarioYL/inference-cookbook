@@ -24,7 +24,7 @@
     <path d="M84,197 L146,197" class="edge" marker-end="url(#fa-pack-heads-end)"/>
     <rect x="358" y="128" width="84" height="36" rx="4" class="stored"/><text x="400" y="151" class="label" text-anchor="middle">KV0</text>
     <path d="M301,147 L350,147" class="edge" marker-end="url(#fa-pack-heads-end)"/>
-    <text x="16" y="250" class="note" text-anchor="start">每个 Q 头各占一项工作</text>
+    <text x="16" y="250" class="note" text-anchor="start">每块示意 4 行，四块共使用 4 / 16 行</text>
   </g>
   <g data-frame="1" display="none">
     <title>把头装入行</title>
@@ -46,7 +46,7 @@
     <path d="M84,197 L164,197" class="edge" marker-end="url(#fa-pack-heads-end)"/>
     <rect x="358" y="128" width="84" height="36" rx="4" class="stored"/><text x="400" y="151" class="label" text-anchor="middle">KV0</text>
     <path d="M301,147 L350,147" class="edge" marker-end="url(#fa-pack-heads-end)"/>
-    <text x="16" y="250" class="note" text-anchor="start">把四个查询头排到同一 tile 的四行</text>
+    <text x="16" y="250" class="note" text-anchor="start">装入同一块，使用 4 / 4 行</text>
   </g>
   <g data-frame="2" display="none">
     <title>分开写出</title>
@@ -68,6 +68,6 @@
     <path d="M84,197 L164,197" class="edge" marker-end="url(#fa-pack-heads-end)"/>
     <rect x="358" y="128" width="84" height="36" rx="4" class="stored"/><text x="400" y="151" class="label" text-anchor="middle">KV0</text>
     <path d="M301,147 L350,147" class="edge" marker-end="url(#fa-pack-heads-end)"/>
-    <text x="16" y="250" class="note" text-anchor="start">仍为四个 Q 头分别产生四个输出</text>
+    <text x="16" y="250" class="note" text-anchor="start">分别写回 O0、O1、O2、O3，仍有四个输出</text>
   </g>
 </svg>

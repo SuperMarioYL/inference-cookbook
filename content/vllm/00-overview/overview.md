@@ -2,15 +2,23 @@
 title: "vLLM 0.33.0 阅读指南"
 slug: "overview"
 weight: 0
+description: "按设备和目标选择服务验证、CPU 演算与固定版本调试路径。"
 ---
 
-vLLM 把来自不同请求的 token 放进同一轮模型执行，并按需分配 KV 缓存。这个栏目以 **0.33.0** 为源码基线。第一次使用可以先启动一个单卡文本服务，熟悉运行过程后，再沿同一个请求阅读调度与内存管理。
+vLLM 把不同请求的输入位置拼进同一次模型执行，并按块管理每条请求的中间结果。本栏源码采用 **0.33.0**。先选一项可以自己验证的结果，再进入实现。
 
-1. [启动服务并发送一条请求](/vllm/04-code-walkthrough/01-entry-points/)。比较在线服务与 Python 离线接口的返回形式。
-2. [跟踪请求的一生](/vllm/04-code-walkthrough/06-request-lifecycle/)。找出请求在哪个进程排队、在哪一步得到输出 token。
-3. [观察两个请求如何共享和释放 KV 块](/vllm/03-core-modules/03-block-pool/)。弄清 token 的逻辑位置、物理块编号与引用计数。
-4. [按职责查询源码](/vllm/appendix/code-map/)。修改参数之前，查看本版配置和运行路径。
+| 手边的环境 | 从哪里开始 | 能核实什么 |
+|---|---|---|
+| Python 标准库 | [生成循环](/vllm/02-dl-fundamentals/05-llm-generation-process/) | 为什么输出上限为 1 时只要一次前向 |
+| PyTorch CPU | [解码块](/vllm/02-dl-fundamentals/02-transformer-architecture/)和[注意力](/vllm/02-dl-fundamentals/03-attention-mechanism/) | 改变末尾输入后，因果掩码保护此前位置 |
+| Linux ARM64 容器 | [短请求 HTTP 验证](/vllm/04-code-walkthrough/01-entry-points/) | 模型名、响应字段与输出上限 |
+| NVIDIA CUDA 与模型权重 | [执行器与 Worker](/vllm/04-code-walkthrough/02-executor-worker/) | 实际后端、逐轮输入、前向与采样边界 |
 
-神经网络、注意力与自回归生成章节提供原理背景。源码涉及不同硬件时，本栏的单卡例子采用 NVIDIA CUDA，其他设备要使用相应发行包和注意力后端。
+## 沿着一条慢请求读源码
+
+1. [服务入口](/vllm/04-code-walkthrough/01-entry-points/)先分清聊天模板、离线原始字符串与流式返回。
+2. [请求生命周期](/vllm/04-code-walkthrough/06-request-lifecycle/)用两条请求共四个输入位置，对齐排队、已算和刚提交的输出。
+3. [调度预算](/vllm/03-core-modules/04-scheduler/)和[块池引用](/vllm/03-core-modules/03-block-pool/)解释有空名额时为什么仍会等待。
+4. [源码索引](/vllm/appendix/code-map/)列出具体文件、关键方法和观察字段。设备实现与运行器类型以本次进程实际选择为准。
 
 [官方快速开始](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/getting_started/quickstart.md) · [进程架构](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/design/arch_overview.md)

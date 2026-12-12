@@ -1,6 +1,7 @@
 ---
 title: "NATS 与可选通信平面"
 weight: 4
+description: "用一条离线期间的驱逐事件说明普通订阅、队列组和可回放流的差异。"
 ---
 
 Dynamo 可以选用 NATS 承载请求或事件。1.6.2 的运行时默认请求传输为 TCP，默认事件传输为 ZMQ。若部署改用 NATS，应分别查 `DYN_REQUEST_PLANE` 与 `DYN_EVENT_PLANE`，确认 broker 所负责的流量。
@@ -9,34 +10,27 @@ Dynamo 可以选用 NATS 承载请求或事件。1.6.2 的运行时默认请求�
 
 ## 事件发布订阅和持久化的区别
 
-```mermaid
-graph TB
-    subgraph nats["NATS 核心概念"]
-        subgraph core["Core NATS"]
-            P1["Publisher"] -->|publish| S["Subject"]
-            S -->|deliver| Sub1["Subscriber 1"]
-            S -->|deliver| Sub2["Subscriber 2"]
-        end
+假设路由器断线时，P1 恰好发布“移除 K2”。重连并不自动回答断线期间发生了什么。
 
-        subgraph jetstream["JetStream"]
-            P2["Publisher"] -->|publish| Stream["Stream"]
-            Stream -->|持久化| Storage[("Storage")]
-            Stream -->|pull/push| Con1["Consumer 1"]
-            Stream -->|pull/push| Con2["Consumer 2"]
-        end
-    end
-```
+{{< stateboard >}}
+title: "订阅恢复后还能拿到旧事件吗"
+rows: ["发生的事", "即时订阅", "保留并可回放"]
+steps:
+  - title: "两边都在线"
+    detail: "为比较两种能力，假设两个订阅者都收到了第一次创建事件。"
+    cells: [["创建 K2"], ["有 K2"], ["有 K2"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "订阅暂时离线"
+    detail: "发布者发出了删除。右侧假定已配置覆盖该主题的持久流，消息仍在保留期内。"
+    cells: [["删除 K2"], ["未收到"], ["事件保留"]]
+    focus: [[1, 0], [2, 0]]
+  - title: "重新连接"
+    detail: "普通即时订阅不补此前的消息。右侧只有在消费者位置和投递策略允许时才能回放。"
+    cells: [["恢复"], ["需重建"], ["可补删除"]]
+    focus: [[1, 0], [2, 0]]
+{{< /stateboard >}}
 
-### Core NATS vs JetStream
-
-| 特性 | Core NATS | JetStream |
-|------|-----------|-----------|
-| 持久化 | 否 | 是 |
-| 消息重放 | 否 | 是 |
-| 消息确认 | 否 | 是 |
-| 消费者组 | 否 | 是 |
-| 适用场景 | 实时事件 | 可靠队列 |
-
+Core NATS 的普通订阅可以将同一消息发给多个在线订阅者。属于同一个队列组的成员则分担消息。队列组解决“哪名成员处理”，不能替代 JetStream 的保留与回放设置。这里的对照展示传输能力，不能由选择 NATS 直接推断当前 Dynamo 发布方已经创建了持久流。
 
 ## 按实际订阅关系排查
 

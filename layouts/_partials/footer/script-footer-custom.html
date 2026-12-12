@@ -13,12 +13,23 @@
     const theme = document.documentElement.dataset.bsTheme === 'dark' ? 'dark' : 'neutral';
     if (theme === renderedTheme) return;
     renderedTheme = theme;
-    mermaid.initialize({startOnLoad: false, theme});
+    mermaid.initialize({
+      startOnLoad: false,
+      theme,
+      flowchart: {nodeSpacing: 22, rankSpacing: 36, padding: 10},
+      sequence: {width: 90, actorMargin: 32},
+    });
     for (const [i, diagram] of diagrams.entries()) {
       diagram.textContent = sources[i];
       diagram.removeAttribute('data-processed');
     }
     await mermaid.run({nodes: diagrams});
+    for (const diagram of diagrams) {
+      const svg = diagram.querySelector("svg");
+      if (!svg) continue;
+      // 在窄屏上保留图的自然比例，让容器处理溢出。
+      svg.style.minWidth = svg.viewBox.baseVal.width * 0.9 + "px";
+    }
   }
   let rendering = render();
   new MutationObserver(() => {

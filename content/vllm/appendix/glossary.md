@@ -1,11 +1,17 @@
 ---
 title: "术语表"
 weight: 1
+description: "用同一组输入辨别常见相邻概念，再按字母查找模型、缓存和调度术语。"
 ---
 
 读到 **V1** 时，要先区分引擎架构、模型执行器和 attention backend。vLLM 0.33.0 中 V1 引擎可以选择不同的 GPU model runner，attention 实现还取决于平台与模型。对照源码入口可查[固定版本代码索引](/vllm/appendix/code-map/)和[运行器架构](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/design/model_runner_v2.md)。
 
-本术语表按字母顺序列出了 vLLM 文档中使用的关键术语及其解释。
+| 容易混淆的两个词 | 用同一输入比较 |
+|---|---|
+| AllGather、AllReduce | 两卡分别持 2 和 3，前者各得 [2,3]，后者求和时各得 5。[手算两卡投影](/vllm/05-advanced-topics/03-distributed-inference/) |
+| 调度位置、输出 token | 一轮处理 3 个剩余提示位置，可能只产生一个新输出。[两请求拼批](/vllm/04-code-walkthrough/06-request-lifecycle/) |
+| 空闲、已缓存 | 引用为零时可重新分配，旧缓存索引又可能仍在。[两种事件顺序](/vllm/03-core-modules/03-block-pool/) |
+| 首事件、首个文本 | SSE 可以先发角色，再发首个有内容的增量。[流式路径](/vllm/04-code-walkthrough/01-entry-points/) |
 
 ---
 
@@ -34,7 +40,7 @@ vLLM 中的异步编程模式，允许在等待 I/O 或计算完成时处理其�
 ## B
 
 ### Batch Size（批大小）
-同时处理的请求数量。更大的批大小通常能提高 GPU 利用率和吞吐量。
+当前一起处理的请求数。解码时每条普通请求常贡献一个位置，预填充则可能贡献多个位置。分析设备工作量时还要看输入 token 总数。
 
 ### Block（块）
 PagedAttention 中 KV Cache 的基本分配单位。每个块包含固定数量的 token 的 K 和 V 值。
@@ -53,16 +59,16 @@ Google 开发的 16 位浮点格式，指数位与 FP32 相同，精度略低于
 ## C
 
 ### Causal Mask（因果掩码）
-在自回归生成中使用的掩码，防止模型看到未来的 token。也称为 Attention Mask。
+在因果生成中限制每个位置只能读取自身和此前允许的键。注意力掩码还可以描述其他限制。[逐行演算](/vllm/02-dl-fundamentals/03-attention-mechanism/)
 
 ### Chunked Prefill（分块预填充）
-将长输入分成多个小块进行处理的技术，可以与 Decode 阶段交错执行，降低延迟。
+把长提示分成多个调度轮次处理，为其他工作留下执行机会。观察首个输出与后续输出间隔时要分别计量。
 
 ### Continuous Batching（连续批处理）
-vLLM 的核心调度策略，允许在每个迭代动态添加或移除请求，提高 GPU 利用率。
+按轮改变请求集合。[第 101 轮的例子](/vllm/03-core-modules/05-continuous-batching/)展示请求退出、补位与响应返回的区别。
 
 ### Copy-on-Write（写时复制）
-内存管理技术，多个请求可以共享相同的 KV Cache 块，只在需要修改时才创建副本。
+写共享内容前先创建私有副本。若仅在共同的完整前缀块后分配两个不同的新块，就没有复制前缀内容。
 
 ### CUDA
 NVIDIA 的并行计算平台和编程模型，用于 GPU 加速计算。
@@ -191,7 +197,7 @@ vLLM 中管理 KV Cache 分配和释放的组件。
 一套高度优化的 CUDA 内核，用于 INT4/INT8 矩阵乘法加速。
 
 ### Memory Bandwidth（内存带宽）
-GPU 内存的数据传输速率，是 Decode 阶段的主要瓶颈。
+单位时间可传输的字节数。低批量解码时读取权重和历史可能受带宽限制，需结合设备轨迹判断。
 
 ### MLP (Multi-Layer Perceptron)
 多层感知机，在 Transformer 中通常指 FFN 层。
@@ -217,7 +223,7 @@ Transformer 中的解码器层数量。
 ## O
 
 ### Output Processing（输出处理）
-将模型输出转换为用户可读格式的过程，包括采样、去分词等。
+根据请求标识处理已采样的 ID、解码增量、识别停止字符串并组织返回对象。[采样器](/vllm/04-code-walkthrough/04-sampling/)负责选 ID，[输出处理器](/vllm/04-code-walkthrough/05-output-processing/)负责转成请求结果。
 
 ---
 
@@ -233,13 +239,13 @@ vLLM 将 KV 分块存放，通过块表访问非连续的物理位置。
 向输入添加位置信息的方法，使模型能够理解序列顺序。
 
 ### Preemption（抢占）
-当内存不足时，暂停低优先级请求，释放资源给高优先级请求的机制。
+资源不足时中断某条运行请求并归还资源。普通本地恢复路径会保留 PREEMPTED 状态直到重新准入，详见[调度器](/vllm/03-core-modules/04-scheduler/)。
 
 ### Prefill（预填充阶段）
-LLM 生成过程的第一阶段，并行处理所有输入 token 并初始化 KV Cache。
+计算尚未就绪的提示位置，最后一段完成后可预测首个输出。已有前缀可以减少工作量，长输入也可能分成多轮。
 
 ### Prefix Caching（前缀缓存）
-缓存相同前缀的 KV Cache，供后续请求复用，提高效率。
+保留已计算前缀的 KV。能命中多少要看键、驻留与块对齐。[长度 32 和 35 对照](/vllm/03-core-modules/02-kv-cache-manager/)
 
 ---
 

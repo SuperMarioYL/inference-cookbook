@@ -1,7 +1,10 @@
 ---
 title: "调试指南"
+description: "先用两行五列验证掩码，再按输入、数值、显存和设备执行异常选择调试入口。"
 weight: 3
 ---
+
+检查 FA2 的设备和布局限制，从[固定版本 C++ 入口](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/csrc/flash_attn/flash_api.cpp)搜报错文本。
 
 ## 目录
 
@@ -19,32 +22,16 @@ weight: 3
 
 Flash Attention 的调试涉及 Python、C++ 和 CUDA 三个层次。由于其高性能实现大量使用了 TMA、GMMA 等硬件特性，传统的 `print` 调试难以直接应用。先用同一组小张量复现输出，再沿 Python 接口和扩展入口缩小出错范围。
 
-```mermaid
-graph TD
-    subgraph errors["常见错误类型"]
-        E1["输入验证错误"]
-        E2["数值精度问题"]
-        E3["内存/OOM 错误"]
-        E4["CUDA 内核崩溃"]
-        E5["性能退化"]
-    end
+假设等长结果正确，切换到 2 行查询、5 列键后才出现差异。先关掉 dropout，固定三份输入，按 [FAQ 的参考函数](/flashattention/08-appendix/03-faq/) 显式生成布尔矩阵。每行有效数应为 4、5。若参考算成 1、2，先修正对齐。
 
-    subgraph tools["调试工具"]
-        T1["参考实现对比"]
-        T2["CUDA_LAUNCH_BLOCKING"]
-        T3["compute-sanitizer"]
-        T4["Nsight Systems / Compute"]
-        T5["torch.autograd.gradcheck"]
-    end
-
-    E1 --> T1
-    E2 --> T1
-    E2 --> T5
-    E3 --> T3
-    E4 --> T2
-    E4 --> T3
-    E5 --> T4
-```
+| 观察 | 先做的检查 | 下一步 |
+| --- | --- | --- |
+| 调用前就报错 | 布局、头数、设备与版本 | 核对对应入口签名 |
+| 前向值不同 | 同一 mask、dtype、容差 | 比对逐行参考结果 |
+| 反向不同 | 固定 dO 和随机状态 | 分别比较 dQ、dK、dV |
+| 显存不足 | 分配峰值与有效长度 | 查最大中间张量 |
+| 设备非法访问 | 让异步错误定位到调用位置 | 缩小输入后再用内存诊断工具 |
+| 延迟变长 | 同一设备上预热相同形状 | 检查实际内核和计时边界 |
 
 ---
 
@@ -156,7 +143,7 @@ q = q.contiguous()
 
 ### 3.1 与参考实现对比
 
-使用 PyTorch 标准 Attention 作为参考：
+以下参考实现假设各头数相同、0 < Sq ≤ Sk、关闭 dropout。显式使用 FP32 计算，便于逐行检查。
 
 ```python
 import torch
@@ -169,9 +156,9 @@ def reference_attention(q, k, v, causal=False, softmax_scale=None):
         softmax_scale = q.shape[-1] ** (-0.5)
 
     # (B, S, H, D) → (B, H, S, D)
-    q = q.transpose(1, 2)
-    k = k.transpose(1, 2)
-    v = v.transpose(1, 2)
+    q = q.float().transpose(1, 2)
+    k = k.float().transpose(1, 2)
+    v = v.float().transpose(1, 2)
 
     scores = torch.matmul(q, k.transpose(-2, -1)) * softmax_scale
 
@@ -196,21 +183,14 @@ out_ref = reference_attention(q, k, v, causal=True)
 # 数值容差
 max_diff = (out_flash - out_ref).abs().max().item()
 print(f"Max absolute difference: {max_diff}")
-# FP16: 期望 < 1e-3
-# BF16: 期望 < 5e-3
+
 ```
 
 ### 3.2 梯度验证
 
-使用 `torch.autograd.gradcheck` 验证反向传播：
+沿用第 3.1 节的输入布局与参考函数。这里分别执行两条路径的反向，固定上游梯度都为 1，再比较三份输入梯度。
 
 ```python
-from torch.autograd import gradcheck
-
-# 使用较小的输入和 FP64 进行梯度检查
-# 注意：gradcheck 需要 FP64，但 Flash Attention 只支持 FP16/BF16
-# 因此需要用参考实现验证梯度
-
 def check_grad(B=1, S=64, H=4, D=64):
     q = torch.randn(B, S, H, D, device="cuda", dtype=torch.float16, requires_grad=True)
     k = torch.randn(B, S, H, D, device="cuda", dtype=torch.float16, requires_grad=True)
@@ -239,30 +219,24 @@ check_grad()
 
 ### 3.3 确定性验证
 
+以下片段接第 3.1 节。在同一设备、相同输入和版本下，关闭 dropout 并请求确定性反向。用 autograd.grad 分别取结果，可以避免遗留的 .grad 累加到第二次测量。
+
 ```python
-# 验证确定性模式的可复现性
-out1 = flash_attn_func(q, k, v, causal=True, deterministic=True)
-out2 = flash_attn_func(q, k, v, causal=True, deterministic=True)
-assert torch.equal(out1, out2), "Forward should be deterministic"
+inputs = tuple(t.detach().requires_grad_() for t in (q, k, v))
 
-# 反向确定性
-out1.sum().backward()
-dq1 = q.grad.clone()
-q.grad = None
+def run_once():
+    out = flash_attn_func(*inputs, causal=True, dropout_p=0.0, deterministic=True)
+    grads = torch.autograd.grad(out.sum(), inputs)
+    return (out.detach(), *grads)
 
-out2 = flash_attn_func(q, k, v, causal=True, deterministic=True)
-out2.sum().backward()
-dq2 = q.grad.clone()
-assert torch.equal(dq1, dq2), "Backward should be deterministic with deterministic=True"
+first, second = run_once(), run_once()
+for a, b in zip(first, second):
+    assert torch.equal(a, b)
 ```
 
 ### 3.4 数值容差参考
 
-| 精度 | 前向 max diff | 反向 max diff | 说明 |
-|------|-------------|-------------|------|
-| FP16 | < 1e-3 | < 5e-3 | 正常范围 |
-| BF16 | < 5e-3 | < 1e-2 | BF16 尾数位少 |
-| FP8 | < 5e-2 | - | 仅前向 |
+对照 FP32 参考结果时分别报告最大绝对误差和相对误差，注明输入形状、精度与数值范围。接近 0 的值应同时查看绝对误差。单个形状的阈值不能直接推到所有序列和低精度格式。
 
 ---
 
@@ -293,9 +267,8 @@ def benchmark(B, S, H, D, causal=True, warmup=10, repeat=100):
     elapsed = (time.perf_counter() - start) / repeat
 
     # 计算 TFLOPS
-    flops = 4 * B * H * S * S * D  # 近似 FLOP 数
-    if causal:
-        flops //= 2
+    pairs = S * (S + 1) // 2 if causal else S * S
+    flops = 4 * B * H * pairs * D
     tflops = flops / elapsed / 1e12
     print(f"B={B}, S={S}, H={H}, D={D}: {elapsed*1000:.2f} ms, {tflops:.1f} TFLOPS")
 
@@ -504,7 +477,7 @@ memory_profile(lambda: out.sum().backward())
 
 ### Q1: Flash Attention 的前向是否确定性的？
 
-**是的**。前向传播始终是确定性的。`deterministic` 参数仅影响反向传播——非确定性反向使用原子加法累加 dQ，执行顺序的差异可能导致浮点精度的微小变化。
+在固定输入、设备、实现且关闭随机丢弃时，可以按第 3.3 节对照两次前向。`deterministic` 参数仅影响反向传播——非确定性反向使用原子加法累加 dQ，执行顺序的差异可能导致浮点精度的微小变化。
 
 ### Q2: 为什么 BF16 的精度比 FP16 低？
 

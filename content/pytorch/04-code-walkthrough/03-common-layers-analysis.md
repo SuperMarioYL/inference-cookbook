@@ -1,11 +1,12 @@
 ---
 title: "常见层实现分析"
+description: "比较卷积补边和 BatchNorm 的持久状态，实测训练与推理选择的均值。"
 weight: 3
 ---
 
 ## 1. 概述
 
-PyTorch 在 `torch/nn/modules/` 目录下提供了丰富的预定义网络层。这些层都继承自 `nn.Module`，在内部维护可学习参数（Parameter）和状态（Buffer），并在 `forward()` 方法中委托给 `torch.nn.functional` 中的无状态函数完成实际计算。
+模型切到 eval 后，某层为何与训练阶段给出不同结果？先区分层拥有的参数、缓冲区与本次输入。Linear 和卷积使用权重，BatchNorm 还可能保留跨批次统计，注意力则需要进一步核对头数和序列布局。
 
 Linear、Conv2d、BatchNorm2d 和 MultiheadAttention 都通过 Module 调用。对照各自的 forward，可以看到参数、运行统计量和输入在不同层里怎样参与计算。
 
@@ -199,31 +200,16 @@ class Conv2d(_ConvNd):
 
 ### 3.4 卷积计算流程
 
+一个通道的 3×3 输入，卷积核为 3×3，步幅 1，四边各补一格。看左上角原值为 1 时，两种方式的边界有何不同。
+
 ```mermaid
 flowchart TD
-    Input["输入张量 (N, C_in, H, W)"] --> CheckPad{"padding_mode == 'zeros'?"}
-
-    CheckPad -->|"是"| DirectConv["F.conv2d(input, weight, bias,<br/>stride, padding, dilation, groups)"]
-    CheckPad -->|"否"| PadFirst["F.pad(input, reversed_padding,<br/>mode=padding_mode)"]
-    PadFirst --> PaddedConv["F.conv2d(padded_input, weight, bias,<br/>stride, padding=0, dilation, groups)"]
-
-    DirectConv --> ATen["ATen - at::conv2d"]
-    PaddedConv --> ATen
-
-    ATen --> Backend{"设备后端选择"}
-    Backend --> CPU["CPU - MKLDNN / 原生实现"]
-    Backend --> CUDA["CUDA - cuDNN / cuBLAS"]
-    Backend --> Other["其他后端"]
-
-    CPU --> Output["输出张量 (N, C_out, H_out, W_out)"]
-    CUDA --> Output
-    Other --> Output
-
-    style Input fill:#4A90D9,color:#fff
-    style Output fill:#27AE60,color:#fff
-    style ATen fill:#9B59B6,color:#fff
-    style CPU fill:#E67E22,color:#fff
-    style CUDA fill:#E67E22,color:#fff
+    X["3×3 输入"] --> A["zeros · 卷积参数 padding=1"]
+    X --> B["replicate · 先补成 5×5"]
+    A --> C["左上补值为 0"]
+    B --> D["左上补值为 1，卷积 padding=0"]
+    C --> E["输出空间尺寸 3×3"]
+    D --> E
 ```
 
 ### 3.5 参数初始化
@@ -252,7 +238,9 @@ def reset_parameters(self) -> None:
 
 ### 4.2 _NormBase 初始化
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 class _NormBase(Module):
     def __init__(
         self,
@@ -355,32 +343,38 @@ class _BatchNorm(_NormBase):
 
 {{< stateboard >}}
 title: "BatchNorm 的均值从哪来"
-rows: ["模式", "归一化均值", "运行均值"]
+rows: ["当前批", "模式", "本次用的均值", "运行均值"]
 steps:
-  - title: "初始缓冲"
-    detail: "取一个通道，track_running_stats=True，running_mean 初值为 0。"
-    cells: [["训练"], ["·"], ["0"]]
+  - title: "第一次训练"
+    detail: "打开运行统计，初值为 0，momentum 取 0.1。训练用批均值 3。"
+    cells: [["2 和 4"], ["训练"], ["3"], ["0.3"]]
+    focus: [[2, 0], [3, 0]]
+  - title: "同一层切换 eval"
+    detail: "第二批的均值为 11，但这里使用已保存的 0.3，不再更新。"
+    cells: [["10 和 12"], ["推理"], ["0.3"], ["0.3"]]
     focus: [[2, 0]]
-  - title: "训练输入 [2, 4]"
-    detail: "本批均值为 3。momentum=0.1 时，更新后的运行均值为 0.9×0+0.1×3=0.3。"
-    cells: [["训练"], ["3"], ["0.3"]]
-    focus: [[1, 0], [2, 0]]
-  - title: "切换到 eval"
-    detail: "对后续输入使用保存的均值 0.3 和运行方差；eval 前向不会用这一批重新更新统计量。"
-    cells: [["推理"], ["0.3"], ["0.3"]]
-    focus: [[0, 0], [1, 0]]
+  - title: "另建不跟踪统计的层"
+    detail: "构造时关闭运行统计，eval 仍需用当前批的均值。"
+    cells: [["10 和 12"], ["推理"], ["11"], ["无"]]
+    focus: [[2, 0], [3, 0]]
 {{< /stateboard >}}
 
-**训练模式**行为：
-1. 计算当前 batch 的均值和方差
-2. 使用 batch 统计量进行归一化
-3. 更新 `running_mean` 和 `running_var`（指数移动平均）
-4. 应用可学习的仿射变换（gamma, beta）
+```python
+import torch
+from torch import nn
 
-**推理模式**行为：
-1. 使用预先计算好的 `running_mean` 和 `running_var`
-2. 归一化使用固定的统计量
-3. 应用可学习的仿射变换
+a = torch.tensor([2., 4.]).reshape(2, 1, 1, 1)
+b = torch.tensor([10., 12.]).reshape(2, 1, 1, 1)
+bn = nn.BatchNorm2d(1)
+bn(a)
+bn.eval()
+assert bn(b).mean().item() > 0
+torch.testing.assert_close(bn.running_mean, torch.tensor([0.3]))
+fresh = nn.BatchNorm2d(1, track_running_stats=False).eval()
+torch.testing.assert_close(fresh(b).mean(), torch.tensor(0.), atol=1e-5, rtol=0)
+```
+
+实际归一化还会使用方差，并根据配置应用缩放与偏置。图中只跟踪均值。
 
 **momentum 参数**：
 - `momentum=0.1`（默认）：`running_mean = (1 - momentum) * running_mean + momentum * batch_mean`

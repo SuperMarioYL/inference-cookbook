@@ -1,653 +1,74 @@
 ---
 title: "投机解码"
 weight: 1
+description: "用四个草稿位置比较首次拒绝和全部接受，按每轮实际提交数核算投机解码成本。"
 ---
 
-## 按实际提交长度评估一轮验证
+目标模型平时每次解码推进一个位置。投机解码先用成本较低的方法起草几个可能的后续 token，再让目标模型一次检查多个位置。要判断值不值得，先问这一轮**真正交给用户多少个新 token**，然后除以提议、验证和整理结果的总耗时。
 
-选择草稿长度时，记录一轮提议、通过验证和最终提交的 token 数。把提交长度除以本轮耗时，再和普通解码的输出速度比较。0.33.0 通过 `speculative_config` 选择算法。 [0.33.0 支持的投机算法](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/features/speculative_decoding/README.md)
+## 一个被拒绝的候选会影响谁
 
-## 为什么需要投机解码
-
-### Decode 阶段的瓶颈
-
-在[LLM 生成过程](../02-dl-fundamentals/05-llm-generation-process.md)中，我们了解到 Decode 阶段是**内存带宽密集型**的：
-
-```
-传统自回归生成：
-Token 1 → Model Forward → Token 2 → Model Forward → Token 3 → ...
-   |           |            |           |            |
-  GPU 利用率低   等待         GPU 利用率低   等待        GPU 利用率低
-```
-
-每次 Decode 只处理一个 token，无法充分利用 GPU 的并行计算能力。
-
-### 投机解码的核心思想
-
-投机解码受到 CPU 分支预测的启发：
-
-```mermaid
-flowchart LR
-    subgraph traditional["传统方法"]
-        A1[Token 1] --> B1[Model]
-        B1 --> C1[Token 2]
-        C1 --> D1[Model]
-        D1 --> E1[Token 3]
-        E1 --> F1[Model]
-        F1 --> G1[Token 4]
-    end
-
-    subgraph speculative["投机解码"]
-        A2[Token 1] --> B2[Draft Model]
-        B2 --> C2["Draft: 2,3,4"]
-        C2 --> D2[Target Model<br/>并行验证]
-        D2 --> E2["接受: 2,3<br/>拒绝: 4"]
-        E2 --> F2["输出: 2,3,4'"]
-    end
-```
-
-**关键洞察**：
-1. Draft 模型生成 K 个候选 token
-2. Target 模型一次性验证所有候选
-3. 接受正确的前缀，从第一个错误位置重新生成
-4. 验证的计算量 ≈ 生成一个 token，但产出多个 token
-
----
-
-## 投机解码的数学原理
-
-### 接受率分析
-
-设：
-- `p(x)` = Target 模型在位置 i 的概率分布
-- `q(x)` = Draft 模型在位置 i 的概率分布
-- `x_d` = Draft 模型采样的 token
-
-接受概率计算：
-```
-接受 x_d 的概率 = min(1, p(x_d) / q(x_d))
-```
-
-这种接受准则保证了最终输出的分布与只使用 Target 模型完全一致（无损加速）。
-
-### 加速比估算
-
-假设：
-- Draft 模型生成 K 个候选 token
-- 每个 token 的平均接受率为 α
-- Draft 模型的前向时间为 t_d
-- Target 模型的前向时间为 t_t
-
-预期接受的 token 数：
-```
-E[accepted] = α + α² + α³ + ... + α^K ≈ α/(1-α) （当 α < 1）
-```
-
-加速比：
-```
-Speedup = E[accepted] × t_t / (K × t_d + t_t)
-```
-
-例如，当 α = 0.8，K = 5，t_d = t_t/10 时：
-```
-E[accepted] ≈ 3.2 tokens
-Speedup ≈ 3.2 × t_t / (0.5 × t_t + t_t) = 2.1x
-```
-
----
-
-## vLLM 中的投机解码实现
-
-### 支持的投机解码方法
-
-vLLM V1 支持多种投机解码方法：
-
-```mermaid
-graph TD
-    A[Speculative Decoding] --> B[Draft Model]
-    A --> C[EAGLE]
-    A --> D[EAGLE3]
-    A --> E[Medusa]
-    A --> F[MTP]
-    A --> G[N-gram]
-
-    B --> B1[独立小模型<br/>如 TinyLlama]
-    C --> C1[EAGLE Head<br/>利用隐藏状态]
-    D --> D1[EAGLE3 Head<br/>多层隐藏状态]
-    E --> E1[多头预测<br/>并行采样]
-    F --> F1[Multi-Token Prediction<br/>多 token 预测]
-    G --> G1[基于历史<br/>N-gram 匹配]
-```
-
-### 核心代码结构
-
-投机解码的核心代码位于 `vllm/v1/spec_decode/` 目录：
-
-```
-vllm/v1/spec_decode/
-├── __init__.py
-├── llm_base_proposer.py # 基于模型的 proposer 共用实现
-├── eagle.py           # EAGLE Proposer
-├── draft_model.py     # Draft Model Proposer
-├── medusa.py          # Medusa Head
-├── metadata.py        # 投机解码元数据
-├── metrics.py         # 性能指标
-├── ngram_proposer.py  # N-gram 方法
-├── suffix_decoding.py # 后缀解码
-└── utils.py           # 工具函数
-
-vllm/v1/worker/gpu/spec_decode/
-├── eagle.py              # EAGLE CUDA Graph 支持
-├── eagle_cudagraph.py    # CUDA Graph 实现
-└── rejection_sampler.py   # 拒绝采样内核
-```
-
----
-
-## SpecDecodeBaseProposer 基类
-
-### 类定义与初始化
-
-`SpecDecodeBaseProposer` 是 EAGLE 与 draft-model 等基于模型的 proposer 共用的基类：
-
-```python
-# vllm/v1/spec_decode/llm_base_proposer.py（以下为教学简化）
-
-class SpecDecodeBaseProposer:
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        device: torch.device,
-        pass_hidden_states_to_model: bool,  # 是否传递隐藏状态
-        runner=None,
-    ):
-        self.vllm_config = vllm_config
-        self.speculative_config = vllm_config.speculative_config
-        self.draft_model_config = self.speculative_config.draft_model_config
-        self.method = self.speculative_config.method
-
-        # 配置参数
-        self.num_speculative_tokens = self.speculative_config.num_speculative_tokens
-        self.hidden_size = self.draft_model_config.get_hidden_size()
-
-        # 持久化缓冲区（用于 CUDA Graph）
-        self.input_ids = torch.zeros(
-            self.max_num_tokens, dtype=torch.int32, device=device
-        )
-        self.positions = torch.zeros(
-            self.max_num_tokens, dtype=torch.int64, device=device
-        )
-        self.hidden_states = torch.zeros(
-            (self.max_num_tokens, self.hidden_size),
-            dtype=self.dtype, device=device
-        )
-```
-
-### Proposer 工作流程
-
-```mermaid
-sequenceDiagram
-    participant Runner as ModelRunner
-    participant Proposer as SpecDecodeProposer
-    participant Draft as Draft Model
-    participant Cache as KV Cache
-
-    Runner->>Proposer: propose(target_hidden_states, next_token_ids)
-
-    Note over Proposer: 第一次前向传播
-    Proposer->>Proposer: set_inputs_first_pass()
-    Proposer->>Draft: model(input_ids, positions, hidden_states)
-    Draft-->>Proposer: logits, hidden_states
-    Proposer->>Proposer: argmax(logits) → token_1
-
-    loop 剩余 K-1 个 token
-        Note over Proposer: 增量前向传播
-        Proposer->>Proposer: 更新 positions, seq_lens
-        Proposer->>Proposer: 计算 slot_mapping
-        Proposer->>Draft: model(token_i, position, hidden_state)
-        Draft-->>Proposer: logits, hidden_states
-        Proposer->>Proposer: argmax(logits) → token_{i+1}
-    end
-
-    Proposer-->>Runner: draft_token_ids [batch, K]
-```
-
-### propose() 方法详解
-
-```python
-def propose(
-    self,
-    target_token_ids: torch.Tensor,      # [num_tokens]
-    target_positions: torch.Tensor,       # [num_tokens]
-    target_hidden_states: torch.Tensor,   # [num_tokens, hidden_size]
-    next_token_ids: torch.Tensor,         # [batch_size]
-    last_token_indices: torch.Tensor | None,
-    common_attn_metadata: CommonAttentionMetadata,
-    sampling_metadata: SamplingMetadata,
-    ...
-) -> torch.Tensor:
-    batch_size = common_attn_metadata.batch_size()
-
-    # 1. 设置第一次前向传播的输入
-    num_tokens, last_token_indices, common_attn_metadata = (
-        self.set_inputs_first_pass(
-            target_token_ids=target_token_ids,
-            next_token_ids=next_token_ids,
-            target_positions=target_positions,
-            last_token_indices=last_token_indices,
-            cad=common_attn_metadata,
-            num_rejected_tokens_gpu=num_rejected_tokens_gpu,
-        )
-    )
-
-    # 2. 构建 Attention Metadata
-    attn_metadata = attn_metadata_builder.build_for_drafting(
-        common_attn_metadata=common_attn_metadata, draft_index=0
-    )
-
-    # 3. 第一次前向传播
-    with set_forward_context(per_layer_attn_metadata, ...):
-        ret_hidden_states = self.model(
-            input_ids=self.input_ids[:num_input_tokens],
-            positions=self._get_positions(num_input_tokens),
-            hidden_states=self.hidden_states[:num_input_tokens]
-                          if self.pass_hidden_states_to_model else None,
-        )
-
-    # 4. 采样第一个 draft token
-    logits = self.model.compute_logits(last_hidden_states[last_token_indices])
-    draft_token_ids = logits.argmax(dim=-1)
-    draft_token_ids_list = [draft_token_ids]
-
-    # 5. 生成剩余的 draft tokens
-    for token_index in range(self.num_speculative_tokens - 1):
-        # 更新输入
-        input_ids = draft_token_ids_list[-1].int()
-        positions += 1
-
-        # 处理超出最大长度的情况
-        exceeds_max_model_len = positions >= self.max_model_len
-        clamped_positions = torch.where(exceeds_max_model_len, 0, positions)
-
-        # 更新序列长度
-        common_attn_metadata.seq_lens += 1
-
-        # 计算新的 slot mapping
-        block_numbers = clamped_positions // block_size
-        block_ids = common_attn_metadata.block_table_tensor.gather(
-            dim=1, index=block_numbers.view(-1, 1)
-        )
-        common_attn_metadata.slot_mapping = (
-            block_ids * block_size + clamped_positions % block_size
-        )
-        # 屏蔽超长位置
-        common_attn_metadata.slot_mapping.masked_fill_(
-            exceeds_max_model_len, PADDING_SLOT_ID
-        )
-
-        # 执行模型
-        with set_forward_context(...):
-            ret_hidden_states = self.model(
-                input_ids=self.input_ids[:input_batch_size],
-                positions=self._get_positions(input_batch_size),
-                hidden_states=self.hidden_states[:input_batch_size],
-            )
-
-        # 采样下一个 token
-        logits = self.model.compute_logits(last_hidden_states[:batch_size])
-        draft_token_ids = logits.argmax(dim=-1)
-        draft_token_ids_list.append(draft_token_ids)
-
-    # 返回所有 draft tokens
-    return torch.stack(draft_token_ids_list, dim=1)
-```
-
----
-
-## DraftModelProposer 详解
-
-### 独立 Draft 模型
-
-`DraftModelProposer` 使用独立的小模型（如 TinyLlama）作为 Draft：
-
-```python
-# vllm/v1/spec_decode/draft_model.py
-
-class DraftModelProposer(SpecDecodeBaseProposer):
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        device: torch.device,
-        runner=None,
-    ):
-        super().__init__(
-            vllm_config=vllm_config,
-            device=device,
-            pass_hidden_states_to_model=False,  # 不需要 Target 的隐藏状态
-            runner=runner,
-        )
-        # 验证约束
-        self._raise_if_multimodal()     # 暂不支持多模态
-        self._raise_if_mrope()          # 暂不支持 M-RoPE
-        self._raise_if_vocab_size_mismatch()  # 词表大小必须一致
-        self._raise_if_draft_tp_mismatch()    # TP 大小必须一致
-```
-
-### 输入处理
-
-Draft Model 的输入处理需要合并 Target 的输出：
-
-```python
-def set_inputs_first_pass(
-    self,
-    target_token_ids: torch.Tensor,
-    next_token_ids: torch.Tensor,
-    target_positions: torch.Tensor,
-    last_token_indices: torch.Tensor | None,
-    cad: CommonAttentionMetadata,
-    num_rejected_tokens_gpu: torch.Tensor | None,
-) -> tuple[int, torch.Tensor, CommonAttentionMetadata]:
-    batch_size = cad.batch_size()
-
-    # 使用 Triton kernel 合并 tokens
-    # target_toks: [a1, b1, b2, c1, c2, c3]
-    # next_toks:   [a2, b3, c4]
-    # 结果:        [a1, a2, b1, b2, b3, c1, c2, c3, c4]
-    merge_toks_kernel[grid](
-        target_toks_ptr=target_token_ids,
-        next_toks_ptr=next_token_ids,
-        query_start_locs_ptr=start_locs,
-        query_end_locs_ptr=end_locs,
-        out_ptr_merged_toks=self.input_ids,
-        out_ptr_is_rejected_tok=is_rejected_tok,
-        ...
-    )
-
-    # 重新计算 slot mapping
-    new_slot_mapping = compute_new_slot_mapping(
-        cad=cad,
-        new_positions=self.positions[:num_tokens],
-        is_rejected_token_mask=is_rejected_tok,
-        block_size=self._block_size(),
-        max_model_len=self.max_model_len,
-    )
-
-    return num_tokens, new_last_token_indices, new_cad
-```
-
-### 加载 Draft 模型
-
-```python
-def load_model(self, target_model: Any) -> None:
-    # 创建 Draft 模型专用的 VllmConfig
-    draft_vllm_config = create_vllm_config_for_draft_model(
-        target_model_vllm_config=self.vllm_config
-    )
-
-    logger.info(
-        "Starting to load draft model %s. TP=%d, rank=%d",
-        draft_vllm_config.model_config.model,
-        draft_vllm_config.parallel_config.tensor_parallel_size,
-        draft_vllm_config.parallel_config.rank,
-    )
-
-    # 加载模型并设置编译标签
-    with set_model_tag("draft_model"):
-        self.model = get_model(vllm_config=draft_vllm_config, prefix="draft_model")
-```
-
----
-
-## EAGLE Proposer 详解
-
-### EAGLE 方法原理
-
-EAGLE (Extrapolation Algorithm for Greater Language-model Efficiency) 利用 Target 模型的隐藏状态来预测 draft tokens：
-
-```mermaid
-graph TD
-    subgraph target_model["Target Model"]
-        T1[Input Token] --> T2[Transformer Layers]
-        T2 --> T3[Hidden States]
-        T3 --> T4[LM Head]
-        T4 --> T5[Output Token]
-    end
-
-    subgraph eagle_head["EAGLE Head"]
-        T3 --> E1[Feature Projection]
-        T5 --> E2[Token Embedding]
-        E1 --> E3[+]
-        E2 --> E3
-        E3 --> E4[Lightweight Transformer]
-        E4 --> E5[LM Head]
-        E5 --> E6[Draft Tokens]
-    end
-
-    style E1 fill:#f9f,stroke:#333
-    style E4 fill:#f9f,stroke:#333
-```
-
-**EAGLE 的关键创新**：
-1. 复用 Target 模型的隐藏状态，避免独立编码
-2. 只需要很少的额外参数（通常 < 1% 的 Target 模型）
-3. 共享 Token Embedding 和 LM Head 权重
-
-### EagleProposer 实现
-
-```python
-# vllm/v1/spec_decode/eagle.py
-
-class EagleProposer(SpecDecodeBaseProposer):
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        device: torch.device,
-        runner=None,
-    ):
-        super().__init__(
-            vllm_config,
-            device,
-            pass_hidden_states_to_model=True,  # 需要传递隐藏状态
-            runner=runner,
-        )
-```
-
-### 权重共享机制
-
-EAGLE 模型与 Target 模型共享权重：
-
-```python
-def load_model(self, target_model: nn.Module) -> None:
-    # 加载 EAGLE head
-    with set_model_tag("eagle_head"):
-        self.model = get_model(
-            vllm_config=self.vllm_config,
-            model_config=draft_model_config
-        )
-
-    # 检查是否需要共享 embedding
-    if hasattr(self.model, "has_own_embed_tokens"):
-        if not self.model.has_own_embed_tokens:
-            share_embeddings = True
-            logger.info("Sharing target model embedding weights with draft model")
-
-    if share_embeddings:
-        # 共享 embed_tokens
-        del self.model.model.embed_tokens
-        self.model.model.embed_tokens = target_embed_tokens
-
-    # 共享 lm_head
-    if share_lm_head:
-        del self.model.lm_head
-        self.model.lm_head = target_language_model.lm_head
-```
-
----
-
-## 拒绝采样（Rejection Sampling）
-
-### 核心算法
-
-拒绝采样确保输出分布与 Target 模型一致：
-
-```python
-# vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
-
-@triton.jit
-def _rejection_sample_kernel(
-    sampled_ptr,           # [num_reqs, num_speculative_steps + 1]
-    sampled_stride,
-    num_sampled_ptr,       # [num_reqs]
-    target_sampled_ptr,    # [num_draft_tokens + num_reqs]
-    input_ids_ptr,         # [num_draft_tokens + num_reqs]（draft tokens）
-    cu_num_logits_ptr,     # [num_reqs + 1]
-):
-    req_idx = tl.program_id(0)
-    start_idx = tl.load(cu_num_logits_ptr + req_idx)
-    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
-    num_tokens = end_idx - start_idx
-
-    num_sampled = 0
-    rejected = False
-
-    # 逐个比较 draft token 和 target token
-    for i in range(num_tokens - 1):
-        if not rejected:
-            target_sampled = tl.load(target_sampled_ptr + start_idx + i)
-            draft_sampled = tl.load(input_ids_ptr + start_idx + i + 1)
-
-            # 存储 target 的采样结果
-            tl.store(sampled_ptr + req_idx * sampled_stride + i, target_sampled)
-            num_sampled += 1
-
-            # 检查是否匹配
-            if target_sampled != draft_sampled:
-                rejected = True  # 一旦不匹配，后续全部拒绝
-
-    # 处理最后一个 token（bonus token）
-    if not rejected:
-        target_sampled = tl.load(target_sampled_ptr + start_idx + num_tokens - 1)
-        tl.store(
-            sampled_ptr + req_idx * sampled_stride + num_tokens - 1,
-            target_sampled
-        )
-        num_sampled += 1
-
-    tl.store(num_sampled_ptr + req_idx, num_sampled)
-```
-
-### 工作流程图解
+已有上下文相同，草稿依次为 a、b、c、d。它们是在前一个候选成立的前提下继续生成的。如果 c 被拒绝，即使 d 自己看似合理，也不能照搬到另一段上下文后面。
 
 {{< stateboard >}}
-title: 在第 3 个草稿位置停下
-rows: ["草稿", "验证", "输出"]
+title: "在第 3 个草稿位置停下"
+rows: ["草稿", "验证", "提交"]
 steps:
-  - title: "草稿长度 4"
-    detail: "同一段已确认上下文后，草稿模型提出 a、b、c、d。"
-    cells: [["a", "b", "c", "d"], ["·", "·", "·", "·"], ["·", "·", "·", "·"]]
+  - title: "一次验证四项"
+    detail: "目标模型检查多个候选位置。第 5 格留给全通过时可能多采的一项。"
+    cells: [["a", "b", "c", "d", "·"], ["·", "·", "·", "·", "·"], ["·", "·", "·", "·", "·"]]
     focus: [[0, 0], [0, 1], [0, 2], [0, 3]]
-  - title: "前两项被接受"
-    detail: "目标验证通过 a、b 的候选，累计提交两项。"
-    cells: [["a", "b", "c", "d"], ["通过", "通过", "·", "·"], ["a", "b", "·", "·"]]
-    focus: [[2, 0], [2, 1]]
-  - title: "第 3 项被拒绝"
-    detail: "在第 3 个位置按验证算法取替代 token x。后面的 d 原先依赖 c，随草稿尾部一起丢弃。"
-    cells: [["a", "b", "c", "d"], ["通过", "通过", "拒绝", "丢弃"], ["a", "b", "x", "·"]]
+  - title: "第三项被拒绝"
+    detail: "a、b 通过，第三处给出替代 x。丢弃依赖 c 的 d。本轮认可 2 个草稿，提交 3 个输出。"
+    cells: [["a", "b", "c", "d", "·"], ["通过", "通过", "拒绝", "丢弃", "·"], ["a", "b", "x", "·", "·"]]
     focus: [[1, 2], [1, 3], [2, 2]]
+  - title: "另一轮全部通过"
+    detail: "从相同起点考虑另一种可能。草稿四个都被接受，目标模型还能给出下一项 y。"
+    cells: [["a", "b", "c", "d", "·"], ["通过", "通过", "通过", "通过", "额外"], ["a", "b", "c", "d", "y"]]
+    focus: [[2, 0], [2, 1], [2, 2], [2, 3], [2, 4]]
 {{< /stateboard >}}
 
----
+这是一条链上的普通示例，假设没有遇到停止符、输出长度上限或其他截断条件。若采用候选树，同一深度可能有多个备选。每条候选只依赖自己的祖先，验证时要限制兄弟分支互相可见。计算工作按检查的候选计，输出按最终选中的那条路径计。
 
-## Tree-based 投机解码
+## 为什么随机采样不能只检查两个 ID 是否相等
 
-### 树结构 Draft
+在经典逐位置拒绝采样中，用 q 表示草稿分布，p 表示目标分布。草稿抽到 x 后，以 `min(1, p(x)/q(x))` 的概率接受。若拒绝，按 `max(p − q, 0)` 重新归一化后的分布取替代项。
 
-vLLM 支持树结构的投机解码，可以同时探索多个候选路径：
+例如词表只有 A、B，q 为 [0.8, 0.2]，p 为 [0.5, 0.5]。草稿给 A 时，以 0.625 的概率接受，总共保留 0.8×0.625＝0.5 的质量。B 的 0.2 全部接受。剩下 0.3 的拒绝质量全部补给 B，最终 A、B 各占一半。只写接受概率会漏掉决定最终分布的修正步骤。
 
-```mermaid
-graph TD
-    R[Root Token] --> A[Candidate A]
-    R --> B[Candidate B]
-    R --> C[Candidate C]
+贪心验证可以按目标模型选中的最高项逐位置比较。vLLM 有多种验证实现，读源码应确认采样参数和方法。以 [0.33.0 GPU 验证入口](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py#L250-L295)为例，它处理 logits、草稿和各请求的位置映射，再调用[验证实现](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py)。
 
-    A --> A1[A-1]
-    A --> A2[A-2]
-    B --> B1[B-1]
-    B --> B2[B-2]
-    C --> C1[C-1]
-    C --> C2[C-2]
+## 五个草稿能带来多少输出
 
-    A1 --> A11[A-1-1]
-    A2 --> A21[A-2-1]
-    B1 --> B11[B-1-1]
-    B2 --> B21[B-2-1]
+假设每一步在此前候选都通过时，下一项继续通过的条件概率恒为 α，最多起草 K 个。第一项能提交的概率是 α，前两项都能提交的概率是 α²。把这些概率相加得到被接受草稿的期望数。按前面不截断的规则，再加一个替代或额外输出。
 
-    style A fill:#9f9
-    style A1 fill:#9f9
-    style A11 fill:#9f9
-```
-
-### Tree Attention
-
-树结构需要特殊的注意力计算：
+$$
+E[A] = \sum_{i=1}^{K} \alpha^i,\qquad E[C]=1+E[A]
+$$
 
 ```python
-def propose_tree(
-    self,
-    batch_size: int,
-    logits: torch.Tensor,
-    positions: torch.Tensor,
-    hidden_states: torch.Tensor,
-    common_attn_metadata: CommonAttentionMetadata,
-    ...
-) -> list[torch.Tensor]:
-    # 解析投机 token 树
-    tree_depth = len(self.cu_drafts_per_level)
+from math import isclose
 
-    # 第一层：从 root 采样多个候选
-    num_children = self.child_drafts_per_level[0]
-    if num_children == 1:
-        draft_token_ids = logits.argmax(dim=-1).view(batch_size, -1)
-    else:
-        # Top-K 采样
-        draft_token_ids = torch.topk(
-            logits, num_children, dim=-1
-        ).indices.view(batch_size, -1)
-
-    draft_token_ids_list = [draft_token_ids]
-
-    # 逐层生成
-    for level in range(tree_depth - 1):
-        # 构建树注意力元数据
-        attn_metadata = tree_attn_metadata_builder.build_for_drafting(
-            common_attn_metadata=common_attn_metadata,
-            draft_index=level + 1
-        )
-
-        # 执行前向传播
-        with set_forward_context(...):
-            last_hidden_states, hidden_states = self.model(
-                input_ids=self.input_ids[:num_input_tokens],
-                positions=self.positions[:num_input_tokens],
-                hidden_states=self.hidden_states[:num_input_tokens],
-            )
-
-        # 为下一层采样
-        logits = self.model.compute_logits(draft_last_hidden_states)
-        num_children = self.child_drafts_per_level[level + 1]
-        if num_children == 1:
-            draft_token_ids = logits.argmax(dim=-1).view(batch_size, -1)
-        else:
-            draft_token_ids = torch.topk(
-                logits, num_children, dim=-1
-            ).indices.view(batch_size, -1)
-
-        draft_token_ids_list.append(draft_token_ids)
-
-    return draft_token_ids_list
+alpha, k = 0.8, 5
+accepted = sum(alpha**i for i in range(1, k + 1))
+committed = 1 + accepted
+round_cost = k * 0.1 + 1.0
+assert isclose(accepted, 2.68928)
+assert isclose(committed, 3.68928)
+print(round(committed / round_cost, 2))  # 2.46
 ```
 
----
+这个速度比假设每个草稿耗时为普通解码的一成，整轮目标验证等于一次普通解码，且忽略控制开销。实际验证更多位置可能变慢，还可能挤占其他请求可用的 KV。实测应以总提交数除以总时间，并记录首次拒绝出现在哪个位置。同一平均接受率不一定对应相同的有效前缀长度。
+
+## 选择草稿来源
+
+| 方法 | 从哪里得到候选 | 验证前先检查 |
+|---|---|---|
+| n-gram | 已有序列中重复出现的片段 | 提示里是否有可用重复历史 |
+| 独立草稿模型 | 较小模型逐步提议 | 词表、模型配对、权重与 KV 开销 |
+| EAGLE 系列 | 目标模型特征和配套的草稿头 | 具体版本所需的特征层、权重与位置对应 |
+
+下面是两个独立部署例子。使用模型前先检查设备和版本支持，按模型加载与首轮预热、稳定负载分开计时。比较同一目标模型的基线，固定提示、并发、输出上限与采样参数。
 
 ## 投机解码配置与使用
 
@@ -677,96 +98,7 @@ vllm serve Qwen/Qwen3-8B --max-model-len 2048 \
   --speculative-config '{"method":"draft_model","model":"Qwen/Qwen3-0.6B","num_speculative_tokens":5}'
 ```
 
-两种方法使用相同的聊天或补全 HTTP 路径。EAGLE 需要能和目标模型配套的草稿 head；按发行版核对方法名及模型配对。[n-gram 示例](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/features/speculative_decoding/n_gram.md) · [草稿模型部署](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/features/speculative_decoding/draft_model.md) · [EAGLE 部署](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/features/speculative_decoding/eagle.md)
-
-## 性能优化
-
-### CUDA Graph 支持
-
-投机解码支持 CUDA Graph 以减少 kernel launch 开销：
-
-```python
-class SpecDecodeBaseProposer:
-    def initialize_cudagraph_keys(self, cudagraph_mode: CUDAGraphMode) -> None:
-        """初始化 CUDA Graph dispatcher"""
-        if (
-            not self.speculative_config.enforce_eager
-            and cudagraph_mode.mixed_mode() in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]
-        ):
-            eagle_cudagraph_mode = CUDAGraphMode.PIECEWISE
-        else:
-            eagle_cudagraph_mode = CUDAGraphMode.NONE
-
-        self.cudagraph_dispatcher.initialize_cudagraph_keys(eagle_cudagraph_mode)
-```
-
-### 批量处理优化
-
-Padded Drafter Batch 避免动态形状：
-
-```python
-def prepare_inputs_padded(
-    self,
-    common_attn_metadata: CommonAttentionMetadata,
-    spec_decode_metadata: SpecDecodeMetadata,
-    valid_sampled_tokens_count: torch.Tensor,
-) -> tuple[CommonAttentionMetadata, torch.Tensor, torch.Tensor]:
-    """
-    准备投机解码的输入，使用 padding 保持固定形状。
-    被拒绝的 token 作为 padding，后续通过 token_indices_to_sample 过滤。
-    """
-    num_reqs = common_attn_metadata.num_reqs
-    device = valid_sampled_tokens_count.device
-
-    token_indices_to_sample = torch.empty(
-        (num_reqs,), dtype=torch.int32, device=device
-    )
-    num_rejected_tokens_gpu = torch.empty(
-        (num_reqs,), dtype=torch.int32, device=device
-    )
-
-    # 使用 Triton kernel 计算
-    eagle_prepare_inputs_padded_kernel[grid](
-        spec_decode_metadata.cu_num_draft_tokens,
-        valid_sampled_tokens_count,
-        common_attn_metadata.query_start_loc,
-        token_indices_to_sample,
-        num_rejected_tokens_gpu,
-        num_reqs,
-    )
-
-    return spec_common_attn_metadata, token_indices_to_sample, num_rejected_tokens_gpu
-```
-
----
-
-## 投机解码的限制与注意事项
-
-### 当前限制
-
-1. **多模态不完全支持**：某些投机解码方法不支持多模态模型
-2. **M-RoPE 限制**：Draft Model 方法不支持 M-RoPE 位置编码
-3. **词表大小**：Draft 和 Target 模型必须有相同的词表
-4. **张量并行**：Draft 和 Target 的 TP 大小必须一致
-
-### 最佳实践
-
-1. **选择合适的 K 值**：
-   - 较大的 K 增加预测深度，但降低平均接受率
-   - 通常 K=3-5 是较好的平衡点
-
-2. **Draft 模型选择**：
-   - 选择与 Target 模型同系列的小模型
-   - 确保词表完全一致
-   - EAGLE 通常比独立 Draft 模型效率更高
-
-3. **监控接受率**：
-   ```python
-   # 检查投机解码统计
-   # vLLM 会在日志中输出平均接受率等指标
-   ```
-
----
+两种方法使用相同的聊天或补全 HTTP 路径。EAGLE 需要能和目标模型配套的草稿 head。按发行版核对方法名及模型配对。[n-gram 示例](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/features/speculative_decoding/n_gram.md) · [草稿模型部署](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/features/speculative_decoding/draft_model.md) · [EAGLE 部署](https://github.com/vllm-project/vllm/blob/v0.33.0/docs/features/speculative_decoding/eagle.md)
 
 ## 参考资料
 
@@ -775,8 +107,4 @@ def prepare_inputs_padded(
 3. [Medusa 论文](https://arxiv.org/abs/2401.10774)
 4. [vLLM 0.33.0 投机解码文档](https://docs.vllm.ai/en/v0.33.0/features/speculative_decoding/)
 
----
-
-**导航**
-- 上一篇：[请求生命周期](../04-code-walkthrough/06-request-lifecycle.md)
-- 下一篇：[量化技术](02-quantization.md)
+[继续比较权重精度和运行开销](/vllm/05-advanced-topics/02-quantization/)。

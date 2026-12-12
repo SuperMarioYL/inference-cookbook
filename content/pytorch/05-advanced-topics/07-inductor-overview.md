@@ -1,11 +1,22 @@
 ---
 title: "TorchInductor 概览"
+description: "追踪 sin(x)+1，从 FX 图到逐点 IR、调度和实际生成的读写循环。"
 weight: 7
 ---
 
-> TorchInductor 是 PyTorch 的官方编译器后端,为 torch.compile 提供动态形状感知的代码生成能力
+一次加一和一次取正弦是否真的合成了单次遍历？运行下例时，先设置 `TORCH_LOGS=output_code`。从打印的输出路径反查代码，再看哪些步骤影响了决策。
 
----
+```python
+import torch
+
+def f(x):
+    return x.sin() + 1
+
+x = torch.arange(1024, dtype=torch.float32)
+torch.testing.assert_close(torch.compile(f, backend="inductor")(x), f(x))
+```
+
+查找读取 x、计算 sin、加一和写回输出的位置。若看见写出中间 sin 张量后又重新读取，就不是本例希望验证的单趟读写。不要只看源函数有几行。
 
 ## 1. 什么是 TorchInductor
 
@@ -20,45 +31,7 @@ TorchInductor 是 PyTorch 2.x 引入的**动态形状感知编译器后端**,作
 
 ### 在 torch.compile 栈中的位置
 
-```mermaid
-flowchart LR
-    subgraph user["用户层"]
-        A["torch.compile(model)"]
-    end
-
-    subgraph dynamo["TorchDynamo 层"]
-        B["字节码分析"]
-        C["图捕获"]
-        D["Guard 生成"]
-    end
-
-    subgraph fx["FX 层"]
-        E["FX GraphModule"]
-        F["符号形状推导"]
-    end
-
-    subgraph inductor["TorchInductor 层"]
-        G["GraphLowering"]
-        H["Scheduler"]
-        I["Codegen"]
-    end
-
-    subgraph runtime["运行时"]
-        J["编译后的可执行代码"]
-    end
-
-    A --> B
-    B --> C
-    C --> D
-    D --> E
-    E --> F
-    F --> G
-    G --> H
-    H --> I
-    I --> J
-
-    style inductor fill:#e1f5dd,stroke:#4caf50,stroke-width:3px
-```
+[编译器栈概览](/pytorch/05-advanced-topics/01-compiler-stack-overview/) 用自定义后端记录了 FX 图。这里替换成 Inductor，让后端根据输入的形状、类型和设备安排计算。
 
 **工作流程**:
 1. **Dynamo** 捕获 Python 字节码,生成 FX Graph
@@ -74,46 +47,12 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    subgraph input["输入"]
-        A["FX GraphModule"]
-    end
-
-    subgraph lowering["图降低层"]
-        B["GraphLowering"]
-        C["IR Generation"]
-    end
-
-    subgraph scheduling["调度层"]
-        D["Scheduler"]
-        E["Fusion Decision"]
-        F["Memory Planning"]
-    end
-
-    subgraph codegen["代码生成层"]
-        G["Triton Codegen"]
-        H["C++ Codegen"]
-        I["SIMD Codegen"]
-    end
-
-    subgraph output["输出"]
-        J["CompiledFxGraph"]
-    end
-
-    A --> B
-    B --> C
-    C --> D
-    D --> E
+    A["FX · sin 后加一"] --> B["lowering · 两个逐点计算"]
+    B --> C{"迭代域与依赖允许融合？"}
+    C -->|"允许且被选中"| D["循环内计算 sin 后加一"]
+    C -->|"否则"| E["分别调度，核对中间读写"]
+    D --> F["检查真实生成代码"]
     E --> F
-    F --> G
-    F --> H
-    F --> I
-    G --> J
-    H --> J
-    I --> J
-
-    style lowering fill:#e3f2fd,stroke:#2196f3,stroke-width:2px
-    style scheduling fill:#fff3e0,stroke:#ff9800,stroke-width:2px
-    style codegen fill:#f3e5f5,stroke:#9c27b0,stroke-width:2px
 ```
 
 ### 核心组件
@@ -133,54 +72,12 @@ flowchart TD
 
 ## 3. 目录结构详解
 
-```
-torch/_inductor/
-├── __init__.py                  # 公共 API: compile_fx, aoti_compile_and_package
-├── compile_fx.py                # 主编译流程 (2500+ 行)
-├── compile_fx_async.py          # 异步编译支持
-├── graph.py                     # GraphLowering 类 (FX → IR)
-├── ir.py                        # IR 定义 (4700+ 行)
-│   ├── IRNode, Loops, Pointwise, Reduction
-│   ├── View 类型 (Permute, Expand, Slice...)
-│   └── Layout (FixedLayout, FlexibleLayout)
-├── lowering.py                  # 算子 lowering (7400+ 行)
-├── scheduler.py                 # 融合与调度 (6800+ 行)
-├── select_algorithm.py          # 算法选择与自动调优
-├── codecache.py                 # 编译缓存
-├── config.py                    # 400+ 配置选项
-├── memory.py                    # 内存规划
-├── dependencies.py              # 依赖分析
-├── virtualized.py               # 虚拟算子接口
-├── pattern_matcher.py           # 模式匹配优化
-│
-├── codegen/                     # 代码生成后端
-│   ├── triton.py               # Triton 内核生成 (5500+ 行)
-│   ├── cpp.py                  # C++ 代码生成
-│   ├── cpp_wrapper_cpu.py      # CPU wrapper
-│   ├── cpp_wrapper_gpu.py      # GPU wrapper
-│   ├── simd.py                 # SIMD 优化
-│   ├── cuda/                   # CUDA 特定代码
-│   ├── rocm/                   # ROCm 后端
-│   ├── cutlass/                # CUTLASS 模板
-│   └── halide.py               # Halide 后端
-│
-├── fx_passes/                   # FX 图优化 passes (39+ 文件)
-│   ├── pre_grad.py             # 梯度前优化
-│   ├── post_grad.py            # 梯度后优化
-│   ├── fuse_attention.py       # Attention 融合
-│   ├── mkldnn_fusion.py        # MKLDNN 融合
-│   └── quantization.py         # 量化优化
-│
-├── kernel/                      # 特殊内核模板
-│   ├── mm.py                   # 矩阵乘法
-│   ├── conv.py                 # 卷积
-│   └── flex/                   # Flex Attention
-│
-└── runtime/                     # 运行时工具
-    ├── triton_heuristics.py    # Triton 启发式
-    ├── hints.py                # 内核提示
-    └── autotune_cache.py       # 自动调优缓存
-```
+| 要找的决定 | torch/_inductor 中的入口 |
+| --- | --- |
+| 谁进入编译 | compile_fx.py 的 compile_fx |
+| 谁建中间表示 | graph.py 的 GraphLowering |
+| 谁安排融合 | scheduler.py 的 Scheduler |
+| 谁生成设备代码 | codegen 目录下对应后端 |
 
 ---
 
@@ -188,7 +85,9 @@ torch/_inductor/
 
 ### compile_fx 主流程
 
-```python
+以下为省略部分参数的伪代码。
+
+```text
 # torch/_inductor/compile_fx.py
 def compile_fx(
     model: GraphModule,
@@ -217,38 +116,16 @@ def compile_fx(
 
 ### 编译阶段流程图
 
-```mermaid
-sequenceDiagram
-    participant User
-    participant CompileFx as compile_fx
-    participant FakeProp as FakeTensorProp
-    participant Passes as FX Passes
-    participant Lowering as GraphLowering
-    participant Scheduler
-    participant Codegen
-    participant Output as OutputCode
-
-    User->>CompileFx: FX GraphModule
-    CompileFx->>FakeProp: 符号形状推导
-    FakeProp-->>CompileFx: 带符号形状的 Graph
-
-    CompileFx->>Passes: 图优化
-    Note over Passes: pre_grad, post_grad, <br/>joint_graph passes
-    Passes-->>CompileFx: 优化后的 Graph
-
-    CompileFx->>Lowering: FX → IR 转换
-    Lowering-->>CompileFx: IR Nodes
-
-    CompileFx->>Scheduler: 融合与调度
-    Scheduler-->>CompileFx: Fusion Groups
-
-    CompileFx->>Codegen: 代码生成
-    Note over Codegen: Triton / C++ / SIMD
-    Codegen-->>CompileFx: 生成的代码
-
-    CompileFx->>Output: 编译并包装
-    Output-->>User: CompiledFxGraph
-```
+{{< trace >}}
+title: "区分编译与实际调用"
+actors: ["调用方", "编译入口", "调度器", "生成物"]
+steps:
+  - {from: 0, to: 1, label: "传入图和样例", detail: "后端利用样例的形状和布局做推导。"}
+  - {from: 1, to: 2, label: "安排计算", detail: "确定依赖、可融合范围和缓冲区。"}
+  - {from: 2, to: 3, label: "生成可运行代码", detail: "将循环或库调用放入最终入口。"}
+  - {from: 0, to: 3, label: "实际输入 x", detail: "运行时读取真实数据，复用条件由外层检查。"}
+  - {from: 3, to: 0, label: "返回 sin(x)+1", detail: "与 eager 结果核对。"}
+{{< /trace >}}
 
 ---
 
@@ -258,45 +135,10 @@ Inductor 使用分层的 IR 表示计算:
 
 ### IR 层级结构
 
-```mermaid
-classDiagram
-    class IRNode {
-        <<abstract>>
-    }
-
-    class Loops {
-        +ranges: List[Expr]
-        +reduction_ranges: List[Expr]
-    }
-
-    class Pointwise {
-        +inner_fn: Callable
-        支持 element-wise 操作
-    }
-
-    class Reduction {
-        +reduction_type: str
-        +inner_fn: Callable
-        支持归约操作(sum, max, ...)
-    }
-
-    class BaseView {
-        +data: IRNode
-        零拷贝视图变换
-    }
-
-    class Buffer {
-        +layout: Layout
-        +data: IRNode
-        张量存储抽象
-    }
-
-    IRNode <|-- Loops
-    IRNode <|-- BaseView
-    IRNode <|-- Buffer
-    Loops <|-- Pointwise
-    Loops <|-- Reduction
-```
+| IR 例子 | 迭代域 | 依赖 |
+| --- | --- | --- |
+| Pointwise | 输出位置 i | sin(x[i]) 与加一可在同一位置完成 |
+| Reduction | 输出行 i 与归约列 j | 求和需要收集同一行多个位置的贡献 |
 
 **关键 IR 类型**:
 - **Pointwise**: Element-wise 操作 (如 `add`, `relu`)
@@ -331,22 +173,16 @@ result = compiled_model(x, y)
 
 ### 编译过程
 
-1. **Dynamo 捕获**: 捕获 `model` 的计算图
-2. **生成 FX Graph**:
-   ```
-   graph():
-       %x : [num_users=1] = placeholder[target=x]
-       %y : [num_users=1] = placeholder[target=y]
-       %add : [num_users=1] = call_function[target=operator.add](args = (%x, %y))
-       %mul : [num_users=1] = call_function[target=operator.mul](args = (%add, 2))
-       %sum : [num_users=1] = call_method[target=sum](args = (%mul,))
-       return sum
-   ```
-3. **Inductor 编译**:
-   - `add` + `mul` 融合为单一 Pointwise 内核
-   - `sum` 编译为 Reduction 内核
-4. **生成 Triton 代码**: 两个优化内核
-5. **执行**: 直接运行编译后的代码
+先打印或检查本次捕获的 FX 图。下面是逻辑节点举例，实际名称可能随前端变化。
+
+```text
+x, y = 两个输入
+a = add(x, y)
+b = mul(a, 2)
+out = sum(b)
+```
+
+加法与乘法具有相同的逐点迭代域，归约则需要处理多个位置。它们是否共用一次循环、是否拆成多个内核，由具体形状、设备与调度决定。以开篇方法查看真实输出代码，不能从三条算术指令直接推算启动次数。
 
 ---
 

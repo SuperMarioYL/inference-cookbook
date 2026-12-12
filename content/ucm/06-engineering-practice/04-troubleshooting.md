@@ -1,7 +1,17 @@
 ---
 title: "沿着缓存读写路径定位问题"
+description: "从启动、命中、回填和等待四类现象找到第一处缺失的证据，再按后端和进程深入排查。"
 weight: 4
 ---
+
+先找第一处缺失的证据。若后一步尚未开始，先检查上一步的输出，再改参数。
+
+| 现象 | 第一份证据 | 对照位置 |
+|---|---|---|
+| 服务未启动 | worker 的包路径、原生库错误与 YAML 可读性 | [安装组合](./01-deployment-guide.md) |
+| 有回答，但没有外部读取 | 设备已覆盖多少位置，前缀键是否一致 | [分层指标](../05-shared-infrastructure/02-metrics-observability.md) |
+| 命中后仍等待 | 目标块映射、任务是否提交以及等待方 | [集成调试](../04-vllm-integration/06-integration-debug.md) |
+| 已读回但很慢 | 未被计算重叠的等待、排队与实际 I/O 量 | [性能对照](./03-performance-tuning.md) |
 
 ## Connector 启动前报错
 

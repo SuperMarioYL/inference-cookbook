@@ -1,7 +1,10 @@
 ---
 title: "性能测试"
+description: "按右下对齐与窗口交集精确统计有效计算量，区分首次调用、预热与热态 GPU 时间。"
 weight: 4
 ---
+
+计时前先确认两个实现看见相同的键。四行四列的因果注意力包含对角线，共用到 10 个位置。一个查询读取 8 项历史时则能看到全部 8 项。把两者都按一半长度估算，会给出不同程度的偏差。
 
 ## 目录
 
@@ -20,27 +23,21 @@ weight: 4
 
 比较两个内核时，先固定 Q/K/V 的形状、dtype、mask 和前向或反向模式。预热后用设备事件给相同的一段计算计时。
 
-{{< stateboard >}}
+{{< timeline >}}
 title: "分开记录首次编译和热态 GPU 时间"
-rows: ["阶段", "计时边界", "报告值"]
+unit: 阶段
+ticks: [0, 1, 2, 3, 4, 5, 6]
+tracks:
+  - name: "主机"
+    bars: [[0, 2, "首次同步"], [2, 3, "预热"], [3, 5, "提交多次"], [5, 6, "等待"]]
+  - name: "GPU"
+    bars: [[1, 2, "首轮"], [2, 3, "预热"], [3, 5, "测量区间"]]
 steps:
-  - title: "首次调用"
-    detail: "固定 shape、dtype、mask。第一次运行可能包含初始化或即时编译，用主机时钟和设备同步测完整耗时。"
-    cells: [["首次调用"], ["主机同步"], ["冷耗时"]]
-    focus: [[2, 0]]
-  - title: "预热相同形状"
-    detail: "执行若干相同的调用，等待编译和分配完成后再开始热态测量。"
-    cells: [["预热"], ["同步"], ["·"]]
-    focus: [[0, 0]]
-  - title: "采样 GPU 时间"
-    detail: "用同一 stream 的 CUDA events 包住多次调用，等末尾事件完成后取每次耗时。"
-    cells: [["重复执行"], ["CUDA event"], ["热耗时"]]
-    focus: [[1, 0], [2, 0]]
-  - title: "报告比较条件"
-    detail: "保留输出误差、GPU 型号、输入规模及采样次数，再比较吞吐或延迟。"
-    cells: [["整理"], ["相同输入"], ["冷、热分列"]]
-    focus: [[2, 0]]
-{{< /stateboard >}}
+  - {at: 2, title: "冷启动", detail: "主机时钟包住第一次调用和同步，首次编译可能在这里发生。"}
+  - {at: 3, title: "预热结束", detail: "等待相同输入形状的预热调用完成，再记开始事件。"}
+  - {at: 5, title: "事件计时", detail: "同一 stream 的起止事件包住多次调用，单位由 elapsed_time 返回。"}
+  - {at: 6, title: "读取结果", detail: "等待事件完成再除以次数。横轴仅表示顺序，不是实测毫秒。"}
+{{< /timeline >}}
 
 ---
 
@@ -63,52 +60,47 @@ $$\text{FLOPs} = 2 \times B \times H \times S_q \times \bar{S}_k \times (d + d_v
 
 ### 2.2 因果遮蔽的有效序列长度
 
-因果遮蔽下，注意力矩阵是下三角，平均有效长度为：
-
-$$\bar{S}_k = \frac{\max(0, S_k - S_q) + S_k}{2}$$
-
-当 $S_q = S_k$ 时，$\bar{S}_k = S_k / 2$，即因果注意力的计算量约为全注意力的一半。
+对第 i 行，令 `c=i+Sk−Sq`，因果边界为 j≤c。窗口给出另一个闭区间。与 [0,Sk−1] 求交后，有效数为 `max(0, 右端−左端+1)`。将所有行的有效数相加，再除以 Sq，才是平均有效长度。等长纯因果时平均为 (Sk+1)/2。参见 [FA2 的窗口与因果定义](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3.post2/README.md)。
 
 ### 2.3 FLOPS 计算函数
 
+以下函数在 CPU 上统计一次前向两次矩阵乘的有效工作量。适用于每条序列形状相同的 batch，变长场景逐条相加。未统计 softmax、无效填充和额外重算。
+
 ```python
+def visible_pairs(sq, sk, causal=False, window_size=(-1, -1)):
+    left, right = window_size
+    count = 0
+    for i in range(sq):
+        center = i + sk - sq
+        lo = 0 if left == -1 else max(0, center - left)
+        hi = sk - 1 if right == -1 else min(sk - 1, center + right)
+        if causal:
+            hi = min(hi, center)
+        count += max(0, hi - lo + 1)
+    return count
+
 def flops(batch, nheads, seqlen_q, seqlen_k, headdim, headdim_v=None,
           causal=False, window_size=(-1, -1)):
-    """计算注意力操作的浮点运算次数"""
-    if headdim_v is None:
-        headdim_v = headdim
-    if causal:
-        # 因果：下三角平均
-        avg_seqlen = (max(0, seqlen_k - seqlen_q) + seqlen_k) / 2
-    else:
-        if window_size == (-1, -1):
-            avg_seqlen = seqlen_k
-        else:
-            # 滑动窗口：计算每行的有效范围
-            import torch
-            row_idx = torch.arange(seqlen_q)
-            col_left = torch.maximum(
-                row_idx + seqlen_k - seqlen_q - window_size[0],
-                torch.tensor(0)
-            )
-            col_right = torch.minimum(
-                row_idx + seqlen_k - seqlen_q + window_size[1],
-                torch.tensor(seqlen_k - 1)
-            )
-            avg_seqlen = (col_right - col_left + 1).float().mean().item()
-    return batch * nheads * 2 * seqlen_q * avg_seqlen * (headdim + headdim_v)
+    dv = headdim if headdim_v is None else headdim_v
+    pairs = visible_pairs(seqlen_q, seqlen_k, causal, window_size)
+    return 2 * batch * nheads * pairs * (headdim + dv)
+
+assert visible_pairs(4, 4, True) == 10
+assert visible_pairs(2, 5, True) == 9
+assert visible_pairs(4, 4, True, (1, 0)) == 7
+assert visible_pairs(1, 8, True) == 8
+assert visible_pairs(5, 2, True) == 3
 ```
 
 ### 2.4 TFLOPS 计算
 
-```python
-# 时间（秒）→ TFLOPS
-tflops = flops_count / (time_seconds * 1e12)
+若计时为毫秒，先换成秒。例如假设一次前向为 0.5 ms，下列数字只演示换算。
 
-# 示例：batch=8, heads=32, seqlen=2048, headdim=128, causal
-f = flops(8, 32, 2048, 2048, 128, causal=True)
-# f = 8 × 32 × 2 × 2048 × 1024 × 256 = 274,877,906,944
-# 如果耗时 0.5ms: TFLOPS = 274.9e9 / (0.5e-3 × 1e12) = 549.8 TFLOPS
+```python
+work = flops(8, 32, 2048, 2048, 128, causal=True)
+assert work == 275_012_124_672
+time_ms = 0.5
+print(work / (time_ms * 1e9))  # 约 550.02 TFLOP/s
 ```
 
 ---
@@ -143,7 +135,6 @@ out, time_fwd = benchmark_forward(
     verbose=True,
     desc='Flash Attention Forward'
 )
-# 输出: Flash Attention Forward: 0.45 ms
 
 # 反向 benchmark
 _, time_bwd = benchmark_backward(
@@ -166,7 +157,7 @@ _, time_combined = benchmark_combined(
 
 ### 3.2 使用 Triton do_bench
 
-更底层的计时工具，精确控制 warmup 和重复次数：
+[Triton do_bench](https://triton-lang.org/main/python-api/generated/triton.testing.do_bench.html) 的 warmup 与 rep 是以毫秒计的时间预算，和 CUDA Events 示例中指定的运行次数不同。
 
 ```python
 from triton.testing import do_bench
@@ -174,8 +165,8 @@ from triton.testing import do_bench
 # 返回毫秒级时间
 time_ms = do_bench(
     lambda: flash_attn_func(q, k, v, causal=True),
-    warmup=3,     # 预热次数
-    rep=30,       # 测量次数
+    warmup=3,  # 毫秒
+    rep=30,    # 毫秒
 )
 print(f"前向延迟: {time_ms:.3f} ms")
 
@@ -250,12 +241,7 @@ for headdim in [64, 128, 256]:
 
 ### 4.4 结果输出格式
 
-```
-### headdim = 128, causal = True, seqlen = 2048 ###
-Fav2:  0.452 ms    → 610.2 TFLOPS
-Fav3:  0.318 ms    → 867.3 TFLOPS
-cuDNN: 0.425 ms    → 649.1 TFLOPS
-```
+记录实际结果时保留 GPU、包版本、精度、batch、头数、两种序列长度和 mask。上面的假设输入若用 0.5 ms 完成，填 `有效工作量 275012124672 FLOP，550.02 TFLOP/s`。没有对应测量记录时不要将这个数字归给某种实现。
 
 ---
 
@@ -374,7 +360,7 @@ def benchmark_memory(batch, seqlen, nheads, headdim, causal=True):
     print(f"Config: B={batch}, S={seqlen}, H={nheads}, D={headdim}")
     print(f"  Flash Attention 峰值显存: {mem_after:.2f} GB")
     print(f"  标准注意力矩阵大小: {attn_matrix_gb:.2f} GB")
-    print(f"  节省: {attn_matrix_gb / (mem_after - mem_before + 0.01):.1f}×")
+    print(f"本次操作峰值增量: {mem_after - mem_before:.3f} GB")
 
 benchmark_memory(4, 4096, 32, 128)
 benchmark_memory(2, 16384, 32, 128)
@@ -447,60 +433,28 @@ print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=10))
 
 ### 8.1 影响性能的关键因素
 
-```mermaid
-graph TD
-    A["性能"] --> B["序列长度"]
-    A --> C["Head Dimension"]
-    A --> D["Batch × Heads"]
-    A --> E["数据类型"]
-    A --> F["遮蔽模式"]
-
-    B -->|"越长越好<br/>（摊薄开销）"| B1["S >= 512 效率较高"]
-    C -->|"8 的倍数最优"| C1["128 最常见"]
-    D -->|"影响 SM 占用"| D1["越大越好"]
-    E -->|"FP8 > BF16 > FP16"| E1["带宽效率"]
-    F -->|"因果 ≈ 非因果/2"| F1["块级跳过优化"]
-```
+| 改变一项 | 保持不变 | 观察 |
+| --- | --- | --- |
+| 长度 | batch、头数、精度 | 有效 FLOPs 与耗时 |
+| 头维 | 长度、掩码 | 实际内核与补齐开销 |
+| 分段数 | KV 与查询 | 合并开销和输出误差 |
+| 精度 | 相同注意力定义 | 数值误差和延迟 |
 
 ### 8.2 序列长度
 
-Flash Attention 在长序列上优势更明显。短序列（< 256）时，内核启动开销占比较高，优势不明显。
+用同一实现分别测多个长度，报告具体形状。因果和局部注意力都应按有效对数重新计数。
 
 ### 8.3 Head Dimension
 
-- **最优**：64, 128（匹配 GMMA 指令宽度）
-- **良好**：96, 192, 256（内部对齐处理）
-- **次优**：非 8 倍数（需要 padding，浪费计算）
+先核对当前版本支持的维度，用实际内核名确认是否走了带补齐的分支。
 
 ### 8.4 Batch 与 Heads
 
-增加 batch size 或 heads 可以提高 SM 利用率。当 `batch × heads < SM 数量` 时，GPU 未被充分利用。此时可以：
-
-1. 增大 batch size
-2. 使用 Split-KV（推理场景）
-3. 使用 PackGQA（GQA 场景）
+用更多任务换取吞吐，可能提高单次请求的延迟。保留每批时间和每秒处理的 token 数。
 
 ### 8.5 Decode 场景优化
 
-Decode 场景（seqlen_q=1）的优化重点：
-
-1. **Split-KV**：`num_splits=0`（自动决策）
-2. **PackGQA**：`pack_gqa=True`（GQA 时）
-3. **FP8 KV Cache**：减少带宽需求
-4. **Paged KV Cache**：提高内存利用率
-5. **CUDA Graph**：消除 CPU 开销
-
-```python
-# Decode 优化完整示例
-out = flash_attn_with_kvcache(
-    q,                       # (batch, 1, nheads, headdim)
-    k_cache, v_cache,
-    cache_seqlens=cache_seqlens,
-    causal=True,
-    num_splits=0,            # 自动 Split-KV
-    # pack_gqa=True,         # GQA 时启用
-)
-```
+优先比较自动选择和不拆分的结果。`pack_gqa` 是此处 FA3 的选项，不应直接传给 FA2 稠密函数。预分配与分页可用 [KV Cache 的容量示例](/flashattention/06-advanced-features/02-kv-cache-inference/) 估算空间，延迟需分别测量。
 
 ---
 

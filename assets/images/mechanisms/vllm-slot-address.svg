@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 472 245" role="img" aria-labelledby="vllm-slot-address-title">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 472 318" role="img" aria-labelledby="vllm-slot-address-title">
   <title id="vllm-slot-address-title">逻辑位置怎样换成物理槽位</title>
   <desc>块表为 5、2、8、12。按商查表，按余数确定块内位置。</desc>
   <text x="16" y="29" class="diagram-title" text-anchor="start">逻辑位置怎样换成物理槽位</text>
@@ -21,6 +21,40 @@
     <rect x="345" y="98" width="62" height="36" rx="5" class="idle"/><text x="376.0" y="121.0" class="label" text-anchor="middle">12</text>
     <text x="16" y="176" class="number" text-anchor="start">位置 15 ÷ 16 → 块 0，余 15</text>
     <text x="16" y="215" class="label" text-anchor="start">物理槽位 = 5 × 16 + 15 = 95</text>
+
+    <text x="16" y="253" class="label">P5 的 16 格 · 偏移 15</text>
+    <rect x="16" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="28.5" y="286" text-anchor="middle" class="label">0</text>
+    <rect x="43" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="55.5" y="286" text-anchor="middle" class="label">1</text>
+    <rect x="70" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="82.5" y="286" text-anchor="middle" class="label">2</text>
+    <rect x="97" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="109.5" y="286" text-anchor="middle" class="label">3</text>
+    <rect x="124" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="136.5" y="286" text-anchor="middle" class="label">4</text>
+    <rect x="151" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="163.5" y="286" text-anchor="middle" class="label">5</text>
+    <rect x="178" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="190.5" y="286" text-anchor="middle" class="label">6</text>
+    <rect x="205" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="217.5" y="286" text-anchor="middle" class="label">7</text>
+    <rect x="232" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="244.5" y="286" text-anchor="middle" class="label">8</text>
+    <rect x="259" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="271.5" y="286" text-anchor="middle" class="label">9</text>
+    <rect x="286" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="298.5" y="286" text-anchor="middle" class="label">10</text>
+    <rect x="313" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="325.5" y="286" text-anchor="middle" class="label">11</text>
+    <rect x="340" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="352.5" y="286" text-anchor="middle" class="label">12</text>
+    <rect x="367" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="379.5" y="286" text-anchor="middle" class="label">13</text>
+    <rect x="394" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="406.5" y="286" text-anchor="middle" class="label">14</text>
+    <rect x="421" y="264" width="25" height="33" rx="3" class="fresh"/>
+    <text x="433.5" y="286" text-anchor="middle" class="label">15</text>
   </g>
   <g data-frame="1" display="none">
     <title>查位置 16</title>
@@ -35,6 +69,40 @@
     <rect x="345" y="98" width="62" height="36" rx="5" class="idle"/><text x="376.0" y="121.0" class="label" text-anchor="middle">12</text>
     <text x="16" y="176" class="number" text-anchor="start">位置 16 ÷ 16 → 块 1，余 0</text>
     <text x="16" y="215" class="label" text-anchor="start">物理槽位 = 2 × 16 + 0 = 32</text>
+
+    <text x="16" y="253" class="label">P2 的 16 格 · 偏移 0</text>
+    <rect x="16" y="264" width="25" height="33" rx="3" class="fresh"/>
+    <text x="28.5" y="286" text-anchor="middle" class="label">0</text>
+    <rect x="43" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="55.5" y="286" text-anchor="middle" class="label">1</text>
+    <rect x="70" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="82.5" y="286" text-anchor="middle" class="label">2</text>
+    <rect x="97" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="109.5" y="286" text-anchor="middle" class="label">3</text>
+    <rect x="124" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="136.5" y="286" text-anchor="middle" class="label">4</text>
+    <rect x="151" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="163.5" y="286" text-anchor="middle" class="label">5</text>
+    <rect x="178" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="190.5" y="286" text-anchor="middle" class="label">6</text>
+    <rect x="205" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="217.5" y="286" text-anchor="middle" class="label">7</text>
+    <rect x="232" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="244.5" y="286" text-anchor="middle" class="label">8</text>
+    <rect x="259" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="271.5" y="286" text-anchor="middle" class="label">9</text>
+    <rect x="286" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="298.5" y="286" text-anchor="middle" class="label">10</text>
+    <rect x="313" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="325.5" y="286" text-anchor="middle" class="label">11</text>
+    <rect x="340" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="352.5" y="286" text-anchor="middle" class="label">12</text>
+    <rect x="367" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="379.5" y="286" text-anchor="middle" class="label">13</text>
+    <rect x="394" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="406.5" y="286" text-anchor="middle" class="label">14</text>
+    <rect x="421" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="433.5" y="286" text-anchor="middle" class="label">15</text>
   </g>
   <g data-frame="2" display="none">
     <title>查位置 35</title>
@@ -49,6 +117,40 @@
     <rect x="345" y="98" width="62" height="36" rx="5" class="idle"/><text x="376.0" y="121.0" class="label" text-anchor="middle">12</text>
     <text x="16" y="176" class="number" text-anchor="start">位置 35 ÷ 16 → 块 2，余 3</text>
     <text x="16" y="215" class="label" text-anchor="start">物理槽位 = 8 × 16 + 3 = 131</text>
+
+    <text x="16" y="253" class="label">P8 的 16 格 · 偏移 3</text>
+    <rect x="16" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="28.5" y="286" text-anchor="middle" class="label">0</text>
+    <rect x="43" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="55.5" y="286" text-anchor="middle" class="label">1</text>
+    <rect x="70" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="82.5" y="286" text-anchor="middle" class="label">2</text>
+    <rect x="97" y="264" width="25" height="33" rx="3" class="fresh"/>
+    <text x="109.5" y="286" text-anchor="middle" class="label">3</text>
+    <rect x="124" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="136.5" y="286" text-anchor="middle" class="label">4</text>
+    <rect x="151" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="163.5" y="286" text-anchor="middle" class="label">5</text>
+    <rect x="178" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="190.5" y="286" text-anchor="middle" class="label">6</text>
+    <rect x="205" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="217.5" y="286" text-anchor="middle" class="label">7</text>
+    <rect x="232" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="244.5" y="286" text-anchor="middle" class="label">8</text>
+    <rect x="259" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="271.5" y="286" text-anchor="middle" class="label">9</text>
+    <rect x="286" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="298.5" y="286" text-anchor="middle" class="label">10</text>
+    <rect x="313" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="325.5" y="286" text-anchor="middle" class="label">11</text>
+    <rect x="340" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="352.5" y="286" text-anchor="middle" class="label">12</text>
+    <rect x="367" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="379.5" y="286" text-anchor="middle" class="label">13</text>
+    <rect x="394" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="406.5" y="286" text-anchor="middle" class="label">14</text>
+    <rect x="421" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="433.5" y="286" text-anchor="middle" class="label">15</text>
   </g>
   <g data-frame="3" display="none">
     <title>查位置 48</title>
@@ -63,5 +165,39 @@
     <rect x="345" y="98" width="62" height="36" rx="5" class="stored"/><text x="376.0" y="121.0" class="label" text-anchor="middle">12</text>
     <text x="16" y="176" class="number" text-anchor="start">位置 48 ÷ 16 → 块 3，余 0</text>
     <text x="16" y="215" class="label" text-anchor="start">物理槽位 = 12 × 16 + 0 = 192</text>
+
+    <text x="16" y="253" class="label">P12 的 16 格 · 偏移 0</text>
+    <rect x="16" y="264" width="25" height="33" rx="3" class="fresh"/>
+    <text x="28.5" y="286" text-anchor="middle" class="label">0</text>
+    <rect x="43" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="55.5" y="286" text-anchor="middle" class="label">1</text>
+    <rect x="70" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="82.5" y="286" text-anchor="middle" class="label">2</text>
+    <rect x="97" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="109.5" y="286" text-anchor="middle" class="label">3</text>
+    <rect x="124" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="136.5" y="286" text-anchor="middle" class="label">4</text>
+    <rect x="151" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="163.5" y="286" text-anchor="middle" class="label">5</text>
+    <rect x="178" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="190.5" y="286" text-anchor="middle" class="label">6</text>
+    <rect x="205" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="217.5" y="286" text-anchor="middle" class="label">7</text>
+    <rect x="232" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="244.5" y="286" text-anchor="middle" class="label">8</text>
+    <rect x="259" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="271.5" y="286" text-anchor="middle" class="label">9</text>
+    <rect x="286" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="298.5" y="286" text-anchor="middle" class="label">10</text>
+    <rect x="313" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="325.5" y="286" text-anchor="middle" class="label">11</text>
+    <rect x="340" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="352.5" y="286" text-anchor="middle" class="label">12</text>
+    <rect x="367" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="379.5" y="286" text-anchor="middle" class="label">13</text>
+    <rect x="394" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="406.5" y="286" text-anchor="middle" class="label">14</text>
+    <rect x="421" y="264" width="25" height="33" rx="3" class="idle"/>
+    <text x="433.5" y="286" text-anchor="middle" class="label">15</text>
   </g>
 </svg>

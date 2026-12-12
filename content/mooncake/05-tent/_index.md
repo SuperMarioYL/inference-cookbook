@@ -6,4 +6,4 @@ description: >
   下一代拓扑感知传输引擎 - Transfer Engine NEXT
 ---
 
-同样一笔读请求，在本机 GPU 互联和跨主机 NIC 上可能走不同的通路。TENT 为可达的路径选择 transport，再用切片和运行时反馈分配工作。[选路](./01-design-overview.md) · [v0.3.14 新增能力](https://github.com/kvcache-ai/Mooncake/releases/tag/v0.3.14)
+TENT 先根据内存类型和可达性[确定可用后端](/mooncake/05-tent/03-transport-backends/)。选中 RDMA 后，还可以按[链路状态分配切片](/mooncake/05-tent/01-design-overview/)。若需要主机中转，再查[谁持有暂存缓冲](/mooncake/05-tent/02-runtime-internals/)。

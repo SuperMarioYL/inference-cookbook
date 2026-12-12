@@ -1,5 +1,6 @@
 ---
 title: "DispatchKey 系统"
+description: "从两个 CPU 输入的派发键出发，观察线程上下文和算子掩码怎样缩小候选集。"
 weight: 6
 ---
 
@@ -11,37 +12,18 @@ weight: 6
 
 ## 1. 概述
 
-DispatchKey 是 PyTorch 调度系统中最基本的"路由标签"。每一个 Tensor 操作（如 `torch.add`、`torch.matmul`）在执行时，都需要经过调度器（Dispatcher）决定将操作路由到哪个具体的内核实现。DispatchKey 就是这个路由决策的核心标识。
-
-例如，一个 CPU 上的普通浮点 Tensor 会携带 `Dense` + `CPUBit` 组合的调度键，而一个需要梯度的 CUDA Tensor 则还会额外携带 `AutogradFunctionality` + `CUDABit`。调度器通过读取 Tensor 上的 `DispatchKeySet`，结合线程局部状态（TLS），确定最终应该调用哪个内核。
+两个 CPU 张量相加时，张量可以同时携带设备与求导相关的键。键表示处理能力，当前调用真正执行哪些层还受线程局部状态（TLS）和算子自身注册的影响。
 
 ```mermaid
-flowchart LR
-    subgraph input["输入阶段"]
-        T["Tensor.key_set_"]
-        TLS["TLS included/excluded"]
-    end
-
-    subgraph compute["计算阶段"]
-        MERGE["合并 Tensor keys + TLS"]
-        MASK["应用 key_mask 过滤"]
-        HIGHEST["取最高优先级 key"]
-    end
-
-    subgraph output["调度阶段"]
-        KERNEL["查找并调用对应内核"]
-    end
-
-    T --> MERGE
-    TLS --> MERGE
-    MERGE --> MASK
-    MASK --> HIGHEST
-    HIGHEST --> KERNEL
-
-    style input fill:#E3F2FD,stroke:#1565C0,stroke-width:1px
-    style compute fill:#FFF3E0,stroke:#E65100,stroke-width:1px
-    style output fill:#E8F5E9,stroke:#2E7D32,stroke-width:1px
+flowchart TD
+    T["输入张量的键"] --> M["合并线程包含项，移除排除项"]
+    L["当前线程的设置"] --> M
+    M --> K["按本算子的掩码过滤"]
+    A["add.Tensor 的有效键掩码"] --> K
+    K --> H["取最高优先级并查表"]
 ```
+
+在本机用 `torch._C._dispatch_keys(x)` 看张量携带的键，用 `torch._C._dispatch_dump_table("aten::add.Tensor")` 看算子注册。它们是内部调试接口，不能单独证明某层已执行。
 
 DispatchKey 体系定义在 `c10/core/` 目录下，是 `c10` 核心库的组成部分，被 PyTorch 的所有 Tensor 操作所依赖。
 
@@ -139,56 +121,12 @@ static_assert(
 
 ### 4.1 整体分类
 
-`DispatchKey` 是一个 `uint16_t` 枚举，定义在 `c10/core/DispatchKey.h` (line 136)。根据源码注释 `Note [DispatchKey Classification]`，可以将所有 key 分为五大类：
-
-```mermaid
-flowchart TB
-    subgraph root["DispatchKey 分类体系"]
-        direction TB
-
-        subgraph cat1["(1) Per-Backend Functionality Keys"]
-            K1["Dense"]
-            K2["Quantized"]
-            K3["Sparse / SparseCsr"]
-            K4["NestedTensor"]
-            K5["AutogradFunctionality"]
-        end
-
-        subgraph cat2["(2) Non-Customizable Functionality Keys"]
-            K6["BackendSelect"]
-            K7["Python / Fake"]
-            K8["Functionalize"]
-            K9["ADInplaceOrView"]
-            K10["FuncTorchBatched"]
-            K11["AutocastCPU / AutocastCUDA ..."]
-        end
-
-        subgraph cat3["(3) Non-Customizable Backends"]
-            K12["FPGA"]
-            K13["Vulkan / Metal"]
-            K14["MkldnnCPU"]
-        end
-
-        subgraph cat4["(4) Runtime Per-Backend Keys"]
-            K15["CPU, CUDA, XLA, ..."]
-            K16["SparseCPU, SparseCUDA, ..."]
-            K17["QuantizedCPU, QuantizedCUDA, ..."]
-            K18["AutogradCPU, AutogradCUDA, ..."]
-        end
-
-        subgraph cat5["(5) Alias Keys"]
-            K19["Autograd"]
-            K20["CompositeImplicitAutograd"]
-            K21["CompositeExplicitAutograd"]
-        end
-    end
-
-    style cat1 fill:#E3F2FD,stroke:#1565C0,stroke-width:1px
-    style cat2 fill:#FFF3E0,stroke:#E65100,stroke-width:1px
-    style cat3 fill:#FFEBEE,stroke:#B71C1C,stroke-width:1px
-    style cat4 fill:#E8F5E9,stroke:#2E7D32,stroke-width:1px
-    style cat5 fill:#F3E5F5,stroke:#6A1B9A,stroke-width:1px
-```
+| 概念 | 一个例子 | 作用 |
+| --- | --- | --- |
+| 后端位 | CPUBit | 表示 CPU 后端 |
+| 可与后端组合的功能 | Dense | 和后端共同定位运行时实现 |
+| 运行时键 | AutogradCPU | 对应求导包装 |
+| 别名键 | CompositeImplicitAutograd | 影响多个运行时表项的注册 |
 
 ### 4.2 Per-Backend Functionality Keys（可按后端定制的功能键）
 
@@ -265,36 +203,13 @@ class DispatchKeySet final {
 
 ### 5.2 位布局
 
-64 位的 `repr_` 按如下方式划分：
+`DispatchKeySet` 用同一整数中的不同位表示后端和功能。下表按低位到高位说明含义，位数以当前版本的 [DispatchKey.h](https://github.com/pytorch/pytorch/blob/v2.15.0/c10/core/DispatchKey.h) 和 [DispatchKeySet.h](https://github.com/pytorch/pytorch/blob/v2.15.0/c10/core/DispatchKeySet.h) 为准。
 
-```mermaid
-flowchart LR
-    subgraph layout["uint64_t repr_ 位布局 (64 bits)"]
-        direction LR
-        subgraph low["低 16 位 - Backend Bits"]
-            B0["bit 0: CPUBit"]
-            B1["bit 1: CUDABit"]
-            B2["bit 2: HIPBit"]
-            BN["..."]
-            B15["bit 15: MetaBit"]
-        end
-        subgraph high["高 48 位 - Functionality Bits"]
-            F0["bit 16: Dense"]
-            F1["bit 17: FPGA"]
-            F2["bit 18: Vulkan"]
-            FN["..."]
-            FE["bit 63: ..."]
-        end
-    end
-
-    style low fill:#E3F2FD,stroke:#1565C0,stroke-width:1px
-    style high fill:#FFF3E0,stroke:#E65100,stroke-width:1px
-```
-
-具体来说：
-
-- **低 `num_backends` 位**（约 16 位）: 存放 `BackendComponent` 位。每个后端对应一个比特。
-- **高 `num_functionality_keys` 位**: 存放功能键位。每个功能键对应一个比特。
+| 区间 | 保存内容 | 以 CPU 为例 |
+| --- | --- | --- |
+| 低 num_backends 位 | 后端组件 | CPU 后端位置 1 |
+| 其上的功能位 | 适用的调度功能 | Dense 或求导相关位 |
+| 未分配位置 | 保留 | 不参与本次选键 |
 
 这种设计使得功能键和后端组件可以自由组合，而无需为每种 `(功能, 后端)` 组合分配独立的位。组合数量从 `O(F x B)` 降低到 `O(F + B)`，极大地节省了位空间。
 
@@ -393,50 +308,20 @@ DispatchKey highestPriorityTypeId() const {
 
 ### 6.2 调度顺序
 
-从高优先级到低优先级的典型调度路径如下：
-
-```mermaid
-flowchart TB
-    PD["PythonDispatcher"] --> FDF["FuncTorchDynamicLayerFrontMode"]
-    FDF --> PTS["PythonTLSSnapshot"]
-    PTS --> FGW["FuncTorchGradWrapper"]
-    FGW --> FB["FuncTorchBatched"]
-    FB --> AC["Autocast (CPU/CUDA/...)"]
-    AC --> TRACER["Tracer"]
-    TRACER --> AUTOGRAD["AutogradFunctionality / AutogradOther"]
-    AUTOGRAD --> ADIOV["ADInplaceOrView"]
-    ADIOV --> FUNC["Functionalize"]
-    FUNC --> FTDLB["FuncTorchDynamicLayerBackMode"]
-    FTDLB --> BS["BackendSelect"]
-    BS --> DENSE["Dense / Sparse / Quantized / ..."]
-
-    style PD fill:#FFCDD2,stroke:#B71C1C
-    style FB fill:#FFE0B2,stroke:#E65100
-    style AUTOGRAD fill:#C8E6C9,stroke:#2E7D32
-    style ADIOV fill:#BBDEFB,stroke:#1565C0
-    style DENSE fill:#D1C4E9,stroke:#4A148C
-```
+按优先级从有效候选中选出一个键。处理器可以完成并返回，也可以将工作交给更低优先级的实现。
 
 ### 6.3 优先级示意
 
-以 `torch.add(a, b)` 为例，假设 `a` 是一个 `requires_grad=True` 的 CUDA Tensor：
+以普通 CPU 加法、有输入要求梯度为例，省略不改变计算的中间包装。
 
-```
-Tensor key_set = Dense | CUDABit | AutogradFunctionality | CUDABit
-                       (后端位在 OR 时合并)
+| 阶段 | 候选与动作 |
+| --- | --- |
+| 收集 | 合并两个输入的后端和功能位 |
+| 过滤 | 结合 TLS 与 add.Tensor 的掩码，跳过对本算子无事可做的层 |
+| 首次处理 | AutogradCPU 包装准备反向所需信息 |
+| 再次分发 | 不再选择刚处理的求导层，执行 CPU 加法 |
 
-有效 key_set (合并 TLS 后) 包含:
-  - AutogradFunctionality (高优先级, 先处理)
-  - ADInplaceOrView       (来自 TLS included)
-  - BackendSelect         (来自 TLS included)
-  - Dense                 (最终的后端计算)
-
-调度顺序: AutogradFunctionality -> ADInplaceOrView -> BackendSelect -> Dense
-                                                                        |
-                                                              结合 CUDABit -> CUDA kernel
-```
-
-每一层处理完自己的逻辑后，会将自身从 TLS excluded 中标记，然后重新调度到下一个优先级。
+同一键在另一个算子上是否被过滤，要查那个算子的表项。参见[重新分发](/pytorch/03-core-modules/07-dispatcher-core/)与 [fallthrough](/pytorch/04-code-walkthrough/09-boxing-and-fallthrough/)。
 
 ---
 
@@ -514,36 +399,23 @@ PyTorch 提供三种 RAII guard 来管理 TLS 状态：
 
 ### 7.5 TLS 状态转换
 
-```mermaid
-stateDiagram-v2
-    [*] --> ThreadReady
-    state "线程初始状态" as ThreadReady
-
-    ThreadReady --> AutogradActive: 操作触发调度
-    note right of ThreadReady
-        included = {BackendSelect, ADInplaceOrView}
-        excluded = {各 Autocast keys}
-    end note
-
-    AutogradActive --> AutogradExcluded: ExcludeDispatchKeyGuard(Autograd)
-    note right of AutogradActive
-        Autograd 处理梯度记录
-    end note
-
-    AutogradExcluded --> BackendDispatch: 继续向下调度
-    note right of AutogradExcluded
-        excluded += AutogradFunctionality
-        ADInplaceOrView 处理 version bump
-    end note
-
-    BackendDispatch --> KernelExec: 最终到达后端内核
-    note right of BackendDispatch
-        根据 BackendComponent 选择
-        CPU/CUDA/XLA 等具体实现
-    end note
-
-    KernelExec --> [*]: RAII guard 析构, 恢复 TLS
-```
+{{< stateboard >}}
+title: "排除键的作用域"
+rows: ["时刻", "原排除集合", "额外排除"]
+steps:
+  - title: "进入前"
+    detail: "记当前线程原有排除集合为 E。"
+    cells: [["进入前"], ["E"], ["无"]]
+    focus: [[1, 0]]
+  - title: "临时排除"
+    detail: "在一个局部作用域中用 guard 排除功能键 K。"
+    cells: [["作用域内"], ["E"], ["K"]]
+    focus: [[2, 0]]
+  - title: "退出后恢复"
+    detail: "guard 析构后恢复先前的线程设置。"
+    cells: [["退出后"], ["E"], ["无"]]
+    focus: [[2, 0]]
+{{< /stateboard >}}
 
 ---
 
@@ -751,7 +623,7 @@ print(torch._C._dispatch_dump("aten::add.Tensor"))
 
 | 概念 | 定义位置 | 核心作用 |
 |-----|---------|---------|
-| `BackendComponent` | `c10/core/DispatchKey.h` | 标识计算后端（CPU/CUDA/XLA 等），占据 `DispatchKeySet` 的低 16 位 |
+| `BackendComponent` | `c10/core/DispatchKey.h` | 标识计算后端，占据低 num_backends 位 |
 | `DispatchKey` | `c10/core/DispatchKey.h` | 调度路由标签，分为功能键、运行时键和别名键三大类 |
 | `DispatchKeySet` | `c10/core/DispatchKeySet.h` | 64 位位集合，紧凑表示多个调度键的组合 |
 | Per-Backend Functionality | `c10/core/DispatchKey.h` | 功能键 x 后端组件的正交组合机制，生成运行时调度键 |

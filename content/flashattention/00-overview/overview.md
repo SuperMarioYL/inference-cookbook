@@ -1,5 +1,6 @@
 ---
-title: "Overview"
+title: "FlashAttention 阅读路线与目录"
+description: "按验证、原理、源码和推理四类任务定位 FlashAttention 章节。"
 slug: "overview"
 weight: 0
 ---
@@ -8,71 +9,12 @@ weight: 0
 
 ## 文档总览
 
-```mermaid
-graph TD
-    subgraph overview["模块一 - 项目总览"]
-        O1["项目介绍"]
-        O2["架构总览"]
-        O3["快速上手"]
-    end
-
-    subgraph theory["模块二 - 理论基础"]
-        T1["Standard Attention"]
-        T2["IO-Awareness"]
-        T3["Flash Attention 理论"]
-    end
-
-    subgraph core["模块三 - 核心算法"]
-        C1["Online Softmax"]
-        C2["分块策略"]
-        C3["前向传递"]
-        C4["反向传递"]
-    end
-
-    subgraph cuda["模块四 - CUDA 内核"]
-        K1["GPU 编程基础"]
-        K2["SM90 内核架构"]
-        K3["前向内核实现"]
-        K4["反向内核实现"]
-        K5["SM80 对比"]
-    end
-
-    subgraph api["模块五 - Python API"]
-        A1["API 参考"]
-        A2["Autograd 集成"]
-        A3["模块与层"]
-    end
-
-    subgraph walk["模块六 - 代码追踪"]
-        W1["前向调用链"]
-        W2["反向调用链"]
-        W3["调试指南"]
-    end
-
-    subgraph adv["模块七 - 高级特性"]
-        V1["因果遮蔽"]
-        V2["KV Cache 推理"]
-        V3["GQA/MQA"]
-        V4["FP8 支持"]
-    end
-
-    subgraph usage["模块八 - 使用教程"]
-        U1["基础用法"]
-        U2["训练集成"]
-        U3["推理优化"]
-        U4["性能测试"]
-    end
-
-    subgraph appendix["模块九 - 附录"]
-        X1["术语表"]
-        X2["论文阅读指南"]
-        X3["FAQ"]
-    end
-
-    overview --> theory --> core --> cuda
-    cuda --> api --> walk --> adv
-    adv --> usage --> appendix
-```
+| 起点 | 首先核对 | 下一步 |
+| --- | --- | --- |
+| 刚安装软件包 | [最小前向输出](/flashattention/00-overview/03-quick-start/) | [打包与变长](/flashattention/07-usage-tutorial/01-basic-usage/) |
+| 想理解数学结果 | [每一项权重](/flashattention/01-theory/01-standard-attention/) | [在线归一化](/flashattention/02-core-algorithm/01-online-softmax/) |
+| 手里有设备调用记录 | [包名与内核入口](/flashattention/00-overview/02-architecture-overview/) | [前向](/flashattention/05-code-walkthrough/01-forward-call-trace/) 或[反向](/flashattention/05-code-walkthrough/02-backward-call-trace/) |
+| 在调解码延迟 | [KV 位置](/flashattention/06-advanced-features/02-kv-cache-inference/) | [分段与计时](/flashattention/07-usage-tutorial/04-benchmarking/) |
 
 ---
 

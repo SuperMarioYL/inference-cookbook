@@ -6,4 +6,4 @@ description: >
   高性能数据传输引擎与 RDMA 协议实现
 ---
 
-一次传输需要源缓冲、目标 segment、地址范围、方向和完成状态。按[经典 Transfer Engine 接口](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/api-reference/cpp/transfer-engine.md)追踪请求怎样分解为后端操作；动态选路和多 rail 再到 [TENT](../05-tent/01-design-overview.md) 阅读。
+先试[跨进程写入 13 字节](/mooncake/08-integration/03-python-api-overview/)，用地址与长度检查接口。再看[一个批次怎样拆成任务](/mooncake/04-transfer-engine/01-architecture-overview/)以及[谁判断传输已结束](/mooncake/04-transfer-engine/03-data-transfer-impl/)。真实 RDMA 环境还要核对[内存注册](/mooncake/04-transfer-engine/02-rdma-transport/)和[设备拓扑](/mooncake/04-transfer-engine/05-code-debug-traces/)。
